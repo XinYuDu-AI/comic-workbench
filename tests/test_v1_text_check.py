@@ -1,0 +1,646 @@
+"""Comprehensive tests for v1.0 blind text verification and prompt builders."""
+
+from __future__ import annotations
+
+import ast
+import json
+import sys
+import unittest
+from pathlib import Path
+
+PACKAGE = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(PACKAGE))
+
+from comic_workbench import models, prompts, text_check
+from comic_workbench.backend import ExecutionError, validate_json_output
+
+
+def _sample_storyboard() -> dict:
+    return models.validate_storyboard({
+        'title': '04｜缓存抽屉怎么省时间',
+        'subtitle': '系列副标题',
+        'footer': '知识漫画工坊 · 原生整页',
+        'core_question': '相同参数为什么能直接复用结果？',
+        'art_direction': '清爽科普条漫，蓝橙双色点缀，线条清晰。',
+        'characters': [
+            {'name': '阿明', 'appearance': '短发穿蓝格子衬衫，戴黑框眼镜'},
+            {'name': '小柚', 'appearance': '马尾辫穿米白卫衣'},
+        ],
+        'pages': [
+            {
+                'page_key': 'p1', 'role': 'main', 'subtitle': '第一页专属副标题', 'purpose': '引出重复计算痛点',
+                'panels': [
+                    {
+                        'scene': '阿明盯着发烫的笔记本电脑，屏幕不断重复查询同一用户。',
+                        'shot_focus': '屏幕日志与阿明皱眉的表情',
+                        'dialogue': [
+                            {'speaker': '阿明', 'text': '相同参数，取出结果。'},
+                            {'speaker': '小柚', 'text': '先查抽屉，再算账。'},
+                        ],
+                        'interface_label': '状态：待确认',
+                        'screen_text': 'def load(key):\n    return cache[key]',
+                        'diagram': {'rows': [{'items': ['key', '12']}]},
+                    },
+                ],
+            },
+            {
+                'page_key': 'p2', 'role': 'main', 'purpose': '展开命中与未命中路径',
+                'panels': [{'scene': '小柚拉开抽屉拿出结果卡片。', 'dialogue': [{'speaker': '小柚', 'text': '命中直接返回。'}]}],
+            },
+            {
+                'page_key': 'p3', 'role': 'main', 'purpose': '说明过期策略',
+                'panels': [{'scene': '闹钟提醒卡片过期。', 'dialogue': [{'speaker': '阿明', 'text': '到点就刷新。'}]}],
+            },
+            {
+                'page_key': 'p4', 'role': 'main', 'purpose': '对比前后耗时',
+                'panels': [{'scene': '计时器从 500ms 降到 2ms。', 'screen_text': '创建成功\n创建成功'}],
+            },
+            {
+                'page_key': 'appendix', 'role': 'appendix', 'page_label': '附页', 'purpose': '总结与互动提问',
+                'panels': [{'scene': '角色举起总结白板。', 'dialogue': [{'speaker': '小柚', 'text': '你在项目里怎么设 TTL？'}]}],
+            },
+        ],
+    })
+
+
+def _obs_from_reqs(reqs: list[dict]) -> list[dict]:
+    return [
+        {
+            'id': f'b{i}', 'text': r['text'], 'order': i, 'readable': 'readable',
+            'speaker': r.get('speaker', ''), 'object_id': f'obj-{i}',
+            'panel': r.get('panel', 0), 'region': r.get('role', 'unknown') or 'unknown',
+        }
+        for i, r in enumerate(reqs, 1)
+    ]
+
+
+def _review_payload(
+    *, summary: str = '整页复核完成。', statuses: dict[str, str] | None = None,
+    issues: list[dict] | None = None, previous_issues: list[dict] | None = None,
+    evidences: dict[str, str] | None = None,
+) -> dict:
+    st = {k: 'pass' for k in text_check.REVIEW_CRITERIA}
+    if statuses:
+        st.update(statuses)
+    ev = {k: f'{k} 核对完成' for k in text_check.REVIEW_CRITERIA}
+    if evidences:
+        ev.update(evidences)
+    return {
+        'summary': summary,
+        'checks': [{'requirement': k, 'status': st[k], 'evidence': ev[k]} for k in text_check.REVIEW_CRITERIA],
+        'issues': issues or [],
+        'previous_issues': previous_issues or [],
+    }
+
+
+class BlindReadContractTests(unittest.TestCase):
+    def test_blind_read_request_contains_no_manuscript_and_instructs_blind_read(self):
+        prompt, instructions = text_check.blind_read_request()
+        combined = prompt + '\n' + instructions
+        self.assertIn('uncertain', combined)
+        self.assertIn('object_id', combined)
+        self.assertIn('1 到 12', combined)
+        self.assertIn('，。？！：', combined)
+        self.assertIn('标为 readable', combined)
+        for forbidden in ('相同参数', '{manuscript}', '{storyboard}', '原稿文案如下'):
+            self.assertNotIn(forbidden, combined)
+
+    def test_parse_blind_read_valid_defaults_and_panels_5_to_12(self):
+        raw = json.dumps({'blocks': [
+            {'id': 'b1', 'text': '页眉标题', 'order': 1, 'readable': 'readable'},
+            {'id': 'b2', 'text': '第十二格对白', 'order': 2, 'readable': 'uncertain', 'panel': 12, 'region': 'dialogue', 'speaker': '阿明', 'object_id': 'o2'},
+            {'id': 'b3', 'text': '第五格标签', 'order': 3, 'readable': 'readable', 'panel': 5, 'region': 'interface'},
+        ]}, ensure_ascii=False)
+        blocks = text_check.parse_blind_read(raw)
+        self.assertIsNotNone(blocks)
+        assert blocks is not None
+        self.assertEqual(len(blocks), 3)
+        self.assertEqual(blocks[0]['panel'], 0)
+        self.assertEqual(blocks[0]['region'], 'unknown')
+        self.assertEqual(blocks[0]['object_id'], '')
+        self.assertEqual(blocks[0]['speaker'], '')
+        self.assertEqual(blocks[1]['panel'], 12)
+        self.assertEqual(blocks[2]['panel'], 5)
+
+    def test_parse_blind_read_fails_closed_on_invalid_inputs(self):
+        bad_inputs = [
+            '', '   ', 'not json', '[]', json.dumps(_sample_storyboard(), ensure_ascii=False),
+            '{"blocks":[{"id":"a","text":"缺字段"}]}',
+            '{"blocks":[{"id":"a","text":"越界","order":1,"readable":"readable","panel":13}]}',
+            '{"blocks":[{"id":"a","text":"负数","order":1,"readable":"readable","panel":-1}]}',
+            '{"blocks":[{"id":"a","text":"布尔格","order":1,"readable":"readable","panel":true}]}',
+            '{"blocks":[{"id":"a","text":"非法区","order":1,"readable":"readable","region":"header"}]}',
+            '{"blocks":[{"id":"a","text":"重复键","order":1,"readable":"readable"}],"blocks":[]}',
+            '{"blocks":[{"id":"a","text":"额外键","order":1,"readable":"readable","extra":1}]}',
+        ]
+        for raw in bad_inputs:
+            self.assertIsNone(text_check.parse_blind_read(raw), f'Expected None for: {raw[:60]}')
+
+
+class ComparePageTextRegressionTests(unittest.TestCase):
+    def test_exact_pass_on_main_and_appendix_pages(self):
+        spec = _sample_storyboard()
+        for page_key, expected_mark in (('p1', '1/4'), ('appendix', '附页')):
+            reqs = models.extract_page_text_requirements(spec, page_key)
+            self.assertIn(expected_mark, [r['text'] for r in reqs])
+            res = text_check.compare_page_text(reqs, _obs_from_reqs(reqs))
+            self.assertEqual(res['decision'], 'pass')
+            self.assertEqual(res['issues'], [])
+            self.assertEqual(len(res['matches']), len(reqs))
+
+    def test_visual_wrap_merge_same_object_vs_distinct_objects_and_panels(self):
+        req = [{'id': 'p1_d1', 'kind': 'prose', 'text': '这句对白，必须完整。', 'source': 'panel_1.dialogue_1', 'speaker': '阿明', 'panel': 1, 'role': 'dialogue', 'line': 1}]
+        same_obj = [
+            {'id': 'b1', 'text': '这句对白，', 'order': 1, 'readable': 'readable', 'speaker': '阿明', 'object_id': 'bubble-1', 'panel': 1, 'region': 'dialogue'},
+            {'id': 'b2', 'text': '必须完整。', 'order': 2, 'readable': 'readable', 'speaker': '阿明', 'object_id': 'bubble-1', 'panel': 1, 'region': 'dialogue'},
+        ]
+        self.assertEqual(text_check.compare_page_text(req, same_obj)['decision'], 'pass')
+        diff_obj = [same_obj[0], {**same_obj[1], 'object_id': 'bubble-2'}]
+        self.assertNotEqual(text_check.compare_page_text(req, diff_obj)['decision'], 'pass')
+        no_obj = [{**same_obj[0], 'object_id': ''}, {**same_obj[1], 'object_id': ''}]
+        self.assertNotEqual(text_check.compare_page_text(req, no_obj)['decision'], 'pass')
+        diff_panel = [same_obj[0], {**same_obj[1], 'panel': 2}]
+        self.assertNotEqual(text_check.compare_page_text(req, diff_panel)['decision'], 'pass')
+        non_consecutive = [same_obj[0], {**same_obj[1], 'order': 4}]
+        self.assertNotEqual(text_check.compare_page_text(req, non_consecutive)['decision'], 'pass')
+        # Same _origin multiline screen label wraps and merges back cleanly
+        screen_req = [{'id': 'p1_s', 'kind': 'screen', 'text': '完整卡片标题', 'source': 'panel_1.screen_text', 'speaker': '', 'panel': 1, 'role': 'screen', 'line': 0}]
+        multiline_obs = [{'id': 'b1', 'text': '完整卡片\n标题', 'order': 1, 'readable': 'readable', 'speaker': '', 'object_id': '', 'panel': 1, 'region': 'screen'}]
+        self.assertEqual(text_check.compare_page_text(screen_req, multiline_obs)['decision'], 'pass')
+
+    def test_repeat_count_preserved_without_global_dedup(self):
+        spec = _sample_storyboard()
+        reqs = models.extract_page_text_requirements(spec, 'p4')
+        base_obs = _obs_from_reqs(reqs)
+        # p4 screen_text is "创建成功\n创建成功" -> splits into 2 row requirements
+        self.assertEqual(text_check.compare_page_text(reqs, base_obs)['decision'], 'pass')
+        # 3 observed vs 2 expected -> 1 extra
+        three_obs = [b for b in base_obs if b['text'] != '创建成功\n创建成功'] + [
+            {'id': 'e1', 'text': '创建成功', 'order': 10, 'readable': 'readable', 'speaker': '', 'object_id': 's1', 'panel': 1, 'region': 'screen'},
+            {'id': 'e2', 'text': '创建成功', 'order': 11, 'readable': 'readable', 'speaker': '', 'object_id': 's2', 'panel': 1, 'region': 'screen'},
+            {'id': 'e3', 'text': '创建成功', 'order': 12, 'readable': 'readable', 'speaker': '', 'object_id': 's3', 'panel': 1, 'region': 'screen'},
+        ]
+        res_extra = text_check.compare_page_text(reqs, three_obs)
+        self.assertEqual(res_extra['decision'], 'differ')
+        self.assertEqual(len(res_extra['issues']), 1)
+        self.assertTrue(res_extra['issues'][0]['id'].startswith('text-extra-'))
+        # 1 observed vs 2 expected -> 1 missing
+        one_obs = three_obs[:-2]
+        res_miss = text_check.compare_page_text(reqs, one_obs)
+        self.assertEqual(res_miss['decision'], 'differ')
+        self.assertEqual(len(res_miss['issues']), 1)
+        self.assertTrue(res_miss['issues'][0]['id'].startswith('text-missing-'))
+
+    def test_status_word_change_and_speaker_swap_and_dialogue_order(self):
+        spec = _sample_storyboard()
+        reqs = models.extract_page_text_requirements(spec, 'p1')
+        # Status word: 待确认 -> 已确认
+        obs_status = _obs_from_reqs(reqs)
+        for blk in obs_status:
+            if blk['text'] == '状态：待确认':
+                blk['text'] = '状态：已确认'
+        res = text_check.compare_page_text(reqs, obs_status)
+        self.assertEqual(res['decision'], 'differ')
+        self.assertTrue(any(i['id'] == 'text-status-p1_interface' for i in res['issues']))
+        # Speaker swap
+        obs_spk = _obs_from_reqs(reqs)
+        for blk in obs_spk:
+            if blk['text'] == '相同参数，取出结果。':
+                blk['speaker'] = '小柚'
+        res_spk = text_check.compare_page_text(reqs, obs_spk)
+        self.assertEqual(res_spk['decision'], 'differ')
+        self.assertTrue(any(i['id'] == 'text-speaker-p1_d1' for i in res_spk['issues']))
+        # Dialogue reading order swap
+        obs_ord = _obs_from_reqs(reqs)
+        d1 = next(b for b in obs_ord if b['text'] == '相同参数，取出结果。')
+        d2 = next(b for b in obs_ord if b['text'] == '先查抽屉，再算账。')
+        d1['order'], d2['order'] = d2['order'], d1['order']
+        res_ord = text_check.compare_page_text(reqs, obs_ord)
+        self.assertEqual(res_ord['decision'], 'differ')
+        self.assertTrue(any(i['id'] == 'text-order-dialogue' for i in res_ord['issues']))
+
+    def test_code_exact_vs_prose_wrap(self):
+        spec = _sample_storyboard()
+        reqs = models.extract_page_text_requirements(spec, 'p1')
+        # Prose wrap passes
+        obs_wrap = _obs_from_reqs(reqs)
+        for blk in obs_wrap:
+            if blk['text'] == '相同参数，取出结果。':
+                blk['text'] = '相同参数，\n取出结果。'
+        self.assertEqual(text_check.compare_page_text(reqs, obs_wrap)['decision'], 'pass')
+        # Code indentation change fails
+        obs_indent = _obs_from_reqs(reqs)
+        for blk in obs_indent:
+            if 'def load' in blk['text']:
+                blk['text'] = 'def load(key):\n  return cache[key]'
+        res_code = text_check.compare_page_text(reqs, obs_indent)
+        self.assertEqual(res_code['decision'], 'differ')
+        self.assertTrue(any(i['id'].startswith('text-difference-p1_screen') for i in res_code['issues']))
+
+    def test_near_symbol_pipe_marks_uncertain_without_exact_pass(self):
+        reqs = [{'id': 'title', 'kind': 'prose', 'text': '04｜检查', 'source': 'title', 'speaker': '', 'panel': 0, 'role': 'title', 'line': 0}]
+        obs = [{'id': 'b1', 'text': '04 | 检查', 'order': 1, 'readable': 'readable', 'speaker': '', 'object_id': 't1', 'panel': 0, 'region': 'title'}]
+        res = text_check.compare_page_text(reqs, obs)
+        self.assertEqual(res['decision'], 'uncertain')
+        self.assertEqual(len(res['issues']), 1)
+        self.assertEqual(res['issues'][0].get('certainty'), 'uncertain')
+        self.assertIn('复看', res['issues'][0]['instruction'])
+
+    def test_fuzzy_typo_pairing_and_stable_extra_ids(self):
+        reqs = [{'id': 'd1', 'kind': 'prose', 'text': '相同参数，取出结果。', 'source': 'panel_1.dialogue_1', 'speaker': '', 'panel': 1, 'role': 'dialogue', 'line': 1}]
+        obs = [{'id': 'b1', 'text': '相同参数，取出结过。', 'order': 1, 'readable': 'readable', 'speaker': '', 'object_id': 'o1', 'panel': 1, 'region': 'dialogue'}]
+        res = text_check.compare_page_text(reqs, obs)
+        self.assertEqual(res['decision'], 'differ')
+        self.assertEqual([i['id'] for i in res['issues']], ['text-difference-d1'])
+        # Extra text gets stable ID independent of reader's block id and nearest matched source
+        obs_extra_a = [
+            {'id': 'x1', 'text': '相同参数，取出结果。', 'order': 1, 'readable': 'readable', 'speaker': '', 'object_id': 'o1', 'panel': 1, 'region': 'dialogue'},
+            {'id': 'x2', 'text': '多出来的注脚', 'order': 2, 'readable': 'readable', 'speaker': '', 'object_id': 'o2', 'panel': 1, 'region': 'unknown'},
+        ]
+        obs_extra_b = [{**obs_extra_a[0], 'id': 'renamed-1'}, {**obs_extra_a[1], 'id': 'renamed-2'}]
+        res_a = text_check.compare_page_text(reqs, obs_extra_a)
+        res_b = text_check.compare_page_text(reqs, obs_extra_b)
+        self.assertEqual(res_a['issues'], res_b['issues'])
+        self.assertTrue(res_a['issues'][0]['id'].startswith('text-extra-'))
+        self.assertEqual(res_a['issues'][0]['location'], '第 1 格 · 对白 1')
+
+    def test_region_compatibility_and_malformed_fail_closed(self):
+        reqs = [
+            {'id': 'pm', 'kind': 'data', 'text': '1/4', 'source': 'page_mark', 'speaker': '', 'panel': 0, 'role': 'page_mark', 'line': 0},
+            {'id': 'diag', 'kind': 'data', 'text': '12', 'source': 'panel_1.diagram_1_1', 'speaker': '', 'panel': 1, 'role': 'diagram', 'line': 1},
+            {'id': 'iface', 'kind': 'screen', 'text': '按钮', 'source': 'panel_1.interface_label', 'speaker': '', 'panel': 1, 'role': 'interface', 'line': 0},
+        ]
+        obs = [
+            {'id': 'b1', 'text': '1/4', 'order': 1, 'readable': 'readable', 'speaker': '', 'object_id': '', 'panel': 0, 'region': 'footer'},
+            {'id': 'b2', 'text': '12', 'order': 2, 'readable': 'readable', 'speaker': '', 'object_id': '', 'panel': 1, 'region': 'screen'},
+            {'id': 'b3', 'text': '按钮', 'order': 3, 'readable': 'readable', 'speaker': '', 'object_id': '', 'panel': 1, 'region': 'diagram'},
+        ]
+        self.assertEqual(text_check.compare_page_text(reqs, obs)['decision'], 'pass')
+        # Wrong panel rejected
+        wrong_panel = [obs[0], {**obs[1], 'panel': 2}, obs[2]]
+        self.assertEqual(text_check.compare_page_text(reqs, wrong_panel)['decision'], 'differ')
+        # Malformed observations force invalid
+        self.assertEqual(text_check.compare_page_text(reqs, None)['decision'], 'invalid')
+        self.assertEqual(text_check.compare_page_text(reqs, [{'id': 'b1', 'text': '1/4'}])['decision'], 'invalid')
+        self.assertEqual(text_check.compare_page_text(reqs, ['not-a-dict'])['decision'], 'invalid')
+
+    def test_whitespace_only_uncertain_block_never_passes(self):
+        reqs = [{'id': 'pm', 'kind': 'data', 'text': '1/4', 'source': 'page_mark', 'speaker': '', 'panel': 0, 'role': 'page_mark', 'line': 0}]
+        obs = [
+            {'id': 'b1', 'text': '1/4', 'order': 1, 'readable': 'readable', 'speaker': '', 'object_id': '', 'panel': 0, 'region': 'page_mark'},
+            {'id': 'b2', 'text': '\n', 'order': 2, 'readable': 'uncertain', 'speaker': '', 'object_id': '', 'panel': 1, 'region': 'unknown'},
+        ]
+        res = text_check.compare_page_text(reqs, obs)
+        self.assertEqual(res['decision'], 'uncertain')
+
+    def test_human_location_translates_internal_keys_and_preserves_chinese(self):
+        cases = {
+            'title': '主标题',
+            'subtitle': '副标题',
+            'footer': '页脚',
+            'page_mark': '页码',
+            'panel_4.dialogue_1': '第 4 格 · 对白 1',
+            'panel_2.screen_text': '第 2 格 · 屏幕文字',
+            'panel_2.screen_text.row1': '第 2 格 · 屏幕文字',
+            'panel_2.interface_label': '第 2 格 · 界面标签',
+            'panel_1.diagram_1_2': '第 1 格 · 示意图',
+            '对白顺序': '对白顺序',
+            '自定义区域': '自定义区域',
+        }
+        for raw, expected in cases.items():
+            self.assertEqual(text_check.human_location(raw), expected)
+
+    def test_uncertain_title_verbatim_match_emits_single_minor_hint(self):
+        reqs = [{'id': 'title', 'kind': 'prose', 'text': '合上电脑以后，谁帮我盯着？', 'source': 'title', 'speaker': '', 'panel': 0, 'role': 'title', 'line': 0}]
+        obs = [{'id': 'b1', 'text': '合上电脑以后，谁帮我盯着？', 'order': 1, 'readable': 'uncertain', 'speaker': '', 'object_id': 't1', 'panel': 0, 'region': 'title'}]
+        res = text_check.compare_page_text(reqs, obs)
+        self.assertEqual(res['decision'], 'uncertain')
+        self.assertIn('核心文案已对齐', res['summary'])
+        self.assertEqual(len(res['issues']), 1)
+        iss = res['issues'][0]
+        self.assertEqual(iss['kind'], 'uncertain_match')
+        self.assertEqual(iss['severity'], 'minor')
+        self.assertEqual(iss['certainty'], 'uncertain')
+        self.assertEqual(iss['location'], '主标题')
+        self.assertFalse(any(i['kind'] in ('missing', 'extra', 'uncertain_text') for i in res['issues']))
+
+    def test_multiline_dialogue_with_speaker_prefix_and_quotes_does_not_shatter(self):
+        req = [{'id': 'p4_d1', 'kind': 'prose', 'text': '等会儿有人再推代码，测试又挂了呢？', 'source': 'panel_4.dialogue_1', 'speaker': '小林', 'panel': 4, 'role': 'dialogue', 'line': 1}]
+        # 1. Single multiline block (readable) -> pass with zero issues
+        single_readable = [{'id': 'b1', 'text': '小林：「等会儿有人再推\n代码，测试又挂了呢？」', 'order': 1, 'readable': 'readable', 'speaker': '小林', 'object_id': 'bub-4', 'panel': 4, 'region': 'dialogue'}]
+        res_sr = text_check.compare_page_text(req, single_readable)
+        self.assertEqual(res_sr['decision'], 'pass')
+        self.assertEqual(res_sr['issues'], [])
+        # 2. Single multiline block (uncertain) -> single minor uncertain_match, zero missing/extra
+        single_uncertain = [{**single_readable[0], 'readable': 'uncertain'}]
+        res_su = text_check.compare_page_text(req, single_uncertain)
+        self.assertEqual(res_su['decision'], 'uncertain')
+        self.assertEqual([(i['kind'], i['severity'], i['location']) for i in res_su['issues']], [('uncertain_match', 'minor', '第 4 格 · 对白 1')])
+        # 3. Two adjacent same-object blocks (readable) -> merges cleanly and passes
+        two_readable = [
+            {'id': 'b1', 'text': '小林：「等会儿有人再推', 'order': 1, 'readable': 'readable', 'speaker': '小林', 'object_id': 'bub-4', 'panel': 4, 'region': 'dialogue'},
+            {'id': 'b2', 'text': '代码，测试又挂了呢？」', 'order': 2, 'readable': 'readable', 'speaker': '小林', 'object_id': 'bub-4', 'panel': 4, 'region': 'dialogue'},
+        ]
+        res_tr = text_check.compare_page_text(req, two_readable)
+        self.assertEqual(res_tr['decision'], 'pass')
+        self.assertEqual(res_tr['issues'], [])
+        # 4. Two adjacent same-object blocks (mixed readable + uncertain) -> merged block becomes uncertain_match
+        two_mixed = [two_readable[0], {**two_readable[1], 'readable': 'uncertain'}]
+        res_tm = text_check.compare_page_text(req, two_mixed)
+        self.assertEqual(res_tm['decision'], 'uncertain')
+        self.assertEqual([(i['kind'], i['severity'], i.get('certainty')) for i in res_tm['issues']], [('uncertain_match', 'minor', 'uncertain')])
+        # 5. Three adjacent same-object blocks (including split before closing quote) -> merges cleanly
+        three_blocks = [
+            {'id': 'b1', 'text': '小林：「等会儿', 'order': 1, 'readable': 'readable', 'speaker': '', 'object_id': 'bub-4', 'panel': 4, 'region': 'dialogue'},
+            {'id': 'b2', 'text': '有人再推代码，', 'order': 2, 'readable': 'readable', 'speaker': '', 'object_id': 'bub-4', 'panel': 4, 'region': 'dialogue'},
+            {'id': 'b3', 'text': '测试又挂了呢？」', 'order': 3, 'readable': 'readable', 'speaker': '', 'object_id': 'bub-4', 'panel': 4, 'region': 'dialogue'},
+        ]
+        self.assertEqual(text_check.compare_page_text(req, three_blocks)['decision'], 'pass')
+
+    def test_wrong_inline_speaker_prefix_caught_as_speaker_mismatch(self):
+        req = [{'id': 'p4_d1', 'kind': 'prose', 'text': '等会儿有人再推代码，测试又挂了呢？', 'source': 'panel_4.dialogue_1', 'speaker': '小林', 'panel': 4, 'role': 'dialogue', 'line': 1}]
+        obs = [{'id': 'b1', 'text': '老王：「等会儿有人再推代码，测试又挂了呢？」', 'order': 1, 'readable': 'readable', 'speaker': '', 'object_id': 'bub-4', 'panel': 4, 'region': 'dialogue'}]
+        res = text_check.compare_page_text(req, obs)
+        self.assertEqual(res['decision'], 'differ')
+        self.assertEqual(len(res['issues']), 1)
+        iss = res['issues'][0]
+        self.assertEqual(iss['id'], 'text-speaker-p4_d1')
+        self.assertEqual(iss['kind'], 'speaker')
+        self.assertEqual(iss['severity'], 'major')
+        self.assertEqual(iss['location'], '第 4 格 · 对白 1')
+
+    def test_dialogue_wrapper_preserves_normal_colon_and_non_enclosing_quotes(self):
+        # Normal dialogue containing colon when expected_speaker is empty must not be stripped
+        self.assertEqual(text_check._strip_dialogue_wrapper('注意：先保存再运行。', ''), ('注意：先保存再运行。', ''))
+        # Non-enclosing quotes like 「甲」和「乙」 must not be corrupted
+        self.assertEqual(text_check._strip_dialogue_wrapper('「甲」和「乙」', '小林'), ('「甲」和「乙」', ''))
+        # Dialogue containing a colon with outer quotes still matches expected text verbatim
+        req = [{'id': 'p1_d1', 'kind': 'prose', 'text': '注意：先保存再运行。', 'source': 'panel_1.dialogue_1', 'speaker': '小林', 'panel': 1, 'role': 'dialogue', 'line': 1}]
+        obs = [{'id': 'b1', 'text': '「注意：先保存再运行。」', 'order': 1, 'readable': 'readable', 'speaker': '小林', 'object_id': 'b1', 'panel': 1, 'region': 'dialogue'}]
+        self.assertEqual(text_check.compare_page_text(req, obs)['decision'], 'pass')
+
+    def test_decorative_symbol_vs_real_extra_and_uncertain_fuzzy_pairing(self):
+        req = [{'id': 'p2_s', 'kind': 'screen', 'text': 'pytest -q', 'source': 'panel_2.screen_text', 'speaker': '', 'panel': 2, 'role': 'screen', 'line': 0}]
+        # Isolated terminal prompt '>' -> minor decorative_symbol
+        obs_sym = [
+            {'id': 'b1', 'text': 'pytest -q', 'order': 1, 'readable': 'readable', 'speaker': '', 'object_id': 's1', 'panel': 2, 'region': 'screen'},
+            {'id': 'b2', 'text': '>', 'order': 2, 'readable': 'readable', 'speaker': '', 'object_id': 's2', 'panel': 2, 'region': 'screen'},
+        ]
+        res_sym = text_check.compare_page_text(req, obs_sym)
+        self.assertEqual(res_sym['decision'], 'uncertain')
+        self.assertEqual(len(res_sym['issues']), 1)
+        self.assertEqual(res_sym['issues'][0]['kind'], 'decorative_symbol')
+        self.assertEqual(res_sym['issues'][0]['severity'], 'minor')
+        self.assertEqual(res_sym['issues'][0]['certainty'], 'uncertain')
+        self.assertEqual(res_sym['issues'][0]['location'], '界面小符号')
+        # Short alphanumeric 'OK' in screen is NOT decorative
+        obs_alnum = [obs_sym[0], {**obs_sym[1], 'text': 'OK'}]
+        res_alnum = text_check.compare_page_text(req, obs_alnum)
+        self.assertEqual(res_alnum['decision'], 'differ')
+        self.assertEqual(res_alnum['issues'][0]['kind'], 'extra')
+        self.assertEqual(res_alnum['issues'][0]['severity'], 'major')
+        # Fuzzy typo on an uncertain block pairs as ONE difference issue (no missing + extra double-report)
+        req_dlg = [{'id': 'p1_d1', 'kind': 'prose', 'text': '相同参数，取出结果。', 'source': 'panel_1.dialogue_1', 'speaker': '阿明', 'panel': 1, 'role': 'dialogue', 'line': 1}]
+        obs_fuzzy_unc = [{'id': 'b1', 'text': '相同参数，取出结过。', 'order': 1, 'readable': 'uncertain', 'speaker': '阿明', 'object_id': 'd1', 'panel': 1, 'region': 'dialogue'}]
+        res_fu = text_check.compare_page_text(req_dlg, obs_fuzzy_unc)
+        self.assertEqual(res_fu['decision'], 'uncertain')
+        self.assertEqual(len(res_fu['issues']), 1)
+        self.assertEqual(res_fu['issues'][0]['kind'], 'difference')
+        self.assertEqual(res_fu['issues'][0]['severity'], 'major')
+        self.assertEqual(res_fu['issues'][0]['certainty'], 'uncertain')
+        self.assertEqual(res_fu['issues'][0]['location'], '第 1 格 · 对白 1')
+        # Confirmed major difference + minor uncertain_match -> decision stays 'differ'
+        reqs_mix = [
+            {'id': 'title', 'kind': 'prose', 'text': '缓存机制', 'source': 'title', 'speaker': '', 'panel': 0, 'role': 'title', 'line': 0},
+            req_dlg[0],
+        ]
+        obs_mix = [
+            {'id': 'b0', 'text': '缓存机制', 'order': 1, 'readable': 'uncertain', 'speaker': '', 'object_id': 't0', 'panel': 0, 'region': 'title'},
+            {'id': 'b1', 'text': '相同参数，取出结过。', 'order': 2, 'readable': 'readable', 'speaker': '阿明', 'object_id': 'd1', 'panel': 1, 'region': 'dialogue'},
+        ]
+        res_mix = text_check.compare_page_text(reqs_mix, obs_mix)
+        self.assertEqual(res_mix['decision'], 'differ')
+        self.assertEqual({i['kind'] for i in res_mix['issues']}, {'uncertain_match', 'difference'})
+
+    def test_composite_minor_page_and_wrapped_bubble_with_typo_no_double_report(self):
+        # Composite page: uncertain verbatim title + wrapped uncertain dialogue with speaker+quotes + terminal '>'
+        reqs = [
+            {'id': 'title', 'kind': 'prose', 'text': '合上电脑以后，谁帮我盯着？', 'source': 'title', 'speaker': '', 'panel': 0, 'role': 'title', 'line': 0},
+            {'id': 'p2_s', 'kind': 'screen', 'text': 'pytest -q', 'source': 'panel_2.screen_text', 'speaker': '', 'panel': 2, 'role': 'screen', 'line': 0},
+            {'id': 'p4_d1', 'kind': 'prose', 'text': '等会儿有人再推代码，测试又挂了呢？', 'source': 'panel_4.dialogue_1', 'speaker': '小林', 'panel': 4, 'role': 'dialogue', 'line': 1},
+        ]
+        obs = [
+            {'id': 'b1', 'text': '合上电脑以后，谁帮我盯着？', 'order': 1, 'readable': 'uncertain', 'speaker': '', 'object_id': 't1', 'panel': 0, 'region': 'title'},
+            {'id': 'b2', 'text': '>', 'order': 2, 'readable': 'readable', 'speaker': '', 'object_id': 's0', 'panel': 2, 'region': 'screen'},
+            {'id': 'b3', 'text': 'pytest -q', 'order': 3, 'readable': 'readable', 'speaker': '', 'object_id': 's1', 'panel': 2, 'region': 'screen'},
+            {'id': 'b4', 'text': '小林：「等会儿有人再推\n代码，测试又挂了呢？」', 'order': 4, 'readable': 'uncertain', 'speaker': '小林', 'object_id': 'd4', 'panel': 4, 'region': 'dialogue'},
+        ]
+        res = text_check.compare_page_text(reqs, obs)
+        self.assertEqual(res['decision'], 'uncertain')
+        self.assertEqual(res['summary'], '核心文案已对齐，有 3 处轻微提示建议目视确认。')
+        self.assertTrue(all(i['severity'] == 'minor' for i in res['issues']))
+        self.assertEqual([i['kind'] for i in res['issues']], ['uncertain_match', 'uncertain_match', 'decorative_symbol'])
+        # Wrapped bubble across 2 same-object blocks with a 1-char typo -> single difference, zero missing/extra
+        req_only_dlg = [reqs[2]]
+        obs_typo_wrapped = [
+            {'id': 'b1', 'text': '小林：「等会儿有人再推', 'order': 1, 'readable': 'readable', 'speaker': '小林', 'object_id': 'd4', 'panel': 4, 'region': 'dialogue'},
+            {'id': 'b2', 'text': '代码，测试又跨了呢？」', 'order': 2, 'readable': 'readable', 'speaker': '小林', 'object_id': 'd4', 'panel': 4, 'region': 'dialogue'},
+        ]
+        res_tw = text_check.compare_page_text(req_only_dlg, obs_typo_wrapped)
+        self.assertEqual(res_tw['decision'], 'differ')
+        self.assertEqual([(i['kind'], i['location']) for i in res_tw['issues']], [('difference', '第 4 格 · 对白 1')])
+
+
+class BindingAndVisualReviewTests(unittest.TestCase):
+    def test_binding_and_reuse_invalidation(self):
+        bound = text_check.text_check_binding('p1', 'a' * 64, 'b' * 64, 'gpt-5')
+        saved = {'binding': bound, 'decision': 'pass', 'observations': []}
+        self.assertTrue(text_check.is_check_reusable(saved, bound))
+        self.assertFalse(text_check.is_check_reusable(saved, text_check.text_check_binding('p1', 'c' * 64, 'b' * 64, 'gpt-5')))
+        self.assertFalse(text_check.is_check_reusable(saved, text_check.text_check_binding('p1', 'a' * 64, 'd' * 64, 'gpt-5')))
+        self.assertFalse(text_check.is_check_reusable(saved, text_check.text_check_binding('p1', 'a' * 64, 'b' * 64, 'gpt-5-mini')))
+        self.assertFalse(text_check.is_check_reusable({**saved, 'decision': 'guessed'}, bound))
+        self.assertFalse(text_check.is_check_reusable({**saved, 'observations': None}, bound))
+        self.assertFalse(text_check.is_check_reusable(None, bound))
+
+    def test_evaluate_visual_review_all_decisions_and_salvage(self):
+        bound = text_check.text_check_binding('p1', 'a' * 64, 'b' * 64, 'gpt-5')
+        # Pass
+        ok = text_check.evaluate_visual_review(_review_payload(), bound)
+        self.assertEqual(ok['decision'], 'pass')
+        self.assertEqual(ok['format_errors'], [])
+        # Revise (including cited summary on intent)
+        issue_1 = {'id': 'copy-1', 'requirement': 'copy', 'location': '第1格', 'observed': '结过', 'expected': '结果', 'instruction': '改为结果'}
+        rev = text_check.evaluate_visual_review(
+            _review_payload(statuses={'copy': 'change', 'intent': 'change'}, evidences={'intent': '见 copy-1'}, issues=[issue_1]), bound,
+        )
+        self.assertEqual(rev['decision'], 'revise')
+        # Uncertain
+        unc = text_check.evaluate_visual_review(_review_payload(statuses={'copy': 'uncertain'}), bound)
+        self.assertEqual(unc['decision'], 'uncertain')
+        # Stopped: revision introduces new issue
+        issue_new = {'id': 'comp-2', 'requirement': 'composition', 'location': '第2格', 'observed': '气泡遮脸', 'expected': '不遮挡', 'instruction': '移开气泡'}
+        stopped_new = text_check.evaluate_visual_review(
+            _review_payload(
+                statuses={'composition': 'change'},
+                issues=[issue_new],
+                previous_issues=[{'id': 'copy-1', 'status': 'resolved', 'evidence': '已修正'}],
+            ),
+            bound, revision={'issues': [issue_1]},
+        )
+        self.assertEqual(stopped_new['decision'], 'stopped')
+        self.assertIn('新问题', stopped_new['stop_reason'])
+        # Stopped: zero prior issues resolved (also verifies alias matching!)
+        aliased_issue = {**issue_1, 'id': 'renamed-id'}
+        stopped_zero = text_check.evaluate_visual_review(
+            _review_payload(
+                statuses={'copy': 'change'},
+                issues=[aliased_issue],
+                previous_issues=[{'id': 'renamed-id', 'status': 'remaining', 'evidence': '仍为结过'}],
+            ),
+            bound, revision={'issues': [issue_1]},
+        )
+        self.assertEqual(stopped_zero['decision'], 'stopped')
+        self.assertIn('没有解决', stopped_zero['stop_reason'])
+        self.assertEqual(stopped_zero['issues'][0]['id'], 'copy-1')
+        # Format error salvages valid issues and never trusts fake passed flag
+        bad = text_check.evaluate_visual_review(
+            {'passed': True, 'summary': '格式缺损', 'checks': [], 'issues': [issue_1, {'id': ''}], 'previous_issues': []},
+            bound,
+        )
+        self.assertEqual(bad['decision'], 'format')
+        self.assertEqual(len(bad['format_errors']), 1)
+        self.assertEqual(bad['issues'], [issue_1])
+
+    def test_evaluate_visual_review_malformed_revision_shapes_fail_closed(self):
+        bound = text_check.text_check_binding('p1', 'a' * 64, 'b' * 64, 'gpt-5')
+        issue_1 = {'id': 'copy-1', 'requirement': 'copy', 'location': '第1格', 'observed': '结过', 'expected': '结果', 'instruction': '改为结果'}
+        # Non-list previous_issues with revision context must not raise TypeError
+        res_int_prev = text_check.evaluate_visual_review(
+            {'summary': '坏结构', 'checks': [], 'issues': [issue_1], 'previous_issues': 123},
+            bound, revision={'issues': [issue_1]},
+        )
+        self.assertEqual(res_int_prev['decision'], 'format')
+        self.assertEqual(res_int_prev['issues'], [issue_1])
+        # Unhashable issue id & unhashable previous_issues id must fail closed to format
+        unhashable_issue = {**issue_1, 'id': ['x']}
+        res_unhash = text_check.evaluate_visual_review(
+            {'summary': '坏ID', 'checks': [], 'issues': [unhashable_issue, issue_1], 'previous_issues': [{'id': ['y'], 'status': 'remaining', 'evidence': '仍存在'}]},
+            bound, revision={'issues': [issue_1]},
+        )
+        self.assertEqual(res_unhash['decision'], 'format')
+        self.assertEqual(res_unhash['issues'], [issue_1])
+
+
+class PromptsAndSchemaTests(unittest.TestCase):
+    def test_schemas_validate_fixtures_via_backend(self):
+        spec = _sample_storyboard()
+        validated = validate_json_output(json.dumps(spec, ensure_ascii=False), prompts.STORYBOARD_SCHEMA)
+        self.assertEqual(validated['title'], spec['title'])
+        rewrite_obj = {'page': spec['pages'][0], 'summary': '重写了第1页对白节奏。'}
+        validate_json_output(json.dumps(rewrite_obj, ensure_ascii=False), prompts.PAGE_REWRITE_SCHEMA)
+        pub_obj = {
+            'titles': [{'text': '标题1'}],
+            'bodies': [{'angle': '机制拆解', 'text': '正文1'}],
+            'hashtags': [{'text': '#知识漫画 #缓存'}],
+        }
+        validate_json_output(json.dumps(pub_obj, ensure_ascii=False), prompts.PUBLICATION_SCHEMA)
+        validate_json_output(json.dumps(_review_payload(), ensure_ascii=False), text_check.REVIEW_SCHEMA)
+        with self.assertRaises(ExecutionError):
+            validate_json_output(json.dumps({**pub_obj, 'extra': 1}, ensure_ascii=False), prompts.PUBLICATION_SCHEMA)
+
+    def test_prompt_builders_and_stream_title_extraction(self):
+        spec = _sample_storyboard()
+        inst = prompts.compose_instructions('', '多用生活类比', {'palette': '蓝橙', 'text_style': '口语精炼'})
+        self.assertIn(models.DEFAULT_SYSTEM_PROMPT, inst)
+        self.assertIn('多用生活类比', inst)
+        self.assertIn('蓝橙', inst)
+
+        disc_no_title = prompts.discussion_prompt('参考材料', [{'role': 'user', 'content': '讲缓存'}], '怎么切分 4 页？')
+        self.assertIn('不要输出 JSON', disc_no_title)
+        self.assertNotIn('[[TITLE:', disc_no_title)
+        disc_title = prompts.discussion_prompt('', [], '讲讲缓存机制', need_title=True)
+        self.assertIn('[[TITLE:', disc_title)
+
+        self.assertEqual(prompts.extract_stream_title('讨论正文。\n\n[[TITLE: 缓存抽屉原理]]\n'), ('讨论正文。', '缓存抽屉原理'))
+        self.assertEqual(prompts.extract_stream_title('讨论正文。\n[[TITLE：全角冒号标题]]'), ('讨论正文。', '全角冒号标题'))
+        self.assertEqual(prompts.extract_stream_title('讨论正文。\n[[TITLE:]]'), ('讨论正文。', ''))
+        self.assertEqual(prompts.extract_stream_title('讨论正文。\n[[TITLE:   ]]'), ('讨论正文。', ''))
+        self.assertEqual(prompts.extract_stream_title('讨论正文。\n[[TITLE: 「缓存抽屉」]]'), ('讨论正文。', '缓存抽屉'))
+        self.assertEqual(prompts.extract_stream_title('讨论正文。\n[[TITLE: "Cache 101"]]'), ('讨论正文。', 'Cache 101'))
+        clean_long, capped_title = prompts.extract_stream_title('讨论正文。\n[[TITLE: ' + '标' * 80 + ']]')
+        self.assertEqual(clean_long, '讨论正文。')
+        self.assertEqual(len(capped_title), 60)
+        self.assertEqual(prompts.extract_stream_title('纯正文没有标记'), ('纯正文没有标记', ''))
+
+        sb_p = prompts.storyboard_prompt('资料', [], '拆成 4 页', default_appendix=True)
+        self.assertIn('appendix', sb_p)
+        rw_p = prompts.page_rewrite_prompt(spec, 'p2', '增加一个比喻')
+        self.assertIn('2/4', rw_p)
+        self.assertIn('增加一个比喻', rw_p)
+
+        refs = (
+            {'label': '阿明三视图', 'use': 'appearance', 'note': '保持眼镜'},
+            {'label': '   ', 'name': '画风样本', 'use_mode': 'style'},
+            {'label': '   ', 'name': '  ', 'use_mode': 'composition'},
+        )
+        draw_p2 = prompts.full_page_draw_prompt(spec, 'p2', {'palette': '清爽蓝橙'}, refs)
+        self.assertIn('image_gen', draw_p2)
+        self.assertIn('2/4', draw_p2)
+        self.assertIn('系列副标题', draw_p2)
+        self.assertIn('阿明三视图', draw_p2)
+        self.assertIn('第 2 张附图（画风样本 · 用途：画风配色）', draw_p2)
+        self.assertIn('第 3 张附图（参考图 3 · 用途：分格构图）', draw_p2)
+
+        draw_app = prompts.full_page_draw_prompt(spec, 'appendix')
+        self.assertIn('附页', draw_app)
+        self.assertIn('你在项目里怎么设 TTL？', draw_app)
+        # Dialogue bubble drawing rules forbid drawing speaker prefix or outer quotes into bubbles
+        self.assertIn('不要把「说话人：」或外层「」画进气泡', draw_p2)
+        self.assertIn('对白气泡（说话人：小柚，气泡尾巴指向该角色；气泡内只画下方纯对白，不要把人名、冒号或外层引号画进气泡）：命中直接返回。', draw_p2)
+        self.assertNotIn('精确对白：小柚：「命中直接返回。」', draw_p2)
+        # Empty speaker dialogue omits speaker attribution while forbidding outer quotes
+        spec_no_spk = json.loads(json.dumps(spec))
+        spec_no_spk['pages'][1]['panels'][0]['dialogue'][0]['speaker'] = ''
+        draw_no_spk = prompts.full_page_draw_prompt(spec_no_spk, 'p2')
+        self.assertIn('对白气泡（气泡内只画下方纯对白，不要额外加外层引号）：命中直接返回。', draw_no_spk)
+
+        rev_p = prompts.targeted_revision_prompt(
+            spec, 'p1',
+            [{'id': 'text-difference-p1_d1', 'location': '第 1 格 · 对白 1', 'observed': '结过', 'expected': '结果', 'instruction': '改为结果'}],
+            user_note='顺便把气泡留白调大一点', references_meta=refs[:1],
+        )
+        self.assertIn('第 1 张附图：当前待修订的候选整页', rev_p)
+        self.assertIn('text-difference-p1_d1', rev_p)
+        self.assertIn('顺便把气泡留白调大一点', rev_p)
+        self.assertIn('第 2 张附图（阿明三视图', rev_p)
+        self.assertIn('不要把「说话人：」或外层「」画进气泡', rev_p)
+
+        vr_p = prompts.visual_review_prompt(spec, 'p1', {'issues': [{'id': 'copy-1'}]})
+        for dim in text_check.REVIEW_CRITERIA:
+            self.assertIn(dim, vr_p)
+        self.assertIn('1/4', vr_p)
+
+        pub_p = prompts.publication_prompt(spec, '偏工程师语气', {'titles': 4, 'bodies': 2, 'hashtags': 5})
+        self.assertIn('titles 恰好 4 条', pub_p)
+        self.assertIn('bodies 恰好 2 条', pub_p)
+        self.assertIn('hashtags 恰好 5 组', pub_p)
+        self.assertIn('不要按分格逐格复述', pub_p)
+
+    def test_module_import_boundaries_are_pure(self):
+        forbidden = {'os', 'pathlib', 'sqlite3', 'subprocess', 'urllib', 'http', 'creative', 'assessment', 'production', 'execution', 'contracts', 'store'}
+        for rel, allowed_local in (('text_check.py', {'backend', 'models'}), ('prompts.py', {'models'})):
+            tree = ast.parse((PACKAGE / 'comic_workbench' / rel).read_text(encoding='utf-8'))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        self.assertNotIn(alias.name.split('.')[0], forbidden)
+                elif isinstance(node, ast.ImportFrom):
+                    mod = (node.module or '').split('.')[0]
+                    self.assertNotIn(mod, forbidden)
+                    if node.level > 0:
+                        self.assertIn(mod, allowed_local, f'{rel} imported disallowed local module: {mod}')
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)

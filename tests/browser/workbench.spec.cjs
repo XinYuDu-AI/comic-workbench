@@ -1,0 +1,293 @@
+const { test, expect } = require('@playwright/test');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { execFileSync } = require('child_process');
+
+const root = process.env.COMIC_BROWSER_ROOT;
+if (!root) throw new Error('COMIC_BROWSER_ROOT must name an explicit isolated library');
+const writable = process.env.COMIC_BROWSER_MUTATE === 'isolated';
+const home = process.env.HOME || os.homedir();
+const rawXdg = (process.env.XDG_DATA_HOME || '').trim();
+const xdgData = rawXdg
+  ? (rawXdg === '~' ? home : rawXdg.startsWith('~/') ? path.join(home, rawXdg.slice(2)) : rawXdg)
+  : path.join(home, '.local/share');
+const protectedDirs = [
+  path.join(home, 'Library/Application Support/ComicWorkbench'),
+  path.join(home, '.local/share/ComicWorkbench'),
+  path.join(xdgData, 'ComicWorkbench'),
+].map((dir) => {
+  let resolved = path.resolve(dir);
+  try { if (fs.existsSync(dir)) resolved = fs.realpathSync(dir); } catch { /* sandbox may deny lstat */ }
+  return resolved;
+});
+if (writable && protectedDirs.includes(fs.realpathSync(root))) {
+  throw new Error('Mutation of daily library forbidden');
+}
+const session = JSON.parse(fs.readFileSync(path.join(root, '.studio-session.json'), 'utf8'));
+if (new URL(session.base).hostname !== '127.0.0.1' || new URL(session.base).protocol !== 'http:') {
+  throw new Error('Only local HTTP sessions are allowed');
+}
+const fixtureWorkId = process.env.COMIC_BROWSER_WORK || JSON.parse(fs.readFileSync(path.join(root, 'fixture.json'), 'utf8')).work;
+const headers = { Authorization: `Bearer ${session.token}` };
+
+async function openWorkbench(page, viewport = { width: 1440, height: 900 }) {
+  await page.setViewportSize(viewport);
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  page.on('console', (msg) => {
+    if (msg.type() === 'error' && msg.text().includes('Content Security Policy')) errors.push(msg.text());
+  });
+  await page.route('**/*', (route) => {
+    const u = new URL(route.request().url());
+    return u.origin === session.base || ['blob:', 'data:'].includes(u.protocol) ? route.continue() : route.abort();
+  });
+  await page.goto(session.url);
+  await expect(page.locator('#connectionStatus')).toContainText('Codex 已连接');
+  return errors;
+}
+
+async function selectFixtureWork(page) {
+  const btn = page.locator(`#libraryNav button[data-work-id="${fixtureWorkId}"]`);
+  await expect(btn).toBeVisible();
+  await btn.click();
+  await expect(page.locator('#downloadZip')).toBeEnabled();
+}
+
+test('desktop gallery images, blind text check diff, lightbox, revision, and ZIP export', async ({ page }, info) => {
+  const errors = await openWorkbench(page);
+  await selectFixtureWork(page);
+
+  await page.getByRole('tab', { name: '画稿与审阅' }).click();
+  const imgs = page.locator('#paneGallery img.gallery-img');
+  await expect(imgs).toHaveCount(2);
+  await expect.poll(() => imgs.evaluateAll((arr) => arr.every((i) => i.complete && i.naturalWidth > 0 && i.src.startsWith('blob:')))).toBeTruthy();
+
+  await imgs.first().click();
+  await expect(page.locator('#lightboxDialog')).toBeVisible();
+  await expect.poll(() => page.locator('#lightboxImg').evaluate((i) => i.complete && i.naturalWidth > 0)).toBeTruthy();
+  await page.locator('#lightboxCloseBtn').click();
+  await expect(page.locator('#lightboxDialog')).toBeHidden();
+
+  const p1Card = page.locator('#paneGallery article[data-page-key="p1"]');
+  await expect(p1Card).toContainText('疑似差异');
+  const mainIssues = p1Card.locator('> .issue-list');
+  await expect(mainIssues).toContainText('第 1 格 · 对白 1');
+  await expect(mainIssues).toContainText('文字差异');
+  await expect(p1Card).not.toContainText('panel_1.dialogue_1');
+  await expect(p1Card).not.toContainText('（没有读到）');
+  await expect(p1Card).not.toContainText('（原稿没有这处文字）');
+
+  const minorDetails = p1Card.locator('details.minor-issues');
+  await expect(minorDetails).toBeVisible();
+  await expect(minorDetails).not.toHaveAttribute('open', '');
+  await expect(minorDetails.locator('summary')).toContainText('轻微提示（2 项');
+  await minorDetails.locator('summary').click();
+  await expect(minorDetails).toContainText('主标题');
+  await expect(minorDetails).toContainText('界面小符号');
+  await expect(minorDetails).toContainText('>');
+
+  const firstCheck = mainIssues.locator('.issue-item input[type="checkbox"]').first();
+  await expect(firstCheck).toBeVisible();
+  await firstCheck.check();
+  const noteInput = p1Card.getByLabel('p1 补充修订说明');
+  await noteInput.fill('保留原有构图；触发命令拦截测试');
+  await p1Card.getByRole('button', { name: '按勾选问题修此页' }).click();
+
+  // Failure recovery: plain-Chinese notice + inline box, no raw zsh headline, preserved note & checkbox
+  const errBox = p1Card.locator('.page-error-box');
+  await expect(errBox).toBeVisible({ timeout: 20000 });
+  await expect(errBox.locator('.notice-msg')).toContainText('自动拦下');
+  await expect(errBox.locator('.notice-msg')).not.toContainText('/bin/zsh');
+  await expect(errBox.locator('.notice-msg')).not.toContainText('commandExecution');
+  await expect(page.locator('#notice .notice-msg')).toContainText('自动拦下');
+  await expect(page.locator('#notice .notice-msg')).not.toContainText('/bin/zsh');
+  await expect(noteInput).toHaveValue('保留原有构图；触发命令拦截测试');
+  await expect(firstCheck).toBeChecked();
+
+  // Collapsible technical detail expands cleanly
+  const errDetail = errBox.locator('details.notice-detail');
+  await expect(errDetail).not.toHaveAttribute('open', '');
+  await errDetail.locator('summary').click();
+  await expect(errDetail.locator('pre')).toContainText('policy_violation');
+
+  // Dismiss top notice via close button
+  await page.locator('#notice').getByRole('button', { name: '关闭提示' }).click();
+  await expect(page.locator('#notice')).toBeHidden();
+
+  // One-click inline retry succeeds, creates 版本 2, clears note and error box
+  await errBox.getByRole('button', { name: '重试本次修订' }).click();
+  await expect(p1Card.getByRole('button', { name: '版本 2' })).toBeVisible({ timeout: 20000 });
+  await expect(errBox).toHaveCount(0);
+  await expect(noteInput).toHaveValue('');
+  await p1Card.getByRole('button', { name: '版本 2' }).click();
+  await expect(p1Card).toContainText('完全一致');
+  await p1Card.getByRole('button', { name: '设为采用' }).click();
+  await expect(p1Card.getByRole('button', { name: '已采用', exact: true })).toBeDisabled();
+
+  const dlWait = page.waitForEvent('download');
+  await page.locator('#downloadZip').click();
+  const download = await dlWait;
+  const zipPath = info.outputPath('delivery.zip');
+  await download.saveAs(zipPath);
+  const names = JSON.parse(execFileSync('python3', ['-c', 'import zipfile,json,sys; print(json.dumps(sorted(zipfile.ZipFile(sys.argv[1]).namelist())))', zipPath], { encoding: 'utf8' }));
+  expect(names).toEqual(expect.arrayContaining(['pages/01_p1.png', 'pages/02_app1.png', 'storyboard.json', 'storyboard.md', 'publication.json', 'publication.md', 'report.json']));
+  expect(errors).toEqual([]);
+});
+
+test('desktop storyboard editing, live marks, and persistence across reload', async ({ page }) => {
+  const errors = await openWorkbench(page);
+  await selectFixtureWork(page);
+
+  await page.getByRole('tab', { name: '分镜与文案' }).click();
+  const titleInput = page.locator('#paneStoryboard').getByLabel('漫画标题');
+  await expect(titleInput).toHaveValue('浏览器合成验收');
+  await titleInput.fill('浏览器合成验收·修订版');
+  await expect(page.locator('#paneStoryboard')).toContainText('有未保存修改');
+
+  await page.locator('#paneStoryboard').getByRole('button', { name: '+ 添加页面' }).click();
+  await expect(page.locator('#paneStoryboard article[data-page-key="p1"]')).toContainText('1/2');
+  await page.locator('#paneStoryboard article').last().getByRole('button', { name: '删页' }).click();
+  await expect(page.locator('#paneStoryboard article[data-page-key="p1"]')).toContainText('1/1');
+
+  await page.locator('#paneStoryboard').getByRole('button', { name: '保存分镜' }).click();
+  await expect(page.locator('#notice')).toContainText('分镜已保存');
+
+  await page.reload();
+  await selectFixtureWork(page);
+  await expect(page.locator('#paneStoryboard').getByLabel('漫画标题')).toHaveValue('浏览器合成验收·修订版');
+  expect(errors).toEqual([]);
+});
+
+test('desktop chat streaming, draft auto-save, auto-title, and storyboard generation', async ({ page }) => {
+  const errors = await openWorkbench(page);
+  await page.locator('#newWorkBtn').click();
+  const composer = page.locator('#composerInput');
+  await expect(composer).toBeFocused();
+  await composer.fill('想画一篇讲图书馆索引卡片如何加快查找的漫画。');
+  await expect(page.locator('#draftStatus')).toContainText('草稿已自动保存');
+
+  await page.reload();
+  await expect(composer).toHaveValue('想画一篇讲图书馆索引卡片如何加快查找的漫画。');
+
+  await page.locator('#sendDiscussBtn').click();
+  const assistantBody = page.locator('#messages .message.assistant .body.md-body');
+  await expect(assistantBody).toContainText('图书馆目录柜');
+  await expect(assistantBody.locator('strong')).toContainText('《图书馆目录的原理》');
+  await expect(assistantBody.locator('code')).toContainText('SELECT');
+  await expect(assistantBody.locator('ul li')).toHaveCount(2);
+  await expect(assistantBody).not.toContainText('**');
+  await expect(page.locator('#messages .message.user .body')).not.toHaveClass(/md-body/);
+  await expect(page.locator('#workTitle')).toHaveText('图书馆目录的原理');
+
+  await page.locator('#generateStoryboardBtn').click();
+  await expect(page.getByRole('tab', { name: '分镜与文案' })).toHaveAttribute('aria-selected', 'true');
+  await expect(page.locator('#paneStoryboard').getByLabel('漫画标题')).toHaveValue('合成生成分镜漫画');
+  expect(errors).toEqual([]);
+});
+
+test('desktop mix-and-match publication copy and manual candidate preservation', async ({ page }) => {
+  const errors = await openWorkbench(page);
+  await selectFixtureWork(page);
+
+  await page.getByRole('tab', { name: '发布文案' }).click();
+  await page.locator('#panePublication').getByLabel('发布文案写作要求').fill('简洁克制，突出检索原理');
+  await page.locator('#panePublication').getByRole('button', { name: '生成文案候选' }).click();
+
+  await expect(page.locator('#panePublication')).toContainText('合成标题 1');
+  await page.getByRole('button', { name: '选用标题候选1' }).click();
+  await page.getByRole('button', { name: '选用正文候选2' }).click();
+  await page.getByRole('button', { name: '选用Hashtag候选3' }).click();
+
+  const preview = page.locator('.pub-preview');
+  await expect(preview).toContainText('合成标题 1');
+  await expect(preview).toContainText('第 2 版合成发布正文');
+  await expect(preview).toContainText('#合成标签3');
+
+  await page.getByLabel('新增标题候选').fill('手动补充的新标题');
+  await page.getByRole('button', { name: '保存标题为新候选' }).click();
+  await expect(page.locator('#panePublication')).toContainText('手动补充的新标题');
+  await expect(page.locator('#panePublication')).toContainText('标题候选（4）');
+  expect(errors).toEqual([]);
+});
+
+test('desktop projects, trash restore, and settings persistence', async ({ page }) => {
+  const errors = await openWorkbench(page);
+
+  await page.locator('#newProjectBtn').click();
+  await page.locator('#projectNameInput').fill('测试系列项目');
+  await page.locator('#projectDescInput').fill('用于验证项目设置与废纸篓');
+  await page.locator('#projectCharsInput').fill('蓝色围巾馆长');
+  await page.locator('#projectSaveBtn').click();
+
+  const group = page.locator('.project-group').filter({ hasText: '测试系列项目' });
+  await expect(group).toBeVisible();
+  await group.getByRole('button', { name: '+ 新建作品' }).click();
+  await expect(page.locator('#composerProject')).toContainText('测试系列项目');
+
+  const memberRow = group.locator('.shelf-row').first();
+  await memberRow.locator('.more-btn').click();
+  await page.getByRole('menuitem', { name: '移到废纸篓' }).click();
+  await page.locator('#confirmOkBtn').click();
+  await expect(group.locator('.shelf-row')).toHaveCount(0);
+
+  await page.locator('#trashBtn').click();
+  await expect(page.locator('#trashDialog')).toBeVisible();
+  await page.locator('#trashList button').first().click();
+  await page.locator('#trashCloseBtn').click();
+  await expect(group.locator('.shelf-row')).toHaveCount(1);
+
+  await page.locator('#settingsBtn').click();
+  const dlg = page.locator('#settingsDialog');
+  await expect(dlg).toBeVisible();
+  await dlg.getByRole('button', { name: '检查可用模型' }).click();
+  await dlg.getByLabel('Codex 模型').selectOption('fixture-b');
+  await dlg.getByText('运行详情', { exact: true }).click();
+  await expect(dlg.locator('#runtimeInfo')).toContainText(root);
+  await dlg.getByRole('button', { name: '保存设置' }).click();
+  await expect(dlg).toBeHidden();
+
+  const saved = await (await page.request.get(`${session.base}/api/settings`, { headers })).json();
+  expect(saved.model).toBe('fixture-b');
+  expect(errors).toEqual([]);
+});
+
+test('narrow mobile 390x844 has zero horizontal overflow and preserves state', async ({ page }) => {
+  const errors = await openWorkbench(page, { width: 390, height: 844 });
+
+  const checkOverflow = async () => {
+    const dims = await page.evaluate(() => ({ sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth }));
+    expect(dims.sw).toBeLessThanOrEqual(dims.cw);
+  };
+  await checkOverflow();
+
+  await page.locator('#openShelf').click();
+  await expect(page.locator('#shelfDrawer')).toBeVisible();
+  await page.locator(`#shelfDrawer button[data-work-id="${fixtureWorkId}"]`).click();
+  await expect(page.locator('#shelfDrawer')).toBeHidden();
+  await expect(page.locator('#downloadZip')).toBeEnabled();
+  await checkOverflow();
+
+  const composer = page.locator('#composerInput');
+  await composer.fill('移动端正在输入的草稿');
+  await page.locator('#paneStudio').click();
+  await page.getByRole('tab', { name: '画稿与审阅' }).click();
+  await expect(page.locator('#paneGallery img.gallery-img').first()).toBeVisible();
+  await checkOverflow();
+
+  await page.locator('#paneChat').click();
+  await expect(composer).toHaveValue('移动端正在输入的草稿');
+  await page.locator('#paneStudio').click();
+  await expect(page.getByRole('tab', { name: '画稿与审阅' })).toHaveAttribute('aria-selected', 'true');
+  await checkOverflow();
+  expect(errors).toEqual([]);
+});
+
+test('exit button cleanly shuts down isolated server', async ({ page }) => {
+  test.skip(!writable, 'Only shut down isolated fixture server');
+  const errors = await openWorkbench(page);
+  await page.locator('#quitBtn').click();
+  await page.locator('#confirmOkBtn').click();
+  await expect(page.locator('body')).toContainText('工作台已关闭');
+  expect(errors).toEqual([]);
+});

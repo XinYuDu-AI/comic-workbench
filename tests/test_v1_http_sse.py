@@ -1,0 +1,1240 @@
+"""Stage 6 HTTP REST + SSE + entrypoint + legacy-removal verification suite."""
+
+from __future__ import annotations
+
+import ast
+import base64
+import http.client
+import io
+import json
+import os
+import socket
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import zipfile
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+from PIL import Image
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from comic_workbench import cli, runtime
+from comic_workbench import server as srv
+from comic_workbench.app import WorkbenchApp
+from comic_workbench.backend import (
+    ExecutionBackend,
+    ExecutionRequest,
+    ExecutionResult,
+)
+from comic_workbench.server import WorkbenchServer
+from comic_workbench.sse import SSEHub
+
+EXPECTED_CSP = (
+    "default-src 'self'; script-src 'self'; style-src 'self'; "
+    "img-src 'self' blob: data:; connect-src 'self'; frame-ancestors 'none'"
+)
+DELETED_LEGACY_MODULES = frozenset({
+    "adoption",
+    "art",
+    "assessment",
+    "codex_backend",
+    "comic_content",
+    "contracts",
+    "creative",
+    "execution",
+    "http",
+    "manuscript",
+    "precise_layout",
+    "production",
+    "project",
+    "project_creation",
+    "rendering",
+    "store",
+    "studio_http",
+    "versions",
+    "visual",
+    "visual_components",
+    "workbench",
+})
+
+
+def make_png_bytes(color: tuple[int, int, int] = (40, 120, 210)) -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 64), color).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def sample_storyboard(title: str = "HTTP 测试漫画") -> dict[str, Any]:
+    return {
+        "title": title,
+        "subtitle": "副标题",
+        "footer": "页脚",
+        "core_question": "HTTP 与 SSE 如何协作？",
+        "art_direction": "干净的现代知识漫画风格",
+        "characters": [{"name": "小蓝", "appearance": "蓝色连帽衫程序员"}],
+        "pages": [
+            {
+                "page_key": "page-1",
+                "role": "main",
+                "subtitle": "",
+                "page_label": "",
+                "purpose": "演示请求与推送",
+                "panels": [
+                    {
+                        "scene": "办公桌前盯着终端",
+                        "shot_focus": "近景",
+                        "dialogue": [{"speaker": "小蓝", "text": "连接成功！"}],
+                        "interface_label": "状态栏",
+                        "screen_text": "200 OK",
+                        "diagram": {"rows": [{"items": ["请求", "响应"]}]},
+                    }
+                ],
+            }
+        ],
+    }
+
+
+class FakeHTTPBackend(ExecutionBackend):
+    """Deterministic fake backend supporting chat deltas, draw, check, review, and gates."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.image_counter = 0
+        self.block_image_event: threading.Event | None = None
+        self.image_started_event: threading.Event | None = None
+        self.interaction_mode = False
+        self.interaction_gate: threading.Event | None = None
+        self.interaction_answer: dict[str, Any] | None = None
+        self.cancelled_tasks: set[str] = set()
+        self.text_read_mismatch = False
+
+    def probe(self) -> dict[str, Any]:
+        return {
+            "available": True,
+            "backend": "fake",
+            "logged_in": True,
+            "summary": "Fake backend ready",
+            "image_capability": "verified",
+        }
+
+    def start(self, request: ExecutionRequest, on_event: Any) -> ExecutionResult:
+        op = request.operation
+        if op == "discussion":
+            on_event({"type": "delta", "text": "第一段回答。"})
+            on_event({"type": "delta", "text": "第二段回答。\n[[TITLE: 自动生成的主题]]"})
+            return ExecutionResult(
+                text="第一段回答。第二段回答。\n[[TITLE: 自动生成的主题]]",
+                capabilities=("text",),
+            )
+        if op == "storyboard":
+            if "改写" in request.prompt or (
+                request.output_schema
+                and "summary" in (request.output_schema.get("properties") or {})
+            ):
+                page = sample_storyboard()["pages"][0]
+                page["purpose"] = "改写后的本页目标"
+                payload = {"page": page, "summary": "已按要求精简本页节奏。"}
+                return ExecutionResult(text=json.dumps(payload, ensure_ascii=False))
+            return ExecutionResult(
+                text=json.dumps(sample_storyboard(), ensure_ascii=False)
+            )
+        if op == "publication":
+            payload = {
+                "titles": [{"text": "标题方案一"}, {"text": "标题方案二"}],
+                "bodies": [{"angle": "实操", "text": "正文方案一"}],
+                "hashtags": [{"text": "#知识漫画 #工程实践"}],
+            }
+            return ExecutionResult(text=json.dumps(payload, ensure_ascii=False))
+        if op == "image":
+            if self.image_started_event is not None:
+                self.image_started_event.set()
+            if self.interaction_mode:
+                gate = threading.Event()
+                self.interaction_gate = gate
+                on_event({
+                    "type": "approval_required",
+                    "request_id": "req-approve-1",
+                    "interaction": {
+                        "kind": "approval",
+                        "title": "确认绘图",
+                        "message": "允许生成图片吗？",
+                        "options": [
+                            {"id": "accept", "label": "允许"},
+                            {"id": "decline", "label": "拒绝"},
+                        ],
+                    },
+                })
+                gate.wait(timeout=5.0)
+                if request.task_id in self.cancelled_tasks:
+                    raise InterruptedError()
+            if self.block_image_event is not None:
+                self.block_image_event.wait(timeout=5.0)
+                if request.task_id in self.cancelled_tasks:
+                    raise InterruptedError()
+            with self.lock:
+                self.image_counter += 1
+                idx = self.image_counter
+            img_path = request.work_dir / f"gen_{idx}.png"
+            img_path.parent.mkdir(parents=True, exist_ok=True)
+            img_path.write_bytes(make_png_bytes((30 + idx * 10, 100, 190)))
+            on_event({"type": "progress", "phase": "drawing", "message": "绘制完成"})
+            return ExecutionResult(
+                text="ok",
+                artifacts=(img_path,),
+                capabilities=("image",),
+                image_attempts=1,
+            )
+        if op == "text_read":
+            if self.text_read_mismatch:
+                obs = {
+                    "blocks": [
+                        {"role": "title", "text": "错别字标题", "legibility": "clear"},
+                        {"role": "dialogue", "text": "连接失败！", "legibility": "clear"},
+                        {"role": "page_mark", "text": "1/1", "legibility": "clear"},
+                    ],
+                    "overall_legibility": "clear",
+                    "notes": "",
+                }
+            else:
+                obs = {
+                    "blocks": [
+                        {"role": "title", "text": "HTTP 测试漫画", "legibility": "clear"},
+                        {"role": "subtitle", "text": "副标题", "legibility": "clear"},
+                        {"role": "dialogue", "text": "连接成功！", "legibility": "clear"},
+                        {"role": "interface", "text": "状态栏", "legibility": "clear"},
+                        {"role": "screen", "text": "200 OK", "legibility": "clear"},
+                        {"role": "diagram", "text": "请求 响应", "legibility": "clear"},
+                        {"role": "footer", "text": "页脚", "legibility": "clear"},
+                        {"role": "page_mark", "text": "1/1", "legibility": "clear"},
+                    ],
+                    "overall_legibility": "clear",
+                    "notes": "",
+                }
+            return ExecutionResult(text=json.dumps(obs, ensure_ascii=False))
+        if op == "review":
+            payload = {
+                "summary": "画面清晰，文字准确。",
+                "dimensions": {
+                    "text_fidelity": {"status": "pass", "detail": "文字准确"},
+                    "page_mark": {"status": "pass", "detail": "页码正确"},
+                    "visual_clarity": {"status": "pass", "detail": "构图清晰"},
+                    "character_consistency": {"status": "pass", "detail": "角色一致"},
+                    "story_flow": {"status": "pass", "detail": "节奏流畅"},
+                },
+                "issues": [],
+            }
+            return ExecutionResult(text=json.dumps(payload, ensure_ascii=False))
+        raise AssertionError(f"Unexpected operation: {op}")
+
+    def cancel(self, task_id: str) -> None:
+        self.cancelled_tasks.add(task_id)
+        if self.block_image_event is not None:
+            self.block_image_event.set()
+        if self.interaction_gate is not None:
+            self.interaction_gate.set()
+
+    def respond(self, task_id: str, request_id: str, answer: dict[str, Any]) -> None:
+        self.interaction_answer = {"task_id": task_id, "request_id": request_id, "answer": answer}
+        if self.interaction_gate is not None:
+            self.interaction_gate.set()
+
+
+def _probe_tcp_loopback() -> bool:
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv_sock:
+            srv_sock.bind(("127.0.0.1", 0))
+            srv_sock.listen(1)
+            port = srv_sock.getsockname()[1]
+            with socket.create_connection(("127.0.0.1", port), timeout=1.0):
+                return True
+    except PermissionError:
+        return False
+
+
+TCP_LOOPBACK_ALLOWED = _probe_tcp_loopback()
+
+
+class LiveServerHarness:
+    """Manage a real loopback WorkbenchServer bound to 127.0.0.1:0 in a background thread.
+
+    Uses real TCP loopback sockets when allowed, and seamlessly falls back to
+    kernel socketpair() fed into WorkbenchServer.process_request() when the
+    execution sandbox blocks AF_INET connect().
+    """
+
+    def __init__(self, root: Path, backend: FakeHTTPBackend, *, sse_heartbeat: float = 0.2) -> None:
+        self.root = root
+        self.backend = backend
+        self.token = "test-secret-token-123456"
+        self.app = WorkbenchApp(root, backend=backend)
+        self.server = WorkbenchServer(
+            ("127.0.0.1", 0), self.app, self.token, sse_heartbeat=sse_heartbeat
+        )
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def connect(self, timeout: float = 5.0) -> socket.socket:
+        if TCP_LOOPBACK_ALLOWED:
+            return socket.create_connection(("127.0.0.1", self.port), timeout=timeout)
+        client_sock, server_sock = socket.socketpair()
+        client_sock.settimeout(timeout)
+        self.server.process_request(server_sock, ("127.0.0.1", 0))
+        return client_sock
+
+    def close(self) -> None:
+        self.server.hub.close()
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=3.0)
+        self.app.close()
+
+    def request(
+        self,
+        method: str,
+        path: str,
+        body: Any = None,
+        *,
+        token: str | None = ...,  # type: ignore[assignment]
+        host: str | None = None,
+        origin: str | None = None,
+        content_type: str | None = "application/json",
+    ) -> tuple[int, dict[str, str], bytes]:
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        if not TCP_LOOPBACK_ALLOWED:
+            conn.sock = self.connect(timeout=10.0)
+        headers: dict[str, str] = {"Host": host or f"127.0.0.1:{self.port}"}
+        use_token = self.token if token is ... else token
+        if use_token is not None:
+            headers["Authorization"] = f"Bearer {use_token}"
+        if origin is not None:
+            headers["Origin"] = origin
+        raw: bytes | None = None
+        if body is not None:
+            if isinstance(body, (bytes, bytearray)):
+                raw = bytes(body)
+            elif isinstance(body, str):
+                raw = body.encode("utf-8")
+            else:
+                raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            if content_type is not None:
+                headers["Content-Type"] = content_type
+            headers["Content-Length"] = str(len(raw))
+        try:
+            try:
+                conn.request(method, path, body=raw, headers=headers)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            resp = conn.getresponse()
+            data = resp.read()
+            resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+            return resp.status, resp_headers, data
+        finally:
+            conn.close()
+
+    def json_req(self, method: str, path: str, body: Any = None, **kw: Any) -> tuple[int, Any]:
+        status, headers, raw = self.request(method, path, body=body, **kw)
+        self.assert_security_headers(headers)
+        return status, json.loads(raw.decode("utf-8")) if raw else None
+
+    @staticmethod
+    def assert_security_headers(headers: dict[str, str]) -> None:
+        assert headers.get("cache-control") == "no-store", headers
+        assert headers.get("x-content-type-options") == "nosniff", headers
+        assert headers.get("content-security-policy") == EXPECTED_CSP, headers
+
+
+def read_sse_events(
+    sock: socket.socket,
+    *,
+    stop_after: Any,
+    initial: bytes = b"",
+    timeout: float = 5.0,
+) -> tuple[list[tuple[str, dict[str, Any]]], list[str]]:
+    """Read SSE frames from a live socket until stop_after(events, comments) returns True."""
+    sock.settimeout(0.5)
+    buf = initial
+    events: list[tuple[str, dict[str, Any]]] = []
+    comments: list[str] = []
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        while b"\n\n" in buf:
+            raw_frame, buf = buf.split(b"\n\n", 1)
+            lines = raw_frame.decode("utf-8", errors="replace").splitlines()
+            ev_name = ""
+            data_lines: list[str] = []
+            for line in lines:
+                if line.startswith(":"):
+                    comments.append(line)
+                elif line.startswith("event:"):
+                    ev_name = line.split(":", 1)[1].strip()
+                elif line.startswith("data:"):
+                    data_lines.append(line.split(":", 1)[1].strip())
+            if ev_name and data_lines:
+                events.append((ev_name, json.loads("\n".join(data_lines))))
+        if stop_after(events, comments):
+            break
+        try:
+            chunk = sock.recv(4096)
+        except TimeoutError:
+            continue
+        if not chunk:
+            break
+        buf += chunk
+    return events, comments
+
+
+class TestSSEHubUnit(unittest.TestCase):
+    def test_publish_subscribe_unsubscribe_and_overflow(self) -> None:
+        hub = SSEHub(queue_size=2)
+        self.assertEqual(hub.subscriber_count(), 0)
+        self.assertEqual(hub.publish("idle.event", {"n": 0}), 1)
+
+        sid, q = hub.subscribe()
+        self.assertEqual(hub.subscriber_count(), 1)
+        hub.publish("ev.one", {"n": 1})
+        hub.publish("ev.two", {"n": 2})
+        # Queue is now full (size=2); publishing a 3rd drops oldest and pushes sync.required
+        seq3 = hub.publish("ev.three", {"n": 3})
+        self.assertEqual(seq3, 4)
+
+        f1 = q.get_nowait()
+        f2 = q.get_nowait()
+        assert f1 is not None and f2 is not None
+        self.assertIn(b"event: ev.two\n", f1)
+        self.assertIn(b"event: sync.required\n", f2)
+        self.assertIn(b'"reason":"slow_consumer"', f2)
+
+        hub.unsubscribe(sid)
+        self.assertEqual(hub.subscriber_count(), 0)
+
+    def test_close_delivers_sentinel_even_when_queue_full(self) -> None:
+        hub = SSEHub(queue_size=1)
+        _sid, q = hub.subscribe()
+        hub.publish("ev.fill", {"full": True})
+        self.assertTrue(q.full())
+        hub.close()
+        self.assertIsNone(q.get_nowait())
+        # Subscribing after close immediately yields None sentinel
+        _sid2, q2 = hub.subscribe()
+        self.assertIsNone(q2.get_nowait())
+
+
+class TestHTTPAuthSecurityAndStatic(unittest.TestCase):
+    def setUp(self) -> None:
+        self.td = tempfile.TemporaryDirectory(prefix="cw-v1-http-sec-")
+        self.backend = FakeHTTPBackend()
+        self.h = LiveServerHarness(Path(self.td.name), self.backend)
+
+    def tearDown(self) -> None:
+        self.h.close()
+        self.td.cleanup()
+
+    def test_auth_host_origin_and_headers(self) -> None:
+        # Missing token
+        st, hdrs, _ = self.h.request("GET", "/api/library", token=None)
+        self.assertEqual(st, 403)
+        self.h.assert_security_headers(hdrs)
+        # Wrong token
+        st, _, _ = self.h.request("GET", "/api/library", token="wrong-token")
+        self.assertEqual(st, 403)
+        # Wrong Host
+        st, _, _ = self.h.request("GET", "/api/library", host="evil.example:80")
+        self.assertEqual(st, 403)
+        # Cross-origin Origin
+        st, _, _ = self.h.request("GET", "/api/library", origin="http://evil.example")
+        self.assertEqual(st, 403)
+        # Same-origin Origin succeeds
+        st, body = self.h.json_req(
+            "GET", "/api/library", origin=f"http://127.0.0.1:{self.h.port}"
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(body["projects"], [])
+
+    def test_malformed_request_targets_and_static_traversal(self) -> None:
+        # Raw socket test for //api/library (authorized -> 404, unauthorized -> 403)
+        for auth, expected in ((f"Authorization: Bearer {self.h.token}\r\n", b"404"), ("", b"403")):
+            with self.h.connect(timeout=5.0) as s:
+                raw = (
+                    f"GET //api/library HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{self.h.port}\r\n"
+                    f"{auth}Connection: close\r\n\r\n"
+                ).encode("ascii")
+                s.sendall(raw)
+                resp = s.recv(4096)
+            self.assertTrue(
+                resp.startswith((b"HTTP/1.0 " + expected, b"HTTP/1.1 " + expected)), resp
+            )
+
+        # Static path traversal & non-allowlisted files
+        for bad_path in (
+            "/assets/../comic_workbench/server.py",
+            "/assets/js/../../server.py",
+            "/assets/%2e%2e/server.py",
+            "/assets/studio.js",
+            "/assets/launch.command",
+        ):
+            st, hdrs, _ = self.h.request("GET", bad_path, token=None)
+            self.assertEqual(st, 404, bad_path)
+            self.h.assert_security_headers(hdrs)
+
+        # Real index.html returns 200 HTML; favicon returns 204; missing index.html returns clean 404
+        st, hdrs, raw = self.h.request("GET", "/", token=None)
+        self.assertEqual(st, 200)
+        self.assertIn("text/html", hdrs["content-type"])
+        self.h.assert_security_headers(hdrs)
+        self.assertIn(b"<!doctype html>", raw)
+        st, _, _ = self.h.request("GET", "/favicon.ico", token=None)
+        self.assertEqual(st, 204)
+        with tempfile.TemporaryDirectory(prefix="cw-v1-empty-assets-") as empty_ad:
+            old_assets = srv.ASSETS
+            srv.ASSETS = Path(empty_ad)
+            try:
+                st, _, _ = self.h.request("GET", "/", token=None)
+                self.assertEqual(st, 404)
+            finally:
+                srv.ASSETS = old_assets
+
+        # Static routes must enforce Host == 127.0.0.1:<port> even without Authorization
+        for static_path in ("/", "/favicon.ico", "/assets/index.html", "/assets/js/app.js"):
+            st, hdrs, _ = self.h.request("GET", static_path, token=None, host="evil.example:80")
+            self.assertEqual(st, 403, static_path)
+            self.h.assert_security_headers(hdrs)
+
+        # Non-export GET routes reject unexpected query parameters
+        for bad_query_path in ("/api/library?foo=1", "/api/runtime?x=1", "/api/settings?k=v", "/api/events?foo=1"):
+            st, hdrs, _ = self.h.request("GET", bad_query_path)
+            self.assertEqual(st, 404, bad_query_path)
+            self.h.assert_security_headers(hdrs)
+
+        # Allowlisted assets work when present
+        with tempfile.TemporaryDirectory(prefix="cw-v1-assets-") as ad:
+            adir = Path(ad)
+            (adir / "js").mkdir()
+            (adir / "index.html").write_text("<!doctype html><html></html>", encoding="utf-8")
+            (adir / "style.css").write_text("body{}", encoding="utf-8")
+            (adir / "js" / "app.js").write_text("console.log(1);", encoding="utf-8")
+            old_assets = srv.ASSETS
+            srv.ASSETS = adir
+            try:
+                st, hdrs, raw = self.h.request("GET", "/", token=None)
+                self.assertEqual(st, 200)
+                self.assertIn("text/html", hdrs["content-type"])
+                self.h.assert_security_headers(hdrs)
+                self.assertIn(b"<!doctype html>", raw)
+
+                st, hdrs, raw = self.h.request("GET", "/assets/js/app.js", token=None)
+                self.assertEqual(st, 200)
+                self.assertIn("application/javascript", hdrs["content-type"])
+                self.assertEqual(raw, b"console.log(1);")
+            finally:
+                srv.ASSETS = old_assets
+
+    def test_error_codes_413_415_422_404(self) -> None:
+        # 415 wrong content type
+        st, _ = self.h.json_req(
+            "POST", "/api/projects", body='{"name":"x"}', content_type="text/plain"
+        )
+        self.assertEqual(st, 415)
+        # 413 payload too large (server rejects via Content-Length before reading body)
+        with self.h.connect(timeout=5.0) as s:
+            s.sendall(
+                (
+                    f"POST /api/projects HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{self.h.port}\r\n"
+                    f"Authorization: Bearer {self.h.token}\r\n"
+                    f"Content-Type: application/json\r\n"
+                    f"Content-Length: {srv.MAX_BODY + 100}\r\n"
+                    f"Connection: close\r\n\r\n"
+                ).encode("ascii")
+            )
+            raw_413 = s.recv(4096)
+        self.assertTrue(b" 413 " in raw_413.splitlines()[0], raw_413)
+        # 422 invalid JSON / non-dict JSON / empty body when required
+        st, _ = self.h.json_req("POST", "/api/projects", body="{bad json")
+        self.assertEqual(st, 422)
+        st, _ = self.h.json_req("POST", "/api/projects", body=[1, 2, 3])
+        self.assertEqual(st, 422)
+        st, _ = self.h.json_req("POST", "/api/projects", body=None)
+        self.assertEqual(st, 422)
+        # 404 unknown route & missing resources
+        st, _ = self.h.json_req("GET", "/api/unknown/route")
+        self.assertEqual(st, 404)
+        st, _ = self.h.json_req("GET", "/api/works/no-such-work")
+        self.assertEqual(st, 404)
+        st, _ = self.h.json_req("POST", "/api/works?unexpected=1", body={})
+        self.assertEqual(st, 404)
+
+    def test_cross_owner_and_trashed_reference_guards(self) -> None:
+        png_b64 = base64.b64encode(make_png_bytes()).decode("ascii")
+        st, pa = self.h.json_req("POST", "/api/projects", {"name": "项目A"})
+        self.assertEqual(st, 200)
+        st, pb = self.h.json_req("POST", "/api/projects", {"name": "项目B"})
+        self.assertEqual(st, 200)
+        st, work = self.h.json_req("POST", "/api/works", {"title": "作品W"})
+        self.assertEqual(st, 200)
+
+        st, ref_a = self.h.json_req(
+            "POST", f"/api/projects/{pa['id']}/references", {"name": "A参考", "data_base64": png_b64}
+        )
+        self.assertEqual(st, 200)
+        st, ref_w = self.h.json_req(
+            "POST", f"/api/works/{work['id']}/references", {"name": "W参考", "data_base64": png_b64}
+        )
+        self.assertEqual(st, 200)
+
+        # Cross-owner DELETE must return 404 and leave references intact
+        for path in (
+            f"/api/projects/{pb['id']}/references/{ref_a['id']}",
+            f"/api/works/{work['id']}/references/{ref_a['id']}",
+            f"/api/projects/{pa['id']}/references/{ref_w['id']}",
+        ):
+            st, _ = self.h.json_req("DELETE", path)
+            self.assertEqual(st, 404, path)
+
+        st, _, _ = self.h.request("GET", f"/api/references/{ref_a['id']}/image")
+        self.assertEqual(st, 200)
+        st, _, _ = self.h.request("GET", f"/api/references/{ref_w['id']}/image")
+        self.assertEqual(st, 200)
+
+        # Trashed owner blocks both reference image read and owner-scoped delete
+        st, _ = self.h.json_req("DELETE", f"/api/projects/{pa['id']}")
+        self.assertEqual(st, 200)
+        st, _ = self.h.json_req("GET", f"/api/references/{ref_a['id']}/image")
+        self.assertEqual(st, 404)
+        st, _ = self.h.json_req("DELETE", f"/api/projects/{pa['id']}/references/{ref_a['id']}")
+        self.assertEqual(st, 404)
+
+        # Restoring project restores access; trashed work also blocks read
+        st, _ = self.h.json_req("POST", "/api/trash/restore", {"kind": "project", "id": pa["id"]})
+        self.assertEqual(st, 200)
+        st, _, _ = self.h.request("GET", f"/api/references/{ref_a['id']}/image")
+        self.assertEqual(st, 200)
+
+        st, _ = self.h.json_req("DELETE", f"/api/works/{work['id']}")
+        self.assertEqual(st, 200)
+        st, _ = self.h.json_req("GET", f"/api/references/{ref_w['id']}/image")
+        self.assertEqual(st, 404)
+
+    def test_malformed_json_field_types_and_null_rejections_return_422(self) -> None:
+        st, proj = self.h.json_req("POST", "/api/projects", {"name": "类型校验项目"})
+        self.assertEqual(st, 200)
+        pid = proj["id"]
+        st, work = self.h.json_req("POST", "/api/works", {"title": "类型校验作品"})
+        self.assertEqual(st, 200)
+        wid = work["id"]
+
+        bad_cases: list[tuple[str, str, dict[str, Any]]] = [
+            ("PUT", f"/api/works/{wid}/draft", {}),
+            ("PUT", f"/api/works/{wid}/draft", {"text": None}),
+            ("PUT", f"/api/works/{wid}/draft", {"text": 123}),
+            ("PUT", f"/api/works/{wid}/materials", {}),
+            ("PUT", f"/api/works/{wid}/materials", {"text": None}),
+            ("PUT", f"/api/works/{wid}/materials", {"text": ["a"]}),
+            ("POST", "/api/projects", {"name": None}),
+            ("POST", "/api/projects", {"name": "ok", "description": 123}),
+            ("POST", "/api/projects", {"name": "ok", "settings": "bad"}),
+            ("PATCH", f"/api/projects/{pid}", {"name": None}),
+            ("PATCH", f"/api/projects/{pid}", {"description": None}),
+            ("PATCH", f"/api/projects/{pid}", {"settings": None}),
+            ("POST", "/api/works", {"title": None}),
+            ("POST", "/api/works", {"project_id": 123}),
+            ("PATCH", f"/api/works/{wid}", {"title": None}),
+            ("PATCH", f"/api/works/{wid}", {"materials": 123}),
+            ("PATCH", f"/api/works/{wid}", {"composer_draft": None}),
+            ("PATCH", f"/api/works/{wid}", {"project_id": 99}),
+            ("POST", f"/api/works/{wid}/messages", {"text": None}),
+            ("POST", f"/api/works/{wid}/storyboard/generate", {"instruction": 123}),
+            ("PUT", f"/api/works/{wid}/storyboard", {"spec": None}),
+            ("PUT", f"/api/works/{wid}/storyboard", {"spec": []}),
+            ("POST", f"/api/works/{wid}/storyboard/pages/page-1/rewrite", {"instruction": None}),
+            ("POST", f"/api/works/{wid}/draw", {"request_id": 123}),
+            ("POST", f"/api/works/{wid}/draw", {"request_id": None}),
+            ("POST", f"/api/works/{wid}/draw", {"page_keys": "page-1"}),
+            ("POST", f"/api/works/{wid}/draw", {"page_keys": [123]}),
+            ("POST", f"/api/works/{wid}/pages/page-1/revise", {"candidate_id": 123}),
+            ("POST", f"/api/works/{wid}/pages/page-1/revise", {"candidate_id": "c1", "selected_issue_ids": None}),
+            ("POST", f"/api/works/{wid}/pages/page-1/revise", {"candidate_id": "c1", "selected_issue_ids": [1]}),
+            ("POST", f"/api/works/{wid}/pages/page-1/revise", {"candidate_id": "c1", "note": 99}),
+            ("POST", f"/api/works/{wid}/pages/page-1/redraw", {"request_id": None}),
+            ("POST", f"/api/works/{wid}/pages/page-1/adopt", {"candidate_id": None}),
+            ("POST", f"/api/works/{wid}/candidates/c1/check", {"deep_review": "yes"}),
+            ("POST", f"/api/works/{wid}/candidates/c1/check", {"request_id": 123}),
+            ("POST", f"/api/works/{wid}/publication/generate", {"requirements": 123}),
+            ("POST", f"/api/works/{wid}/publication/options", {"part": "titles", "text": 123}),
+            ("POST", f"/api/works/{wid}/publication/options", {"part": "titles", "text": "ok", "angle": 99}),
+            ("PUT", f"/api/works/{wid}/publication/selection", {"selection": None}),
+            ("PUT", f"/api/works/{wid}/publication/selection", {"selection": {}, "requirements": 123}),
+            ("POST", "/api/jobs/j1/respond", {"request_id": 123, "answer": {}}),
+            ("POST", "/api/jobs/j1/respond", {"request_id": "r1"}),
+            ("POST", "/api/jobs/j1/respond", {"request_id": "r1", "answer": None}),
+            ("POST", "/api/jobs/j1/respond", {"request_id": "r1", "answer": "bad"}),
+            ("POST", "/api/trash/restore", {"kind": None, "id": "x"}),
+            ("POST", "/api/trash/restore", {"kind": "work", "id": 123}),
+            ("POST", "/api/trash/empty", {"kind": 123}),
+        ]
+        for method, path, payload in bad_cases:
+            st, body = self.h.json_req(method, path, payload)
+            self.assertEqual(st, 422, f"{method} {path} {payload!r} -> {st} {body}")
+            self.assertIn("error", body)
+
+
+class TestFullRESTFlowAndSSE(unittest.TestCase):
+    def setUp(self) -> None:
+        self.td = tempfile.TemporaryDirectory(prefix="cw-v1-rest-")
+        self.backend = FakeHTTPBackend()
+        self.h = LiveServerHarness(Path(self.td.name), self.backend, sse_heartbeat=0.15)
+
+    def tearDown(self) -> None:
+        self.h.close()
+        self.td.cleanup()
+
+    def _open_sse(self) -> tuple[socket.socket, bytes]:
+        sock = self.h.connect(timeout=5.0)
+        req = (
+            f"GET /api/events HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{self.h.port}\r\n"
+            f"Authorization: Bearer {self.h.token}\r\n"
+            f"\r\n"
+        ).encode("ascii")
+        sock.sendall(req)
+        head = b""
+        while b"\r\n\r\n" not in head:
+            head += sock.recv(4096)
+        header_raw, initial = head.split(b"\r\n\r\n", 1)
+        header_text = header_raw.decode("latin-1")
+        self.assertIn("200 OK", header_text)
+        self.assertIn("text/event-stream", header_text.lower())
+        self.assertIn("cache-control: no-cache, no-store", header_text.lower())
+        self.assertIn("x-content-type-options: nosniff", header_text.lower())
+        return sock, initial
+
+    def test_end_to_end_rest_and_live_sse(self) -> None:
+        # Runtime, connection, settings + 409 conflict
+        st, rt = self.h.json_req("GET", "/api/runtime")
+        self.assertEqual(st, 200)
+        self.assertEqual(rt["data_directory"], str(Path(self.td.name).resolve()))
+        st, conn = self.h.json_req("GET", "/api/connection")
+        self.assertEqual(st, 200)
+        self.assertTrue(conn["available"])
+        st, settings = self.h.json_req("GET", "/api/settings")
+        self.assertEqual(st, 200)
+        self.assertEqual(settings["revision"], 1)
+        st, updated_settings = self.h.json_req(
+            "PUT", "/api/settings", {"revision": 1, "personal_prompt": "偏好紧凑镜头"}
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(updated_settings["revision"], 2)
+        st, _ = self.h.json_req(
+            "PUT", "/api/settings", {"revision": 1, "personal_prompt": "过期修改"}
+        )
+        self.assertEqual(st, 409)
+
+        # Open live SSE stream to observe chat + draw + check events
+        sse_sock, sse_initial = self._open_sse()
+        sse_events: list[tuple[str, dict[str, Any]]] = []
+        sse_comments: list[str] = []
+        sse_done = threading.Event()
+
+        def sse_reader() -> None:
+            evs, cmts = read_sse_events(
+                sse_sock,
+                initial=sse_initial,
+                stop_after=lambda e, c: (
+                    any(name == "chat.delta" for name, _ in e)
+                    and any(name == "chat.done" for name, _ in e)
+                    and any(name == "candidate.created" for name, _ in e)
+                    and any(name == "candidate.checked" for name, _ in e)
+                    and any("ping" in x for x in c)
+                ),
+                timeout=8.0,
+            )
+            sse_events.extend(evs)
+            sse_comments.extend(cmts)
+            sse_done.set()
+
+        reader_thread = threading.Thread(target=sse_reader, daemon=True)
+        reader_thread.start()
+
+        # Project + references
+        st, proj = self.h.json_req(
+            "POST", "/api/projects", {"name": "系列项目", "description": "初版说明"}
+        )
+        self.assertEqual(st, 200)
+        pid = proj["id"]
+        st, proj = self.h.json_req(
+            "PATCH", f"/api/projects/{pid}", {"description": "更新说明"}
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(proj["description"], "更新说明")
+
+        png_b64 = base64.b64encode(make_png_bytes()).decode("ascii")
+        st, pref = self.h.json_req(
+            "POST",
+            f"/api/projects/{pid}/references",
+            {"name": "主角设定", "data_base64": f"data:image/png;base64,{png_b64}", "use_mode": "appearance"},
+        )
+        self.assertEqual(st, 200)
+        st, hdrs, img_bytes = self.h.request("GET", f"/api/references/{pref['id']}/image")
+        self.assertEqual(st, 200)
+        self.assertEqual(hdrs["content-type"], "image/png")
+        self.assertTrue(img_bytes.startswith(b"\x89PNG"))
+
+        # Work creation, draft, materials, work reference, patch
+        st, work = self.h.json_req("POST", "/api/works", {"project_id": pid})
+        self.assertEqual(st, 200)
+        wid = work["id"]
+        st, _ = self.h.json_req("PUT", f"/api/works/{wid}/draft", {"text": "草稿内容"})
+        self.assertEqual(st, 200)
+        st, _ = self.h.json_req("PUT", f"/api/works/{wid}/materials", {"text": "参考资料文本"})
+        self.assertEqual(st, 200)
+        st, wref = self.h.json_req(
+            "POST",
+            f"/api/works/{wid}/references",
+            {"name": "单篇参考", "data_base64": png_b64, "use_mode": "style"},
+        )
+        self.assertEqual(st, 200)
+        st, _ = self.h.json_req("DELETE", f"/api/works/{wid}/references/{wref['id']}")
+        self.assertEqual(st, 200)
+        st, _ = self.h.json_req("PATCH", f"/api/works/{wid}", {"project_id": None})
+        self.assertEqual(st, 200)
+        st, _ = self.h.json_req("PATCH", f"/api/works/{wid}", {"project_id": pid})
+        self.assertEqual(st, 200)
+
+        # Chat message (streaming deltas + auto-title)
+        st, chat_res = self.h.json_req(
+            "POST", f"/api/works/{wid}/messages", {"text": "请帮我构思一集 HTTP SSE 漫画"}
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(chat_res["title"], "自动生成的主题")
+
+        # Storyboard generate, edit, page rewrite
+        st, sb = self.h.json_req("POST", f"/api/works/{wid}/storyboard/generate", {})
+        self.assertEqual(st, 200)
+        self.assertEqual(sb["revision"], 1)
+        edited = sb["spec"]
+        edited["subtitle"] = "副标题"
+        st, sb2 = self.h.json_req("PUT", f"/api/works/{wid}/storyboard", {"spec": edited})
+        self.assertEqual(st, 200)
+        self.assertEqual(sb2["revision"], 2)
+        st, rw = self.h.json_req(
+            "POST",
+            f"/api/works/{wid}/storyboard/pages/page-1/rewrite",
+            {"instruction": "更紧凑一点"},
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(rw["revision"], 3)
+
+        # Draw page (async job) -> candidate.created + candidate.checked
+        st, _job = self.h.json_req(
+            "POST", f"/api/works/{wid}/draw", {"request_id": "draw-req-1"}
+        )
+        self.assertEqual(st, 200)
+        self.assertTrue(self.h.app.pipeline.wait_active(timeout=5.0))
+        st, detail = self.h.json_req("GET", f"/api/works/{wid}")
+        self.assertEqual(st, 200)
+        cands = detail["pages"][0]["candidates"]
+        self.assertEqual(len(cands), 1)
+        cid1 = cands[0]["id"]
+
+        # Read candidate image
+        st, hdrs, cimg = self.h.request("GET", f"/api/works/{wid}/candidates/{cid1}/image")
+        self.assertEqual(st, 200)
+        self.assertEqual(hdrs["content-type"], "image/png")
+        self.assertTrue(cimg.startswith(b"\x89PNG"))
+
+        # Check candidate with deep_review=True
+        st, _ = self.h.json_req(
+            "POST",
+            f"/api/works/{wid}/candidates/{cid1}/check",
+            {"deep_review": True, "request_id": "chk-1"},
+        )
+        self.assertEqual(st, 200)
+        self.assertTrue(self.h.app.pipeline.wait_active(timeout=5.0))
+
+        # Revise page + Redraw page + Adopt candidate
+        st, _ = self.h.json_req(
+            "POST",
+            f"/api/works/{wid}/pages/page-1/revise",
+            {"candidate_id": cid1, "note": "把标题字号放大一点", "request_id": "rev-1"},
+        )
+        self.assertEqual(st, 200)
+        self.assertTrue(self.h.app.pipeline.wait_active(timeout=5.0))
+
+        st, _ = self.h.json_req(
+            "POST", f"/api/works/{wid}/pages/page-1/redraw", {"request_id": "redraw-1"}
+        )
+        self.assertEqual(st, 200)
+        self.assertTrue(self.h.app.pipeline.wait_active(timeout=5.0))
+
+        st, detail = self.h.json_req("GET", f"/api/works/{wid}")
+        self.assertEqual(st, 200)
+        newest_cid = detail["pages"][0]["candidates"][0]["id"]
+        st, adopted = self.h.json_req(
+            "POST",
+            f"/api/works/{wid}/pages/page-1/adopt",
+            {"candidate_id": newest_cid},
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(adopted["adopted_candidate_id"], newest_cid)
+
+        # Adopt page as reference image
+        st, adopted_ref = self.h.json_req(
+            "POST",
+            f"/api/projects/{pid}/references",
+            {"adopt": True, "source_work_id": wid, "source_page_key": "page-1", "use_mode": "style"},
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(adopted_ref["source_work_id"], wid)
+
+        # Publication generate, add option, select
+        st, pub = self.h.json_req(
+            "POST", f"/api/works/{wid}/publication/generate", {"requirements": "简洁专业"}
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(len(pub["titles"]), 2)
+        st, pub = self.h.json_req(
+            "POST",
+            f"/api/works/{wid}/publication/options",
+            {"part": "titles", "text": "手工补充标题"},
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(len(pub["titles"]), 3)
+        st, pub = self.h.json_req(
+            "PUT",
+            f"/api/works/{wid}/publication/selection",
+            {
+                "selection": {
+                    "title_id": pub["titles"][-1]["id"],
+                    "body_id": pub["bodies"][0]["id"],
+                    "hashtag_id": pub["hashtags"][0]["id"],
+                }
+            },
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(pub["selected"]["title_id"], pub["titles"][-1]["id"])
+
+        # Export ZIP with exact fingerprint, stale fingerprint (409), invalid query (422)
+        st, detail = self.h.json_req("GET", f"/api/works/{wid}")
+        fp = detail["export_fingerprint"]
+        st, hdrs, zbytes = self.h.request("GET", f"/api/works/{wid}/export?fingerprint={fp}")
+        self.assertEqual(st, 200)
+        self.assertEqual(hdrs["content-type"], "application/zip")
+        self.assertIn("attachment;", hdrs["content-disposition"])
+        with zipfile.ZipFile(io.BytesIO(zbytes)) as zf:
+            names = set(zf.namelist())
+            self.assertIn("storyboard.json", names)
+            self.assertIn("publication.json", names)
+            self.assertIn("report.json", names)
+            self.assertTrue(any(n.startswith("pages/") for n in names))
+
+        st, _ = self.h.json_req("GET", f"/api/works/{wid}/export?fingerprint=stale-fp")
+        self.assertEqual(st, 409)
+        st, _ = self.h.json_req("GET", f"/api/works/{wid}/export?bad=1")
+        self.assertEqual(st, 422)
+
+        # Wait for SSE reader to collect heartbeat + all expected live events
+        sse_done.wait(timeout=6.0)
+        sse_sock.close()
+        reader_thread.join(timeout=2.0)
+
+        ev_names = {name for name, _ in sse_events}
+        self.assertIn("chat.delta", ev_names)
+        self.assertIn("chat.done", ev_names)
+        self.assertIn("candidate.created", ev_names)
+        self.assertIn("candidate.checked", ev_names)
+        self.assertTrue(any("ping" in c for c in sse_comments))
+
+        # Wait for server SSE handler to notice closed socket and unsubscribe cleanly
+        deadline = time.monotonic() + 3.0
+        while self.h.server.hub.subscriber_count() > 0 and time.monotonic() < deadline:
+            self.h.server.hub.publish("probe.disconnect", {})
+            time.sleep(0.05)
+        self.assertEqual(self.h.server.hub.subscriber_count(), 0)
+
+        # Delete reference, delete work & project -> trash -> restore -> empty trash
+        st, _ = self.h.json_req("DELETE", f"/api/projects/{pid}/references/{pref['id']}")
+        self.assertEqual(st, 200)
+        st, _ = self.h.json_req("DELETE", f"/api/works/{wid}")
+        self.assertEqual(st, 200)
+        st, _ = self.h.json_req("DELETE", f"/api/projects/{pid}")
+        self.assertEqual(st, 200)
+        st, trash = self.h.json_req("GET", "/api/trash")
+        self.assertEqual(st, 200)
+        self.assertEqual(len(trash["projects"]), 1)
+        self.assertEqual(len(trash["works"]), 1)
+
+        st, _ = self.h.json_req("POST", "/api/trash/restore", {"kind": "project", "id": pid})
+        self.assertEqual(st, 200)
+        st, _ = self.h.json_req("POST", "/api/trash/restore", {"kind": "work", "id": wid})
+        self.assertEqual(st, 200)
+        st, _ = self.h.json_req("DELETE", f"/api/works/{wid}")
+        self.assertEqual(st, 200)
+        st, emptied = self.h.json_req("POST", "/api/trash/empty", {})
+        self.assertEqual(st, 200)
+        self.assertEqual(emptied["deleted_works"], 1)
+
+    def test_job_respond_cancel_and_shutdown_guards(self) -> None:
+        st, work = self.h.json_req("POST", "/api/works", {"title": "交互测试"})
+        self.assertEqual(st, 200)
+        wid = work["id"]
+        st, _ = self.h.json_req("PUT", f"/api/works/{wid}/storyboard", {"spec": sample_storyboard()})
+        self.assertEqual(st, 200)
+
+        # 1. Interaction respond + busy shutdown rejection (409)
+        self.backend.interaction_mode = True
+        self.backend.image_started_event = threading.Event()
+        st, job = self.h.json_req("POST", f"/api/works/{wid}/draw", {"request_id": "int-1"})
+        self.assertEqual(st, 200)
+        jid = job["id"]
+        self.assertTrue(self.backend.image_started_event.wait(timeout=3.0))
+
+        # Wait until pending interaction appears
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            st, det = self.h.json_req("GET", f"/api/works/{wid}")
+            if det["pending_interactions"]:
+                break
+            time.sleep(0.05)
+        self.assertTrue(det["pending_interactions"])
+
+        # Shutdown while busy must fail with 409
+        st, _ = self.h.json_req("POST", "/api/shutdown", {})
+        self.assertEqual(st, 409)
+
+        # Respond to interaction -> job finishes
+        st, res = self.h.json_req(
+            "POST",
+            f"/api/jobs/{jid}/respond",
+            {"request_id": "req-approve-1", "answer": {"decision": "accept"}},
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(res["status"], "submitted")
+        self.assertTrue(self.h.app.pipeline.wait_active(timeout=5.0))
+        self.backend.interaction_mode = False
+
+        # 2. Cancel an in-flight redraw job
+        self.backend.block_image_event = threading.Event()
+        self.backend.image_started_event = threading.Event()
+        st, job2 = self.h.json_req(
+            "POST", f"/api/works/{wid}/pages/page-1/redraw", {"request_id": "cancel-1"}
+        )
+        self.assertEqual(st, 200)
+        self.assertTrue(self.backend.image_started_event.wait(timeout=3.0))
+        st, cancelled = self.h.json_req("POST", f"/api/jobs/{job2['id']}/cancel", {})
+        self.assertEqual(st, 200)
+        self.assertEqual(cancelled["status"], "cancelled")
+        self.assertTrue(self.h.app.pipeline.wait_active(timeout=5.0))
+        self.backend.block_image_event = None
+
+        # 3. Idle shutdown closes open SSE cleanly and stops serve_forever()
+        sse_sock, sse_initial = self._open_sse()
+        try:
+            sse_sock.settimeout(3.0)
+            greeting = sse_initial or sse_sock.recv(1024)
+            self.assertIn(b": connected", greeting)
+
+            st, shut = self.h.json_req("POST", "/api/shutdown", {})
+            self.assertEqual(st, 200)
+            self.assertTrue(shut["closed"])
+            # Open SSE stream must receive EOF promptly without blocking
+            chunks = b""
+            while chunk := sse_sock.recv(1024):
+                chunks += chunk
+            self.assertEqual(chunk, b"")
+        finally:
+            sse_sock.close()
+        self.h.thread.join(timeout=3.0)
+        self.assertFalse(self.h.thread.is_alive())
+
+
+class TestEntrypointRuntimeAndArchitecture(unittest.TestCase):
+    def test_default_data_root_cross_platform(self) -> None:
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("COMIC_DATA_ROOT", "XDG_DATA_HOME")
+        }
+        # 1. COMIC_DATA_ROOT override takes precedence on any platform
+        with (
+            mock.patch.dict(
+                os.environ, {**clean_env, "COMIC_DATA_ROOT": "~/custom-comics"}, clear=True
+            ),
+            mock.patch.object(sys, "platform", "linux"),
+        ):
+            self.assertEqual(
+                cli.default_data_root(), Path("~/custom-comics").expanduser()
+            )
+
+        # 2. macOS default -> ~/Library/Application Support/ComicWorkbench
+        with (
+            mock.patch.dict(os.environ, clean_env, clear=True),
+            mock.patch.object(sys, "platform", "darwin"),
+        ):
+            self.assertEqual(
+                cli.default_data_root(),
+                Path.home() / "Library" / "Application Support" / "ComicWorkbench",
+            )
+
+        # 3. Linux without XDG_DATA_HOME -> ~/.local/share/ComicWorkbench
+        with (
+            mock.patch.dict(os.environ, clean_env, clear=True),
+            mock.patch.object(sys, "platform", "linux"),
+        ):
+            self.assertEqual(
+                cli.default_data_root(),
+                Path.home() / ".local" / "share" / "ComicWorkbench",
+            )
+
+        # 4. Linux with XDG_DATA_HOME -> $XDG_DATA_HOME/ComicWorkbench
+        with (
+            mock.patch.dict(
+                os.environ, {**clean_env, "XDG_DATA_HOME": "/tmp/xdg-data"}, clear=True
+            ),
+            mock.patch.object(sys, "platform", "linux"),
+        ):
+            self.assertEqual(
+                cli.default_data_root(),
+                Path("/tmp/xdg-data") / "ComicWorkbench",
+            )
+
+    def test_comic_studio_rejects_legacy_root_and_nonempty_v08_db(self) -> None:
+        script = str(ROOT / "scripts" / "comic_studio.py")
+        with tempfile.TemporaryDirectory(prefix="cw-v1-legacy-json-") as td:
+            root = Path(td)
+            (root / "workbench.json").write_text("{}", encoding="utf-8")
+            proc = subprocess.run(
+                [sys.executable, "-B", script, str(root)],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("旧作品目录不会被转换", proc.stderr + proc.stdout)
+
+        with tempfile.TemporaryDirectory(prefix="cw-v1-legacy-db-") as td:
+            root = Path(td)
+            db_path = root / "workbench.sqlite3"
+            conn = sqlite3.connect(db_path)
+            conn.execute("CREATE TABLE works (id TEXT PRIMARY KEY)")
+            conn.execute("INSERT INTO works(id) VALUES('legacy-work-1')")
+            conn.commit()
+            conn.close()
+
+            proc = subprocess.run(
+                [sys.executable, "-B", script, str(root)],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("旧版 0.8", proc.stderr + proc.stdout)
+            # Confirm legacy row was NOT modified or destroyed
+            conn = sqlite3.connect(db_path)
+            count = conn.execute("SELECT COUNT(*) FROM works").fetchone()[0]
+            conn.close()
+            self.assertEqual(count, 1)
+
+    def test_runtime_content_digest_covers_nested_assets_js(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cw-v1-digest-") as td:
+            src = Path(td)
+            (src / "comic_workbench").mkdir()
+            (src / "assets" / "js").mkdir(parents=True)
+            (src / "scripts").mkdir()
+            (src / "comic_workbench" / "app.py").write_text("x = 1\n", encoding="utf-8")
+            (src / "assets" / "js" / "app.js").write_text("export const v = 1;\n", encoding="utf-8")
+            (src / "scripts" / "comic_studio.py").write_text("y = 1\n", encoding="utf-8")
+            (src / "scripts" / "test_ignored.py").write_text("z = 1\n", encoding="utf-8")
+
+            d1 = runtime.content_digest(src)
+            # Changing test_*.py does not alter digest
+            (src / "scripts" / "test_ignored.py").write_text("z = 2\n", encoding="utf-8")
+            self.assertEqual(runtime.content_digest(src), d1)
+            # Changing nested assets/js/app.js DOES alter digest
+            (src / "assets" / "js" / "app.js").write_text("export const v = 2;\n", encoding="utf-8")
+            self.assertNotEqual(runtime.content_digest(src), d1)
+
+    def test_ast_zero_deleted_legacy_imports_and_strict_line_caps(self) -> None:
+        # Verify strict line caps
+        sse_lines = len((ROOT / "comic_workbench" / "sse.py").read_text(encoding="utf-8").splitlines())
+        server_lines = len((ROOT / "comic_workbench" / "server.py").read_text(encoding="utf-8").splitlines())
+        self.assertLessEqual(sse_lines, 120, f"sse.py exceeds 120 lines: {sse_lines}")
+        self.assertLessEqual(server_lines, 380, f"server.py exceeds 380 lines: {server_lines}")
+
+        # Verify zero deleted legacy 0.8.0 modules exist or are imported anywhere
+        pkg_dir = ROOT / "comic_workbench"
+        for mod in DELETED_LEGACY_MODULES:
+            self.assertFalse((pkg_dir / f"{mod}.py").exists(), f"Legacy module still exists: {mod}")
+            self.assertFalse((pkg_dir / mod).exists(), f"Legacy package still exists: {mod}")
+
+        py_files = [
+            *pkg_dir.rglob("*.py"),
+            *(
+                p
+                for p in (ROOT / "scripts").glob("*.py")
+                if p.name != "package_desktop.py"
+            ),
+            *HERE.glob("*.py"),
+        ]
+        for path in py_files:
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        parts = alias.name.split(".")
+                        if parts[0] == "comic_workbench" and len(parts) >= 2:
+                            self.assertNotIn(parts[1], DELETED_LEGACY_MODULES, f"{path}: {alias.name}")
+                elif isinstance(node, ast.ImportFrom):
+                    mod_name = node.module or ""
+                    if node.level > 0:
+                        top = mod_name.split(".")[0] if mod_name else ""
+                        if top:
+                            self.assertNotIn(top, DELETED_LEGACY_MODULES, f"{path}: .{mod_name}")
+                        for alias in node.names:
+                            if not top:
+                                self.assertNotIn(alias.name, DELETED_LEGACY_MODULES, f"{path}: .{alias.name}")
+                    elif mod_name == "comic_workbench":
+                        for alias in node.names:
+                            self.assertNotIn(alias.name, DELETED_LEGACY_MODULES, f"{path}: {mod_name}.{alias.name}")
+                    elif mod_name.startswith("comic_workbench."):
+                        sub = mod_name.split(".")[1]
+                        self.assertNotIn(sub, DELETED_LEGACY_MODULES, f"{path}: {mod_name}")
+
+        # Verify sse.py and server.py internal import boundaries
+        def local_imports(path: Path) -> set[str]:
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            mods: set[str] = set()
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom) and node.level > 0:
+                    if node.module:
+                        mods.add(node.module.split(".")[0])
+                    else:
+                        mods.update(a.name for a in node.names)
+            return mods
+
+        self.assertEqual(local_imports(pkg_dir / "sse.py"), {"models"})
+        self.assertEqual(
+            local_imports(pkg_dir / "server.py"),
+            {"app", "backend", "db", "models", "runtime", "sse"},
+        )
+        self.assertEqual(
+            local_imports(pkg_dir / "cli.py"),
+            {"app", "db", "models", "runtime", "server"},
+        )
+        self.assertEqual(local_imports(pkg_dir / "__main__.py"), {"cli"})
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

@@ -1,0 +1,27 @@
+# Local user content, generated bundles, sessions and machine state
+/output/
+/dist/
+*.app
+/*.command
+__pycache__/
+*.py[cod]
+.DS_Store
+.venv/
+.ruff_cache/
+build/
+*.egg-info/
+node_modules/
+test-results/
+playwright-report/
+.env
+.env.*
+!.env.example
+*.log
+.studio-session.json
+.editor-session.json
+.studio.lock
+launcher-check.json
+/docs/visual-workbench-refactor/
+/docs/migration-inventory.json
+/docs/migration-summary.json
+/docs/MIGRATION_REPORT.json

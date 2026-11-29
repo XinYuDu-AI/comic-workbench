@@ -1,0 +1,586 @@
+"""Unit tests for Comic Workbench v1.0 domain services (library, chat, export)."""
+
+from __future__ import annotations
+
+import ast
+import io
+import json
+import sys
+import tempfile
+import unittest
+import zipfile
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from PIL import Image
+
+PKG_ROOT = Path(__file__).resolve().parents[1]
+if str(PKG_ROOT) not in sys.path:
+    sys.path.insert(0, str(PKG_ROOT))
+
+from comic_workbench.backend import (
+    ExecutionBackend,
+    ExecutionRequest,
+    ExecutionResult,
+)
+from comic_workbench.chat import ChatService
+from comic_workbench.db import (
+    ConflictError,
+    Database,
+    NotFoundError,
+    atomic_write_bytes,
+    new_id,
+    now_iso,
+)
+from comic_workbench.export import ExportService
+from comic_workbench.library import MAX_REF_BYTES, LibraryService
+from comic_workbench.models import page_manuscript_sha256, sha256_bytes
+
+
+def _make_img(fmt: str = "PNG", color: tuple[int, int, int] = (30, 120, 210), size: tuple[int, int] = (24, 24)) -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", size, color).save(buf, format=fmt)
+    return buf.getvalue()
+
+
+def _sample_spec(p1_text: str = "握手从 SYN 开始。", with_appendix: bool = False) -> dict[str, Any]:
+    pages: list[dict[str, Any]] = [
+        {
+            "page_key": "p1", "role": "main", "subtitle": "第一次握手", "page_label": "", "purpose": "引出 SYN",
+            "panels": [{
+                "scene": "终端前工程师点击连接", "shot_focus": "终端窗口",
+                "dialogue": [{"speaker": "小图", "text": p1_text}],
+                "screen_text": "SYN seq=100", "interface_label": "TCP 客户端",
+                "diagram": {"rows": [{"items": ["Client", "SYN", "Server"]}]},
+            }],
+        },
+        {
+            "page_key": "p2", "role": "main", "subtitle": "二次确认", "page_label": "", "purpose": "展示 SYN-ACK",
+            "panels": [{
+                "scene": "服务器返回确认包", "shot_focus": "数据包箭头",
+                "dialogue": [{"speaker": "阿维", "text": "收到，回你 SYN-ACK。"}],
+                "screen_text": "SYN-ACK ack=101", "interface_label": "服务端", "diagram": {},
+            }],
+        },
+    ]
+    if with_appendix:
+        pages.append({
+            "page_key": "a1", "role": "appendix", "subtitle": "一图复习", "page_label": "附页", "purpose": "总结互动",
+            "panels": [{
+                "scene": "白板总结三步流程图", "shot_focus": "三步清单",
+                "dialogue": [{"speaker": "小图", "text": "你能画出四次挥手吗？"}],
+                "screen_text": "", "interface_label": "复习卡", "diagram": {},
+            }],
+        })
+    return {
+        "title": "TCP 三次握手", "subtitle": "为什么不是两次", "footer": "@知识漫画",
+        "core_question": "为什么建立可靠连接需要三次握手？", "art_direction": "清爽线条技术漫画",
+        "characters": [{"name": "小图", "appearance": "蓝色连帽衫"}, {"name": "阿维", "appearance": "眼镜工程师"}],
+        "pages": pages,
+    }
+
+
+class FakeBackend:
+    """Deterministic synthetic ExecutionBackend for service tests."""
+
+    def __init__(self, handler: Callable[[ExecutionRequest, Callable[[dict], None]], ExecutionResult]) -> None:
+        self._handler = handler
+        self.requests: list[ExecutionRequest] = []
+
+    def probe(self) -> dict[str, Any]:
+        return {"ok": True, "backend": "fake"}
+
+    def start(self, request: ExecutionRequest, on_event: Callable[[dict], None]) -> ExecutionResult:
+        self.requests.append(request)
+        return self._handler(request, on_event)
+
+    def respond(self, task_id: str, request_id: str, answer: dict) -> None:
+        return None
+
+    def cancel(self, task_id: str) -> None:
+        return None
+
+
+def _insert_candidate(
+    db: Database, work_id: str, page_key: str, png_bytes: bytes, manuscript_sha: str,
+    *, adopt: bool = True, storyboard_rev: int = 1,
+    text_check: dict[str, Any] | None = None, review: dict[str, Any] | None = None,
+) -> str:
+    cid, digest, ts = new_id(), sha256_bytes(png_bytes), now_iso()
+    rel = f"works/{work_id}/pages/{page_key}/{cid}.png"
+    atomic_write_bytes(db.safe_path(rel), png_bytes)
+    with db.transaction():
+        db.execute(
+            "INSERT INTO candidates(id, work_id, page_key, storyboard_rev, manuscript_sha256, image_path, "
+            "image_sha256, text_check_json, review_json, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                cid, work_id, page_key, storyboard_rev, manuscript_sha, rel, digest,
+                json.dumps(text_check, ensure_ascii=False) if text_check is not None else None,
+                json.dumps(review, ensure_ascii=False) if review is not None else None, ts,
+            ),
+        )
+        if adopt:
+            db.execute(
+                "UPDATE pages SET adopted_candidate_id = ?, adopted_at = ? WHERE work_id = ? AND page_key = ?",
+                (cid, ts, work_id, page_key),
+            )
+    return cid
+
+
+class BaseServiceTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = Database(self.tmp.name)
+        self.events: list[tuple[str, dict[str, Any]]] = []
+        self.emit = lambda ev, pl: self.events.append((ev, pl))
+        self.library = LibraryService(self.db, emit=self.emit)
+        self.export = ExportService(self.db)
+
+    def tearDown(self) -> None:
+        self.db.close()
+        self.tmp.cleanup()
+
+
+class TestLibraryService(BaseServiceTest):
+    def test_project_work_crud_settings_and_moves(self) -> None:
+        proj = self.library.create_project(
+            "网络基础", "计算机网络系列",
+            {"characters": "小图", "default_appendix": True, "publication_counts": {"titles": 2, "bodies": 4}},
+        )
+        self.assertEqual(proj["settings"]["publication_counts"], {"titles": 2, "bodies": 4, "hashtags": 3})
+        self.assertTrue(proj["settings"]["default_appendix"])
+
+        with self.assertRaises(ValueError):
+            self.library.create_project("", "空名称")
+        with self.assertRaises(ValueError):
+            self.library.create_project("x" * 81)
+        with self.assertRaises(ValueError):
+            self.library.create_project("长描述", "d" * 501)
+        with self.assertRaises(ValueError):
+            self.library.create_project("坏设定", settings={"unknown": 1})
+        with self.assertRaises(ValueError):
+            self.library.create_project("坏数量", settings={"publication_counts": {"titles": 7}})
+        with self.assertRaises(ValueError):
+            self.library.create_project("布尔数量", settings={"publication_counts": {"titles": True}})
+
+        self.events.clear()
+        updated_proj = self.library.update_project(proj["id"], name="网络核心", settings={"palette": "蓝白清爽"})
+        self.assertEqual(updated_proj["name"], "网络核心")
+        self.assertEqual(updated_proj["settings"]["palette"], "蓝白清爽")
+        self.assertEqual(updated_proj["settings"]["characters"], "小图")
+        self.assertTrue(any(ev == "library.updated" for ev, _ in self.events))
+
+        w_proj = self.library.create_work("第一篇", project_id=proj["id"])
+        w_solo = self.library.create_work()
+        self.assertEqual(w_solo["title"], "未命名主题")
+        self.assertIsNone(w_solo["project_id"])
+
+        lib = self.library.list_library()
+        self.assertEqual(len(lib["projects"]), 1)
+        self.assertEqual([w["id"] for w in lib["projects"][0]["works"]], [w_proj["id"]])
+        self.assertEqual([w["id"] for w in lib["standalone_works"]], [w_solo["id"]])
+        self.assertEqual(lib["trash_count"], 0)
+
+        # Move work out to standalone and another into project
+        moved_out = self.library.update_work(w_proj["id"], project_id=None, materials="参考资料", composer_draft="草稿 ")
+        self.assertIsNone(moved_out["project_id"])
+        self.assertEqual(moved_out["composer_draft"], "草稿 ")
+        moved_in = self.library.update_work(w_solo["id"], project_id=proj["id"], title="移入作品")
+        self.assertEqual(moved_in["project_id"], proj["id"])
+
+        with self.assertRaises(NotFoundError):
+            self.library.create_work("无效归属", project_id="missing")
+
+        # App settings delegation + optimistic concurrency
+        s0 = self.library.get_settings()
+        s1 = self.library.update_settings({"model": "gpt-5"}, expected_revision=s0["revision"])
+        self.assertEqual(s1["model"], "gpt-5")
+        with self.assertRaises(ConflictError):
+            self.library.update_settings({"model": "old"}, expected_revision=s0["revision"])
+
+    def test_trash_cascade_restore_detach_and_physical_empty(self) -> None:
+        proj = self.library.create_project("系列 A")
+        w1 = self.library.create_work("活跃 1", proj["id"])
+        w2 = self.library.create_work("活跃 2", proj["id"])
+        w3 = self.library.create_work("提前删除", proj["id"])
+        ref_proj = self.library.add_reference_image("project", proj["id"], _make_img(color=(1, 2, 3)), "项目参考")
+        ref_w2 = self.library.add_reference_image("work", w2["id"], _make_img(color=(4, 5, 6)), "作品参考")
+        w2_asset = self.db.safe_path(f"works/{w2['id']}/pages/p1/a.png")
+        atomic_write_bytes(w2_asset, _make_img())
+
+        # Individually trash w3 BEFORE deleting project
+        self.library.delete_work(w3["id"])
+        self.assertEqual(self.library.list_library()["trash_count"], 1)
+
+        # Delete project: cascades to w1 & w2 ONLY; w3 keeps deleted_with_project = 0
+        self.library.delete_project(proj["id"])
+        self.assertEqual(self.library.list_library()["trash_count"], 2)
+        trash = self.library.list_trash()
+        self.assertEqual(len(trash["projects"]), 1)
+        self.assertEqual(trash["projects"][0]["member_count"], 2)
+        self.assertEqual([w["id"] for w in trash["works"]], [w3["id"]])
+        self.assertEqual(self.library.get_work(w3["id"], include_deleted=True)["deleted_with_project"], 0)
+        self.assertEqual(self.library.get_work(w1["id"], include_deleted=True)["deleted_with_project"], 1)
+
+        # Restore project: restores w1 & w2, leaves w3 in trash!
+        restored_p = self.library.restore_trash("project", proj["id"])
+        self.assertEqual({w["id"] for w in restored_p["works"]}, {w1["id"], w2["id"]})
+        self.assertEqual([w["id"] for w in self.library.list_trash()["works"]], [w3["id"]])
+
+        # Delete project again, then restore w1 while project is still deleted -> detaches to standalone
+        self.library.delete_project(proj["id"])
+        detached = self.library.restore_trash("work", w1["id"])
+        self.assertIsNone(detached["project_id"])
+        self.assertEqual([w["id"] for w in self.library.list_library()["standalone_works"]], [w1["id"]])
+
+        # Permanently delete ONLY the trashed project -> deletes proj + w2, keeps individually-trashed w3!
+        res_p = self.library.empty_trash("project", proj["id"])
+        self.assertEqual(res_p, {"deleted_projects": 1, "deleted_works": 1})
+        self.assertFalse(w2_asset.parent.parent.parent.exists())
+        self.assertFalse(self.db.safe_path(ref_proj["rel_path"]).exists())
+        self.assertFalse(self.db.safe_path(ref_w2["rel_path"]).exists())
+        self.assertIsNone(self.db.query_one("SELECT id FROM projects WHERE id = ?", (proj["id"],)))
+        self.assertIsNone(self.db.query_one("SELECT id FROM works WHERE id = ?", (w2["id"],)))
+        # w3 remains in trash with project_id cleared by ON DELETE SET NULL
+        w3_row = self.library.get_work(w3["id"], include_deleted=True)
+        self.assertIsNone(w3_row["project_id"])
+        self.assertEqual(self.library.list_library()["trash_count"], 1)
+
+        # Permanently empty remaining trash (w3)
+        res_all = self.library.empty_trash()
+        self.assertEqual(res_all, {"deleted_projects": 0, "deleted_works": 1})
+        self.assertIsNone(self.db.query_one("SELECT id FROM works WHERE id = ?", (w3["id"],)))
+        self.assertEqual(self.library.list_library()["trash_count"], 0)
+
+    def test_reference_images_validation_adopt_and_shared_unlink(self) -> None:
+        proj = self.library.create_project("参考测试")
+        work = self.library.create_work("来源作品", proj["id"])
+
+        # PNG, JPEG, WEBP all normalized to PNG
+        for fmt, col in (("PNG", (10, 20, 30)), ("JPEG", (40, 50, 60)), ("WEBP", (70, 80, 90))):
+            ref = self.library.add_reference_image("project", proj["id"], _make_img(fmt, col), f"图-{fmt}", "style")
+            data, mime, name = self.library.read_reference_image(ref["id"])
+            self.assertEqual(mime, "image/png")
+            self.assertEqual(name, f"图-{fmt}")
+            self.assertTrue(data.startswith(b"\x89PNG\r\n\x1a\n"))
+
+        # Validation failures
+        with self.assertRaises(ValueError):
+            self.library.add_reference_image("project", proj["id"], b"short", "太小")
+        with self.assertRaises(ValueError):
+            self.library.add_reference_image("project", proj["id"], b"\x00" * (MAX_REF_BYTES + 1), "超大")
+        with self.assertRaises(ValueError):
+            self.library.add_reference_image("project", proj["id"], b"not-an-image-" * 10, "损坏")
+        # Truncated and CRC-corrupted PNG streams must raise ValueError (not SyntaxError/EOFError/zlib.error)
+        valid_png = _make_img("PNG", (120, 130, 140), size=(64, 64))
+        truncated_png = valid_png[:45]
+        crc_corrupted = bytearray(valid_png)
+        idat_idx = crc_corrupted.find(b"IDAT")
+        self.assertGreater(idat_idx, 0)
+        crc_corrupted[idat_idx + 6] ^= 0xFF
+        with self.assertRaisesRegex(ValueError, "已损坏或无法解析"):
+            self.library.add_reference_image("project", proj["id"], truncated_png, "截断PNG")
+        with self.assertRaisesRegex(ValueError, "已损坏或无法解析"):
+            self.library.add_reference_image("project", proj["id"], bytes(crc_corrupted), "CRC损坏PNG")
+        with self.assertRaisesRegex(ValueError, "仅支持 PNG、JPEG 或 WEBP"):
+            self.library.add_reference_image("project", proj["id"], _make_img("GIF"), "不支持格式")
+        with self.assertRaises(ValueError):
+            self.library.add_reference_image("project", proj["id"], _make_img(), "坏用途", use_mode="invalid")
+
+        # Shared rel_path unlink safety (same normalized PNG added twice to same owner)
+        same_png = _make_img("PNG", (200, 100, 50))
+        r1 = self.library.add_reference_image("work", work["id"], same_png, "副本1")
+        r2 = self.library.add_reference_image("work", work["id"], same_png, "副本2")
+        self.assertEqual(r1["rel_path"], r2["rel_path"])
+        self.library.delete_reference_image(r1["id"])
+        self.assertTrue(self.db.safe_path(r2["rel_path"]).is_file())
+        self.library.delete_reference_image(r2["id"])
+        self.assertFalse(self.db.safe_path(r2["rel_path"]).exists())
+
+        # adopt_page_as_reference copies image bytes only (no dialogue/storyboard)
+        chat = ChatService(self.db, FakeBackend(lambda _r, _e: ExecutionResult()))
+        chat.save_storyboard(work["id"], _sample_spec())
+        with self.assertRaises(ValueError):
+            self.library.adopt_page_as_reference("project", proj["id"], work["id"], "p1")
+        page_png = _make_img("PNG", (12, 34, 56))
+        _insert_candidate(self.db, work["id"], "p1", page_png, page_manuscript_sha256(_sample_spec(), "p1"))
+        target_work = self.library.create_work("目标作品")
+        adopted_ref = self.library.adopt_page_as_reference("work", target_work["id"], work["id"], "p1", "composition")
+        self.assertEqual(adopted_ref["source_work_id"], work["id"])
+        self.assertEqual(adopted_ref["source_page_key"], "p1")
+        self.assertEqual(self.db.query_all("SELECT id FROM messages WHERE work_id = ?", (target_work["id"],)), [])
+        self.assertIsNone(chat.get_storyboard(target_work["id"]))
+
+
+class TestChatAndExportServices(BaseServiceTest):
+    def test_streaming_discussion_and_title_extraction(self) -> None:
+        work = self.library.create_work()  # 未命名主题
+        turns = iter([
+            ("好主意，我们可以用快递签收来比喻。\n[[TITLE: TCP 三次握手]]", ["好主意，", "我们可以用快递签收来比喻。"]),
+            ("第二轮补充细节。\n[[TITLE: 不应覆盖的新标题]]", ["第二轮", "补充细节。"]),
+        ])
+
+        def handle(req: ExecutionRequest, on_event: Callable[[dict], None]) -> ExecutionResult:
+            full, chunks = next(turns)
+            for ch in chunks:
+                on_event({"type": "delta", "text": ch})
+            return ExecutionResult(text=full)
+
+        backend = FakeBackend(handle)
+        self.assertIsInstance(backend, ExecutionBackend)
+        chat = ChatService(self.db, backend, emit=self.emit)
+
+        r1 = chat.send_message(work["id"], "想画一篇讲 TCP 握手的漫画", task_id="t1")
+        self.assertEqual(r1["title"], "TCP 三次握手")
+        self.assertEqual(r1["assistant_message"]["content"], "好主意，我们可以用快递签收来比喻。")
+        self.assertEqual(self.library.get_work(work["id"])["title"], "TCP 三次握手")
+        deltas = [pl["delta"] for ev, pl in self.events if ev == "chat.delta" and pl["task_id"] == "t1"]
+        self.assertEqual(deltas, ["好主意，", "我们可以用快递签收来比喻。"])
+        self.assertTrue(any(ev == "chat.done" for ev, _ in self.events))
+        self.assertTrue(any(ev == "library.updated" and pl.get("title") == "TCP 三次握手" for ev, pl in self.events))
+
+        # Subsequent turn does NOT overwrite already-renamed title
+        r2 = chat.send_message(work["id"], "再加上超时重传")
+        self.assertEqual(r2["title"], "TCP 三次握手")
+        self.assertEqual(self.library.get_work(work["id"])["title"], "TCP 三次握手")
+        self.assertNotIn("[[TITLE:", backend.requests[1].prompt)
+
+    def test_storyboard_generate_stale_tracking_and_page_rewrite(self) -> None:
+        proj = self.library.create_project("技术漫画", settings={"default_appendix": True})
+        work = self.library.create_work("握手", proj["id"])
+
+        def handle(req: ExecutionRequest, _on_event: Callable[[dict], None]) -> ExecutionResult:
+            if req.output_schema and "summary" in req.output_schema.get("properties", {}):
+                rewritten = _sample_spec(with_appendix=True)["pages"][0]
+                rewritten["page_key"] = "wrong_key"  # ChatService MUST preserve original page_key
+                rewritten["panels"][0]["dialogue"] = [{"speaker": "小图", "text": "改写后的 SYN 对白。"}]
+                return ExecutionResult(text=json.dumps({"page": rewritten, "summary": "压缩了第一页对白"}, ensure_ascii=False))
+            return ExecutionResult(text=json.dumps(_sample_spec(), ensure_ascii=False))
+
+        backend = FakeBackend(handle)
+        chat = ChatService(self.db, backend, emit=self.emit)
+
+        sb1 = chat.generate_storyboard(work["id"], "请保持两页正文")
+        self.assertEqual(sb1["revision"], 1)
+        self.assertEqual(sb1["page_marks"], {"p1": "1/2", "p2": "2/2"})
+        self.assertIn("总结与互动附页", backend.requests[0].prompt)
+
+        # Adopt candidates matching rev 1 manuscripts
+        c1 = _insert_candidate(self.db, work["id"], "p1", _make_img(color=(1, 1, 1)), page_manuscript_sha256(sb1["spec"], "p1"))
+        c2 = _insert_candidate(self.db, work["id"], "p2", _make_img(color=(2, 2, 2)), page_manuscript_sha256(sb1["spec"], "p2"))
+        self.assertEqual(chat.get_storyboard(work["id"])["stale_pages"], [])
+
+        # Adding appendix page must NOT mark main pages stale and must preserve adopted_candidate_id
+        sb2 = chat.save_storyboard(work["id"], _sample_spec(with_appendix=True))
+        self.assertEqual(sb2["revision"], 2)
+        self.assertEqual(sb2["page_marks"], {"p1": "1/2", "p2": "2/2", "a1": "附页"})
+        self.assertEqual(sb2["stale_pages"], [])
+        pages = {r["page_key"]: r["adopted_candidate_id"] for r in self.db.query_all("SELECT page_key, adopted_candidate_id FROM pages WHERE work_id = ?", (work["id"],))}
+        self.assertEqual(pages, {"p1": c1, "p2": c2, "a1": None})
+
+        # Editing p1 marks ONLY p1 stale
+        sb3 = chat.save_storyboard(work["id"], _sample_spec(p1_text="改了第一页文案", with_appendix=True))
+        self.assertEqual(sb3["stale_pages"], ["p1"])
+
+        # rewrite_page keeps page_key='p1' fixed and updates only target page
+        rw = chat.rewrite_page(work["id"], "p1", "对白更精炼")
+        self.assertEqual(rw["summary"], "压缩了第一页对白")
+        self.assertEqual([p["page_key"] for p in rw["spec"]["pages"]], ["p1", "p2", "a1"])
+        self.assertEqual(rw["spec"]["pages"][0]["panels"][0]["dialogue"][0]["text"], "改写后的 SYN 对白。")
+        self.assertEqual(rw["spec"]["pages"][1]["panels"][0]["dialogue"][0]["text"], "收到，回你 SYN-ACK。")
+
+    def test_publication_mix_match_and_staleness(self) -> None:
+        proj = self.library.create_project("发布测试", settings={"publication_counts": {"titles": 2, "bodies": 4, "hashtags": 2}})
+        work = self.library.create_work("握手", proj["id"])
+
+        def handle(req: ExecutionRequest, _ev: Callable[[dict], None]) -> ExecutionResult:
+            return ExecutionResult(text=json.dumps({
+                "titles": [{"text": "标题 A"}, {"text": "标题 B"}],
+                "bodies": [{"angle": f"角度 {i}", "text": f"正文 {i}"} for i in range(1, 5)],
+                "hashtags": [{"text": "#TCP #网络"}, {"text": "#程序员 #漫画"}],
+            }, ensure_ascii=False))
+
+        backend = FakeBackend(handle)
+        chat = ChatService(self.db, backend, emit=self.emit)
+        with self.assertRaises(ValueError):
+            chat.generate_publication(work["id"])  # no storyboard yet
+
+        chat.save_storyboard(work["id"], _sample_spec())
+        pub1 = chat.generate_publication(work["id"], requirements="面向初学者")
+        self.assertIn("titles 恰好 2 条、bodies 恰好 4 条", backend.requests[0].prompt)
+        self.assertEqual((len(pub1["titles"]), len(pub1["bodies"]), len(pub1["hashtags"])), (2, 4, 2))
+        self.assertFalse(pub1["stale"])
+
+        # Manual option preserves old options
+        pub2 = chat.add_publication_option(work["id"], "titles", "手动标题 C")
+        self.assertEqual(len(pub2["titles"]), 3)
+        with self.assertRaises(ValueError):
+            chat.add_publication_option(work["id"], "titles", "x" * 121)
+
+        # Mix-and-match selection + reject invalid ID
+        sel_pub = chat.select_publication(work["id"], {
+            "title_id": pub2["titles"][2]["id"],
+            "body_id": pub2["bodies"][1]["id"],
+            "hashtag_id": pub2["hashtags"][0]["id"],
+        })
+        self.assertEqual(sel_pub["selected"]["title_id"], pub2["titles"][2]["id"])
+        with self.assertRaises(ValueError):
+            chat.select_publication(work["id"], {"title_id": "nonexistent"})
+
+        # Editing storyboard flips stale == True
+        spec2 = _sample_spec(p1_text="改稿后")
+        chat.save_storyboard(work["id"], spec2)
+        _insert_candidate(self.db, work["id"], "p1", _make_img(color=(5, 6, 7)), page_manuscript_sha256(spec2, "p1"))
+        self.assertTrue(chat.get_publication(work["id"])["stale"])
+
+        # Manually adding 1 option after storyboard edit must NOT falsely clear stale
+        chat.add_publication_option(work["id"], "titles", "改稿后手写标题")
+        self.assertTrue(chat.get_publication(work["id"])["stale"])
+
+        # Regenerate preserves old options; while an old option is still selected, stale stays True
+        old_title_id = sel_pub["selected"]["title_id"]
+        pub_regen = chat.generate_publication(work["id"])
+        self.assertEqual(len(pub_regen["titles"]), 6)  # 2 initial + 1 manual + 1 manual + 2 regenerated
+        self.assertTrue(pub_regen["stale"])
+
+        # Selecting brand-new regenerated options clears stale in BOTH get_publication and export_zip
+        new_t, new_b, new_h = pub_regen["titles"][-1]["id"], pub_regen["bodies"][-1]["id"], pub_regen["hashtags"][-1]["id"]
+        fresh_pub = chat.select_publication(work["id"], {"title_id": new_t, "body_id": new_b, "hashtag_id": new_h})
+        self.assertFalse(fresh_pub["stale"])
+        fresh_zip, _ = self.export.export_zip(work["id"])
+        with zipfile.ZipFile(io.BytesIO(fresh_zip)) as zf:
+            self.assertFalse(json.loads(zf.read("publication.json").decode("utf-8"))["stale"])
+            self.assertIn("状态：最新", zf.read("publication.md").decode("utf-8"))
+
+        # Re-selecting an outdated option flips stale back to True in BOTH get_publication and export_zip
+        re_stale = chat.select_publication(work["id"], {"title_id": old_title_id})
+        self.assertTrue(re_stale["stale"])
+        stale_zip, _ = self.export.export_zip(work["id"])
+        with zipfile.ZipFile(io.BytesIO(stale_zip)) as zf:
+            self.assertTrue(json.loads(zf.read("publication.json").decode("utf-8"))["stale"])
+            self.assertIn("已过期", zf.read("publication.md").decode("utf-8"))
+
+    def test_export_zip_snapshot_verification_and_failures(self) -> None:
+        work = self.library.create_work("TCP 三次握手")
+        chat = ChatService(self.db, FakeBackend(lambda _r, _e: ExecutionResult()))
+        spec = _sample_spec(with_appendix=True)
+        chat.save_storyboard(work["id"], spec)
+
+        # Empty adopted pages raises exact Chinese ValueError
+        with self.assertRaisesRegex(ValueError, "还没有已采用的成品页"):
+            self.export.export_zip(work["id"])
+
+        png_p1 = _make_img("PNG", (11, 22, 33))
+        png_unadopted = _make_img("PNG", (99, 99, 99))
+        png_a1 = _make_img("PNG", (44, 55, 66))
+        _insert_candidate(self.db, work["id"], "p1", png_unadopted, page_manuscript_sha256(spec, "p1"), adopt=False)
+        _insert_candidate(
+            self.db, work["id"], "p1", png_p1, page_manuscript_sha256(spec, "p1"), adopt=True,
+            text_check={"status": "issues", "diffs": [{"expected": "SYN"}]},
+        )
+        _insert_candidate(self.db, work["id"], "a1", png_a1, page_manuscript_sha256(spec, "a1"), adopt=True)
+
+        pub = chat.add_publication_option(work["id"], "titles", "选中的标题")
+        pub = chat.add_publication_option(work["id"], "titles", "备选标题")
+        chat.select_publication(work["id"], {"title_id": pub["titles"][0]["id"]})
+
+        fp = self.export.export_fingerprint(work["id"])
+        with self.assertRaises(ConflictError):
+            self.export.export_zip(work["id"], expected_fingerprint="wrong-fp")
+
+        zip_bytes, filename = self.export.export_zip(work["id"], expected_fingerprint=fp)
+        self.assertEqual(filename, "TCP-三次握手-comic.zip")
+        with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+            names = set(zf.namelist())
+            self.assertEqual(names, {
+                "pages/01_p1.png", "pages/02_a1.png",
+                "storyboard.json", "storyboard.md",
+                "publication.json", "publication.md", "report.json",
+            })
+            self.assertEqual(zf.read("pages/01_p1.png"), png_p1)
+            self.assertEqual(zf.read("pages/02_a1.png"), png_a1)
+            sb_md = zf.read("storyboard.md").decode("utf-8")
+            self.assertIn("1/2", sb_md)
+            self.assertIn("附页", sb_md)
+            pub_md = zf.read("publication.md").decode("utf-8")
+            self.assertIn("选中的标题", pub_md)
+            self.assertIn("备选标题", pub_md)
+            self.assertIn("未选用", pub_md)
+            report = json.loads(zf.read("report.json").decode("utf-8"))
+            self.assertEqual(report["fingerprint"], fp)
+            self.assertEqual(report["pages"][0]["text_check"], {"status": "issues", "diffs": [{"expected": "SYN"}]})
+            self.assertIsNone(report["pages"][0]["review"])
+            self.assertIsNone(report["pages"][1]["text_check"])
+            self.assertFalse(report["pages"][0]["stale"])
+
+        # Fingerprint changes on back-to-back same-second publication edits (content-hashed, not updated_at)
+        chat.add_publication_option(work["id"], "titles", "同秒新增标题1")
+        fp_same_1 = self.export.export_fingerprint(work["id"])
+        chat.add_publication_option(work["id"], "titles", "同秒新增标题2")
+        fp_same_2 = self.export.export_fingerprint(work["id"])
+        self.assertNotEqual(fp_same_1, fp_same_2)
+
+        # Fingerprint changes after publication selection update -> ConflictError on stale fp
+        chat.select_publication(work["id"], {"title_id": pub["titles"][1]["id"]})
+        with self.assertRaises(ConflictError):
+            self.export.export_zip(work["id"], expected_fingerprint=fp)
+
+        # Editing storyboard marks p1 and publication stale in exported bundle
+        chat.save_storyboard(work["id"], _sample_spec(p1_text="导出前改稿", with_appendix=True))
+        stale_zip, _ = self.export.export_zip(work["id"])
+        with zipfile.ZipFile(io.BytesIO(stale_zip)) as zf:
+            self.assertIn("已过期", zf.read("publication.md").decode("utf-8"))
+            self.assertTrue(json.loads(zf.read("publication.json").decode("utf-8"))["stale"])
+            rep = json.loads(zf.read("report.json").decode("utf-8"))
+            self.assertTrue(rep["pages"][0]["stale"])
+            self.assertFalse(rep["pages"][1]["stale"])
+
+        # Corrupted PNG on disk fails closed; missing PNG fails closed!
+        row = self.db.query_one("SELECT image_path FROM candidates WHERE work_id = ? AND page_key = 'a1'", (work["id"],))
+        img_file = self.db.safe_path(row["image_path"])
+        img_file.write_bytes(b"corrupted-bytes")
+        with self.assertRaisesRegex(ValueError, "校验失败"):
+            self.export.export_zip(work["id"])
+        img_file.unlink()
+        with self.assertRaisesRegex(ValueError, "文件缺失"):
+            self.export.export_zip(work["id"])
+
+
+class TestImportDAG(unittest.TestCase):
+    def _imports_of(self, rel_path: str) -> tuple[set[str], set[str]]:
+        tree = ast.parse((PKG_ROOT / "comic_workbench" / rel_path).read_text(encoding="utf-8"))
+        external: set[str] = set()
+        internal: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                external.update(alias.name.split(".")[0] for alias in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                if node.level > 0:
+                    if node.module:
+                        internal.add(node.module.split(".")[0])
+                    else:
+                        internal.update(alias.name for alias in node.names)
+                elif node.module:
+                    top = node.module.split(".")[0]
+                    (internal if top == "comic_workbench" else external).add(
+                        node.module.split(".")[1] if top == "comic_workbench" and "." in node.module else top
+                    )
+        return external, internal
+
+    def test_strict_service_import_boundaries(self) -> None:
+        lib_ext, lib_int = self._imports_of("library.py")
+        self.assertEqual(lib_int, {"db", "models"})
+        self.assertLessEqual(lib_ext - set(sys.stdlib_module_names), {"PIL"})
+
+        chat_ext, chat_int = self._imports_of("chat.py")
+        self.assertEqual(chat_int, {"backend", "db", "models", "prompts"})
+        self.assertEqual(chat_ext - set(sys.stdlib_module_names), set())
+
+        exp_ext, exp_int = self._imports_of("export.py")
+        self.assertEqual(exp_int, {"db", "models"})
+        self.assertEqual(exp_ext - set(sys.stdlib_module_names), set())
+
+
+if __name__ == "__main__":
+    unittest.main()

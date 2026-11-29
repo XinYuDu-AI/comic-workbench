@@ -1,0 +1,198 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>漫画工作台</title>
+  <link rel="stylesheet" href="/assets/style.css">
+</head>
+<body>
+  <div id="shell">
+    <div id="shelfSlot">
+      <aside id="sidebar" class="sidebar" aria-label="作品目录">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true">漫</span>
+          <strong>漫画工作台</strong>
+          <button id="closeShelf" type="button" class="quiet narrow-only" aria-label="收起目录">收起</button>
+        </div>
+        <div class="shelf-actions">
+          <button id="newWorkBtn" type="button" class="primary">+ 新主题</button>
+          <button id="newProjectBtn" type="button">+ 新建项目</button>
+        </div>
+        <nav id="libraryNav" class="library-nav" aria-label="我的作品"></nav>
+        <div class="sidebar-bottom">
+          <button id="trashBtn" type="button" class="quiet trash-btn">废纸篓</button>
+          <div class="sidebar-footer">
+            <div id="connectionStatus" class="connection" role="status">正在检查本机 Codex…</div>
+            <button id="settingsBtn" type="button" class="quiet">创作设置</button>
+            <button id="quitBtn" type="button" class="quiet danger">退出工作台</button>
+          </div>
+        </div>
+      </aside>
+    </div>
+
+    <main class="workspace">
+      <header class="topbar">
+        <button id="openShelf" type="button" class="narrow-only">作品</button>
+        <h1 id="workTitle">漫画工作台</h1>
+        <div class="pane-switch narrow-only" role="group" aria-label="切换视图">
+          <button id="paneChat" type="button" aria-pressed="true">创作</button>
+          <button id="paneStudio" type="button" aria-pressed="false">工作台</button>
+        </div>
+        <div class="topbar-actions">
+          <button id="downloadZip" type="button" class="primary" disabled>下载成品 ZIP</button>
+        </div>
+      </header>
+      <div id="notice" class="notice" role="status" hidden></div>
+
+      <div id="layout" class="layout" data-pane="chat">
+        <section class="chat-pane" aria-label="构思讨论">
+          <details id="materialsDrawer" class="materials-drawer">
+            <summary>本篇参考材料与参考图</summary>
+            <div class="materials-body">
+              <label for="materialsInput">本篇参考材料（笔记、术语或原稿摘录）</label>
+              <textarea id="materialsInput" rows="4" placeholder="粘贴本篇知识素材、准确术语或必须保留的例子…"></textarea>
+              <div class="row-end">
+                <span id="materialsStatus" class="hint"></span>
+                <button id="saveMaterialsBtn" type="button">保存参考材料</button>
+              </div>
+              <div class="ref-section">
+                <div class="ref-header">
+                  <strong>本篇参考图</strong>
+                  <div class="ref-upload">
+                    <select id="workRefMode" aria-label="参考图用途">
+                      <option value="appearance">角色外观</option>
+                      <option value="style">画风参考</option>
+                      <option value="composition">构图参考</option>
+                    </select>
+                    <input id="workRefFile" type="file" accept="image/png,image/jpeg,image/webp" aria-label="选择本篇参考图">
+                    <button id="uploadWorkRefBtn" type="button">上传参考图</button>
+                  </div>
+                </div>
+                <div id="workRefsList" class="ref-grid"></div>
+              </div>
+            </div>
+          </details>
+          <div id="activeJobBanner" class="job-banner" hidden></div>
+          <div id="interactionsBox" class="interactions-box" hidden></div>
+          <div id="messages" class="messages" aria-live="polite"></div>
+          <div class="composer">
+            <div class="compose-box">
+              <div id="composerProject" class="hint" hidden></div>
+              <textarea id="composerInput" rows="3" aria-label="给创作助手的消息" placeholder="输入想画的知识主题、修改意见或分镜想法…"></textarea>
+              <div class="compose-actions">
+                <span id="draftStatus" class="hint"></span>
+                <div class="submit-actions">
+                  <button id="sendDiscussBtn" type="button" class="primary">发送讨论</button>
+                  <button id="generateStoryboardBtn" type="button">生成分镜</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="studio-pane" aria-label="分镜、画稿与发布">
+          <div class="studio-tabs" role="tablist" aria-label="工作区标签">
+            <button id="tabStoryboard" type="button" role="tab" aria-selected="true" aria-controls="paneStoryboard">分镜与文案</button>
+            <button id="tabGallery" type="button" role="tab" aria-selected="false" aria-controls="paneGallery">画稿与审阅</button>
+            <button id="tabPublication" type="button" role="tab" aria-selected="false" aria-controls="panePublication">发布文案</button>
+          </div>
+          <div id="paneStoryboard" class="studio-body" role="tabpanel" aria-labelledby="tabStoryboard"></div>
+          <div id="paneGallery" class="studio-body" role="tabpanel" aria-labelledby="tabGallery" hidden></div>
+          <div id="panePublication" class="studio-body" role="tabpanel" aria-labelledby="tabPublication" hidden></div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <dialog id="shelfDrawer" aria-label="作品侧栏"></dialog>
+  <div id="actionMenu" class="action-menu" role="menu" aria-label="更多操作" hidden></div>
+
+  <dialog id="projectDialog" class="wide" aria-labelledby="projectDialogTitle">
+    <form id="projectForm" method="dialog">
+      <h2 id="projectDialogTitle">项目设置</h2>
+      <p id="projectError" class="dialog-error"></p>
+      <label for="projectNameInput">项目名称</label>
+      <input id="projectNameInput" class="field" maxlength="80" required>
+      <label for="projectDescInput">项目说明（可选）</label>
+      <textarea id="projectDescInput" rows="2" maxlength="500"></textarea>
+      <fieldset>
+        <legend>系列共用设定</legend>
+        <label for="projectCharsInput">共享角色设定</label>
+        <textarea id="projectCharsInput" rows="2"></textarea>
+        <label for="projectPaletteInput">共享配色与画风</label>
+        <textarea id="projectPaletteInput" rows="2"></textarea>
+        <label for="projectTextStyleInput">共享文字与排版风格</label>
+        <textarea id="projectTextStyleInput" rows="2"></textarea>
+        <label class="check-row"><input id="projectAppendixInput" type="checkbox"> 生成分镜时默认附带总结附页</label>
+        <div class="counts-row">
+          <label>标题候选数 <input id="projectTitlesCount" type="number" min="1" max="6" value="3"></label>
+          <label>正文候选数 <input id="projectBodiesCount" type="number" min="1" max="6" value="3"></label>
+          <label>标签候选数 <input id="projectTagsCount" type="number" min="1" max="6" value="3"></label>
+        </div>
+      </fieldset>
+      <fieldset id="projectRefsFieldset" hidden>
+        <legend>项目共享参考图</legend>
+        <div class="ref-upload">
+          <select id="projectRefMode" aria-label="项目参考图用途">
+            <option value="appearance">角色外观</option>
+            <option value="style">画风参考</option>
+            <option value="composition">构图参考</option>
+          </select>
+          <input id="projectRefFile" type="file" accept="image/png,image/jpeg,image/webp" aria-label="选择项目参考图">
+          <button id="uploadProjectRefBtn" type="button">上传参考图</button>
+        </div>
+        <div id="projectRefsList" class="ref-grid"></div>
+      </fieldset>
+      <div class="dialog-buttons">
+        <button id="projectCancelBtn" type="button">取消</button>
+        <button id="projectSaveBtn" type="submit" class="primary">保存项目</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="workDialog" aria-labelledby="workDialogTitle">
+    <form id="workForm" method="dialog">
+      <h2 id="workDialogTitle">编辑作品</h2>
+      <p id="workError" class="dialog-error"></p>
+      <label for="workTitleInput">作品标题</label>
+      <input id="workTitleInput" class="field" maxlength="120" required>
+      <label for="workProjectSelect">所属项目</label>
+      <select id="workProjectSelect" class="field"></select>
+      <div class="dialog-buttons">
+        <button id="workCancelBtn" type="button">取消</button>
+        <button id="workSaveBtn" type="submit" class="primary">保存</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="trashDialog" class="wide" aria-labelledby="trashDialogTitle">
+    <h2 id="trashDialogTitle">废纸篓</h2>
+    <p class="hint">已删除的项目和作品会保留在这里，随时可以恢复，或彻底清空。</p>
+    <p id="trashError" class="dialog-error"></p>
+    <div id="trashList"></div>
+    <div class="dialog-buttons">
+      <button id="emptyTrashBtn" type="button" class="destructive">清空废纸篓</button>
+      <button id="trashCloseBtn" type="button" class="primary">完成</button>
+    </div>
+  </dialog>
+
+  <dialog id="settingsDialog" class="wide" aria-labelledby="settingsDialogTitle"></dialog>
+
+  <dialog id="confirmDialog" aria-labelledby="confirmTitle">
+    <h2 id="confirmTitle">确认操作</h2>
+    <p id="confirmMessage"></p>
+    <div class="dialog-buttons">
+      <button id="confirmCancelBtn" type="button">取消</button>
+      <button id="confirmOkBtn" type="button" class="destructive">确认</button>
+    </div>
+  </dialog>
+
+  <dialog id="lightboxDialog" class="lightbox" aria-label="画稿大图预览">
+    <div class="lightbox-bar"><strong id="lightboxTitle"></strong><button id="lightboxCloseBtn" type="button">关闭</button></div>
+    <div class="lightbox-stage"><img id="lightboxImg" alt="画稿预览"></div>
+  </dialog>
+
+  <script type="module" src="/assets/js/app.js"></script>
+</body>
+</html>

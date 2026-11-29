@@ -1,0 +1,281 @@
+"""Centralized JSON schemas and pure prompt builders for Comic Workbench v1.0."""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+from .models import (
+    DEFAULT_SYSTEM_PROMPT,
+    effective_subtitle,
+    page_display_marks,
+    stable_json,
+)
+
+_STR: dict[str, Any] = {'type': 'string'}
+_NONEMPTY: dict[str, Any] = {'type': 'string', 'minLength': 1}
+_TITLE_RE = re.compile(r'(?:\r?\n)*\[\[\s*TITLE\s*[:：]\s*([^\[\]\r\n]*?)\s*\]\]\s*\Z')
+_REF_USE_LABELS = {
+    'appearance': ('人物外观', '只约束人物外观与服饰，不要照搬参考图里的姿势、分格与旧剧情'),
+    'style': ('画风配色', '只约束线条与配色风格，不要照搬人物长相、姿势与场景'),
+    'composition': ('分格构图', '可参考分格节奏与镜头组织，文字和剧情仍严格按本页分镜'),
+}
+_REVIEW_DIMENSIONS = {
+    'copy': '准确文案：标题、对白、界面文字、代码和数据完整、清晰、准确。',
+    'meaning': '事实与叙事：动作、发言归属、阅读顺序和机制符合分镜与事实边界。',
+    'reference': '人物与美术：对照参考图与角色设定，不继承参考图中的旧剧情。',
+    'composition': '画面可读：文字与环境融合，气泡、界面、人物和关键手势没有不当遮挡。',
+    'intent': '本篇要求与修订意图：满足明确要求；若有修改前图片，检查是否产生非目标改动。',
+}
+_NO_SHELL_RULE = '所有原图与参考图均已直接随本轮消息附上；禁止运行任何终端命令、脚本或扫描工作目录（如 ls/rg/find/python），请直接调用内置绘图/图像编辑工具完成本页。'
+
+
+def _obj(props: dict[str, Any]) -> dict[str, Any]:
+    return {'type': 'object', 'properties': props, 'required': list(props), 'additionalProperties': False}
+
+
+def _s(cap: int, req: bool = False) -> dict[str, Any]:
+    return {'type': 'string', 'minLength': 1, 'maxLength': cap} if req else {'type': 'string', 'maxLength': cap}
+
+
+def _arr(item: dict[str, Any], lo: int = 0, hi: int = 20) -> dict[str, Any]:
+    out: dict[str, Any] = {'type': 'array', 'maxItems': hi, 'items': item}
+    return {**out, 'minItems': lo} if lo else out
+
+
+_DIAGRAM_SCHEMA: dict[str, Any] = {'anyOf': [_obj({}), _obj({'rows': {'type': 'array', 'items': _obj({'items': {'type': 'array', 'items': _STR}})}})]}
+_PANEL_SCHEMA: dict[str, Any] = _obj({
+    'scene': _s(1000, True), 'shot_focus': _s(300),
+    'dialogue': _arr(_obj({'speaker': _s(60), 'text': _s(1000, True)}), hi=12),
+    'screen_text': _s(2000), 'interface_label': _s(300), 'diagram': _DIAGRAM_SCHEMA,
+})
+_PAGE_SCHEMA: dict[str, Any] = _obj({
+    'page_key': _s(24, True), 'role': {'type': 'string', 'enum': ['main', 'appendix']},
+    'subtitle': _s(160), 'page_label': _s(40), 'purpose': _s(400),
+    'panels': _arr(_PANEL_SCHEMA, lo=1, hi=12),
+})
+STORYBOARD_SCHEMA: dict[str, Any] = _obj({
+    'title': _s(120, True), 'subtitle': _s(160), 'footer': _s(160),
+    'core_question': _s(400), 'art_direction': _s(1000),
+    'characters': _arr(_obj({'name': _s(60, True), 'appearance': _s(300)}), hi=20),
+    'pages': _arr(_PAGE_SCHEMA, lo=1, hi=6),
+})
+PAGE_REWRITE_SCHEMA: dict[str, Any] = _obj({'page': _PAGE_SCHEMA, 'summary': _s(1000, True)})
+PUBLICATION_SCHEMA: dict[str, Any] = _obj({
+    'titles': _arr(_obj({'text': _NONEMPTY}), lo=1, hi=10),
+    'bodies': _arr(_obj({'angle': _STR, 'text': _NONEMPTY}), lo=1, hi=10),
+    'hashtags': _arr(_obj({'text': _NONEMPTY}), lo=1, hi=10),
+})
+
+
+def _find_page(storyboard: dict[str, Any], page_key: str) -> dict[str, Any]:
+    for page in storyboard.get('pages') or []:
+        if isinstance(page, dict) and page.get('page_key') == page_key:
+            return page
+    raise ValueError(f'分镜中找不到页面「{page_key}」。')
+
+
+def _format_history(history: list[dict[str, Any]]) -> str:
+    return '\n'.join(
+        f'{"用户" if i.get("role") == "user" else "助手"}：{c}'
+        for i in (history or []) if isinstance(i, dict) and (c := str(i.get('content') or i.get('text') or '').strip())
+    )
+
+
+def _format_project_settings(settings: dict[str, Any] | None) -> str:
+    if not isinstance(settings, dict):
+        return ''
+    labels = (('characters', '默认角色设定'), ('palette', '默认配色与画风'), ('text_style', '默认文字与文案风格'))
+    return '\n'.join(f'- {label}：{val}' for key, label in labels if (val := str(settings.get(key) or '').strip()))
+
+
+def _format_references(references_meta: tuple[dict[str, Any], ...], *, first_is_candidate: bool = False) -> str:
+    if not references_meta and not first_is_candidate:
+        return ''
+    lines = ['- 第 1 张附图：当前待修订的候选整页（请在它基础上完成定向修订）。'] if first_is_candidate else []
+    for idx, meta in enumerate(references_meta, 2 if first_is_candidate else 1):
+        if isinstance(meta, dict):
+            use = str(meta.get('use') or '').strip() or str(meta.get('use_mode') or '').strip() or 'appearance'
+            label, rule = _REF_USE_LABELS.get(use, _REF_USE_LABELS['appearance'])
+            name = str(meta.get('label') or '').strip() or str(meta.get('name') or '').strip() or f'参考图 {idx}'
+            tail = f'；补充说明：{note}' if (note := str(meta.get('note') or '').strip()) else ''
+            lines.append(f'- 第 {idx} 张附图（{name} · 用途：{label}）：{rule}{tail}。')
+    return '【附图说明与参考约束】\n' + '\n'.join(lines)
+
+
+def _format_panels(page: dict[str, Any]) -> str:
+    blocks: list[str] = []
+    for idx, panel in enumerate(page.get('panels') or [], 1):
+        lines = [f'第 {idx} 格：', f'  画面场景：{panel.get("scene", "")}']
+        if focus := str(panel.get('shot_focus') or '').strip():
+            lines.append(f'  镜头焦点：{focus}')
+        for dlg in panel.get('dialogue') or []:
+            spk = str(dlg.get('speaker') or '').strip()
+            text = dlg.get('text', '')
+            if spk:
+                lines.append(f'  对白气泡（说话人：{spk}，气泡尾巴指向该角色；气泡内只画下方纯对白，不要把人名、冒号或外层引号画进气泡）：{text}')
+            else:
+                lines.append(f'  对白气泡（气泡内只画下方纯对白，不要额外加外层引号）：{text}')
+        if label := str(panel.get('interface_label') or '').strip():
+            lines.append(f'  精确界面标签：{label}')
+        if screen := str(panel.get('screen_text') or '').strip():
+            lines.append('  精确屏幕/代码文字：\n    ' + screen.replace('\n', '\n    '))
+        rows = (panel.get('diagram') or {}).get('rows') or []
+        if rendered := ' | '.join(' / '.join(r.get('items') or []) for r in rows if r.get('items')):
+            lines.append(f'  精确示意图文字：{rendered}')
+        blocks.append('\n'.join(lines))
+    return '\n'.join(blocks)
+
+
+def _join(parts: list[str]) -> str:
+    return '\n\n'.join(p for p in parts if p)
+
+
+def compose_instructions(
+    system_prompt: str = '', personal_prompt: str = '', project_settings: dict[str, Any] | None = None,
+) -> str:
+    """Combine system prompt, user preference prompt, and project style defaults."""
+    return _join([
+        (system_prompt or '').strip() or DEFAULT_SYSTEM_PROMPT,
+        f'【个人创作偏好】\n{p}' if (p := (personal_prompt or '').strip()) else '',
+        f'【项目默认设定】\n{ps}' if (ps := _format_project_settings(project_settings)) else '',
+    ])
+
+
+def discussion_prompt(
+    materials: str, history: list[dict[str, Any]], user_message: str,
+    storyboard: dict[str, Any] | None = None, need_title: bool = False,
+) -> str:
+    """Build natural streaming Chinese discussion prompt (never JSON)."""
+    title_hint = (
+        '如果本轮已能看出作品主题，请在回复最末尾另起一行单独附上 [[TITLE: 简洁作品短标题]]（不超过 20 字，不要加引号）；不确定时可不附。'
+    ) if need_title else ''
+    return _join([
+        '请用自然、清晰的中文直接与作者讨论知识漫画的选题、核心机制、最小例子、叙事节奏与分页方案。不要输出 JSON，不要套用固定模板，也不要提前调用画图或命令工具。',
+        f'【参考资料】\n{m}' if (m := (materials or '').strip()) else '',
+        f'【当前分镜】\n{stable_json(storyboard)}' if storyboard else '',
+        f'【历史讨论】\n{h}' if (h := _format_history(history)) else '',
+        f'【本轮作者发言】\n{(user_message or "").strip()}',
+        title_hint,
+    ])
+
+
+def extract_stream_title(text: str) -> tuple[str, str]:
+    """Strip optional trailing [[TITLE: ...]] marker and return (clean_text, title)."""
+    raw = text or ''
+    match = _TITLE_RE.search(raw)
+    if not match:
+        return raw, ''
+    title = match.group(1).strip()
+    while len(title) >= 2 and (title[0], title[-1]) in (('"', '"'), ("'", "'"), ('“', '”'), ('‘', '’'), ('「', '」'), ('『', '』')):
+        title = title[1:-1].strip()
+    return raw[:match.start()].rstrip(), title[:60].strip()
+
+
+def storyboard_prompt(
+    materials: str, history: list[dict[str, Any]], instruction: str = '',
+    current_storyboard: dict[str, Any] | None = None, default_appendix: bool = False,
+) -> str:
+    """Build strict JSON storyboard generation or update prompt."""
+    return _join([
+        ('请整理一份可直接用于原生整页绘制的知识漫画分镜，只返回符合给定 Schema 的严格 JSON（1 到 6 页，每页 1 到 12 格）。'
+         '用具体场景、人物动作、环境和软件界面解释核心机制，不画空洞头像配文字卡片。所有可见文案均为最终入画权威文案，不得占位。'
+         '正文页 role 填 "main"（程序按 1/N 编号）；总结或互动附页 role 填 "appendix"（page_label 默认填 "附页"）。'),
+        '本篇需要包含一页总结与互动附页（role="appendix"，page_label="附页"），与正文分开编号。' if default_appendix else '',
+        f'【参考资料】\n{m}' if (m := (materials or '').strip()) else '',
+        f'【讨论记录】\n{h}' if (h := _format_history(history)) else '',
+        f'【现有分镜（请在其基础上更新）】\n{stable_json(current_storyboard)}' if current_storyboard else '',
+        f'【本轮整理要求】\n{i}' if (i := (instruction or '').strip()) else '',
+    ])
+
+
+def page_rewrite_prompt(storyboard: dict[str, Any], page_key: str, instruction: str) -> str:
+    """Build single-page rewrite prompt returning PAGE_REWRITE_SCHEMA JSON."""
+    page, marks = _find_page(storyboard, page_key), page_display_marks(storyboard)
+    ctx = {k: storyboard.get(k, '') for k in ('title', 'subtitle', 'footer', 'core_question', 'art_direction')}
+    ctx['characters'] = storyboard.get('characters', [])
+    ctx['pages_overview'] = [{'page_key': p['page_key'], 'role': p.get('role', 'main'), 'mark': marks[p['page_key']], 'purpose': p.get('purpose', '')} for p in storyboard.get('pages') or []]
+    return _join([
+        f'请只重写页面「{page_key}」（页码标识：{marks[page_key]}），保持与其他页衔接自然，只返回符合 Schema 的 JSON（page 与 summary）。保持 page_key 不变；文案须简洁可读。',
+        '【整篇上下文】\n' + stable_json(ctx),
+        '【当前页原分镜】\n' + stable_json(page),
+        '【本轮改写要求】\n' + (instruction or '').strip(),
+    ])
+
+
+def full_page_draw_prompt(
+    storyboard: dict[str, Any], page_key: str,
+    project_settings: dict[str, Any] | None = None, references_meta: tuple[dict[str, Any], ...] = (),
+) -> str:
+    """Build native full-page drawing prompt with exact copy, computed page mark, and references."""
+    page = _find_page(storyboard, page_key)
+    mark, sub = page_display_marks(storyboard)[page_key], effective_subtitle(storyboard, page)
+    role_desc = '正文页（按 1/N 编号）' if page.get('role', 'main') == 'main' else '总结附页（独立编号，不要改成正文页码）'
+    header = [f'- 页面：{page_key} · {role_desc}', f'- 精确页码标识：{mark}', f'- 精确主标题：{storyboard.get("title", "")}'] + [
+        f'- {lbl}：{c}' for lbl, v in (('精确副标题', sub), ('精确页脚', storyboard.get('footer')), ('本页叙事目标', page.get('purpose'))) if (c := str(v or '').strip())
+    ]
+    chars = '\n'.join(f"- {c['name']}" + (f"：{c['appearance']}" if c.get('appearance') else '') for c in (storyboard.get('characters') or []) if isinstance(c, dict) and c.get('name'))
+    return _join([
+        '第一项动作必须立即调用内置 image_gen 工具绘制这一整页知识漫画并保存图片。不要先输出计划、表格或分镜复述，不要写代码排版替代，没有图像工具时直接说明。',
+        _NO_SHELL_RULE,
+        '【原生整页绘制铁律】\n- 所有文字直接画在漫画画面中（页眉、页码、气泡、屏幕界面、代码与示意图），不依赖后期程序叠字。\n- 严格按下方精确文案逐字呈现，确保中文、代码、数字与全半角标点清晰可读，绝不擅自增造多余文字或水印。\n- 对白气泡内只绘制纯对白文字，靠气泡尾巴指向说话人，不要把「说话人：」或外层「」画进气泡。',
+        '【本页页眉、页码与页脚】\n' + '\n'.join(header),
+        f'【画风与视觉方向】\n{art}' if (art := str(storyboard.get('art_direction') or '').strip()) else '',
+        f'【项目风格补充】\n{ps}' if (ps := _format_project_settings(project_settings)) else '',
+        f'【角色设定】\n{chars}' if chars else '',
+        _format_references(references_meta),
+        '【本页分格与精确文案】\n' + _format_panels(page),
+    ])
+
+
+def targeted_revision_prompt(
+    storyboard: dict[str, Any], page_key: str, selected_issues: list[dict[str, Any]],
+    user_note: str = '', project_settings: dict[str, Any] | None = None,
+    references_meta: tuple[dict[str, Any], ...] = (),
+) -> str:
+    """Build native image-edit revision prompt targeting selected issues while preserving the rest."""
+    page = _find_page(storyboard, page_key)
+    mark, sub = page_display_marks(storyboard)[page_key], effective_subtitle(storyboard, page)
+    issue_lines = [
+        f'- [{i.get("id", "issue")}] 位置：{i.get("location", "当前页")}｜当前：{i.get("observed", "")}｜应为：{i.get("expected", "")}｜要求：{i.get("instruction", "")}'
+        for i in selected_issues or [] if isinstance(i, dict)
+    ]
+    meta = f'页面 {page_key}｜页码标识：{mark}｜主标题：{storyboard.get("title", "")}' + (f'｜副标题：{sub}' if sub else '') + (f'｜页脚：{storyboard.get("footer", "")}' if storyboard.get('footer') else '')
+    return _join([
+        '第一项动作必须调用内置图像编辑 / image_gen 工具修订第 1 张附图并保存结果。不要先输出文字计划或分镜复述。',
+        _NO_SHELL_RULE,
+        _format_references(references_meta, first_is_candidate=True),
+        '【目标页面权威信息】' + meta,
+        '【本次勾选的定向修订问题】\n' + ('\n'.join(issue_lines) if issue_lines else '（按下方补充要求修订）'),
+        f'【作者补充修订说明】\n{n}' if (n := (user_note or '').strip()) else '',
+        f'【项目风格保持】\n{ps}' if (ps := _format_project_settings(project_settings)) else '',
+        '【保留要求】只修改上面明确列出的问题，尽量保留其余正确文案、人物身份外观、动作与已成立的分格关系；所有中文、代码、数字与标点必须清晰可读，不得新增原稿没有的文字。对白气泡内只绘制纯对白文字，靠气泡尾巴指向说话人，不要把「说话人：」或外层「」画进气泡。\n【本页原稿对照】\n' + _format_panels(page),
+    ])
+
+
+def visual_review_prompt(
+    storyboard: dict[str, Any], page_key: str,
+    revision_context: dict[str, Any] | None = None, project_settings: dict[str, Any] | None = None,
+) -> str:
+    """Build optional 5-dimension visual review prompt returning REVIEW_SCHEMA JSON."""
+    page, mark = _find_page(storyboard, page_key), page_display_marks(storyboard)[page_key]
+    ctx = {'page_key': page_key, 'page_mark': mark, 'title': storyboard.get('title', ''), 'subtitle': effective_subtitle(storyboard, page),
+           'footer': storyboard.get('footer', ''), 'art_direction': storyboard.get('art_direction', ''), 'characters': storyboard.get('characters', []), 'page': page}
+    return _join([
+        '请对照分镜原稿，对附图中的当前整页做五维度严格视觉复核，只返回符合 Schema 的严格 JSON。不要调用工具、不要绘图、不要写代码。只判断当前这一页；看不清或证据不足必须标为 uncertain，不得猜测通过。',
+        '【五维度评估标准（checks 必须恰好覆盖这 5 项，每项 change 须配具体 issues）】\n' + stable_json(_REVIEW_DIMENSIONS),
+        '【当前页原稿】\n' + stable_json(ctx),
+        f'【项目默认设定】\n{ps}' if (ps := _format_project_settings(project_settings)) else '',
+        '【修订复查上下文（有待修问题时，previous_issues 必须逐项核对；无修订时为空列表）】\n' + stable_json(revision_context or {}),
+    ])
+
+
+def publication_prompt(storyboard: dict[str, Any], requirements: str = '', counts: dict[str, Any] | None = None) -> str:
+    """Build multi-candidate publication copy prompt (titles, bodies, hashtags)."""
+    n_t, n_b, n_h = (v if type(v := (counts or {}).get(k, 3)) is int and 1 <= v <= 10 else 3 for k in ('titles', 'bodies', 'hashtags'))
+    return _join([
+        f'请根据下面的知识漫画分镜，生成可直接用于社交媒体发布的混搭候选文案，严格输出符合 Schema 的 JSON：titles 恰好 {n_t} 条、bodies 恰好 {n_b} 条（每条带不同 angle 切入角度）、hashtags 恰好 {n_h} 组。',
+        '【写作要求】不要按分格逐格复述漫画剧情！请提炼核心收获、补充背景/延伸视角，并设计自然的读者互动提问，让标题、正文与标签组可以自由混搭使用。',
+        '【作品分镜】\n' + stable_json(storyboard),
+        f'【作者附加发布要求】\n{r}' if (r := (requirements or '').strip()) else '',
+    ])

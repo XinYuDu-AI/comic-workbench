@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "comic-workbench"
+version = "1.0.1"
+description = "Local-first knowledge comic creation workbench with native full-page drawing and blind text verification."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = ["Pillow>=10.0"]
+
+[project.scripts]
+comic-workbench = "comic_workbench.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["comic_workbench*"]
+
+[tool.ruff]
+line-length = 88
+# User work and generated app bundles are not source-formatting targets.
+extend-exclude = ["output", "dist"]

@@ -1,0 +1,11 @@
+{
+  "name": "comic-workbench-browser-checks",
+  "private": true,
+  "scripts": {
+    "test": "playwright test",
+    "test:synthetic": "node run.cjs"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.65.1"
+  }
+}

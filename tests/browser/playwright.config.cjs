@@ -1,0 +1,2 @@
+const {defineConfig}=require('@playwright/test');
+module.exports=defineConfig({testDir:__dirname,testMatch:'*.spec.cjs',timeout:60000,globalTimeout:300000,workers:1,retries:0,reporter:[['list'],['json',{outputFile:'test-results/report.json'}]],use:{browserName:'chromium',headless:process.env.COMIC_BROWSER_HEADED!=="1",viewport:{width:1440,height:1000},launchOptions:{timeout:30000},actionTimeout:10000,navigationTimeout:15000,trace:'off',screenshot:'only-on-failure'}});

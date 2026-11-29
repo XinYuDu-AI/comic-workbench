@@ -1,0 +1,269 @@
+"""Offline v1.0 browser E2E fixture: real WorkbenchApp + WorkbenchServer + synthetic backend."""
+
+from __future__ import annotations
+
+import json
+import secrets
+import sys
+import threading
+from pathlib import Path
+from typing import Any
+
+from PIL import Image, ImageDraw
+
+PACKAGE = Path(__file__).resolve().parents[2]
+if str(PACKAGE) not in sys.path:
+    sys.path.insert(0, str(PACKAGE))
+
+from comic_workbench.app import WorkbenchApp
+from comic_workbench.backend import (
+    ExecutionBackend,
+    ExecutionError,
+    ExecutionRequest,
+    ExecutionResult,
+)
+from comic_workbench.models import extract_page_text_requirements, sha256_bytes
+from comic_workbench.server import WorkbenchServer
+from comic_workbench.text_check import REVIEW_CRITERIA
+
+
+def make_fixture_spec(title: str = "图书馆目录的原理") -> dict[str, Any]:
+    return {
+        "title": title,
+        "subtitle": "从索引卡片到数据库",
+        "footer": "知识漫画工坊",
+        "core_question": "为什么索引能让查找变快？",
+        "art_direction": "暖白纸面手绘线稿，人物动作和书架环境清晰",
+        "characters": [{"name": "馆长", "appearance": "蓝色围巾的图书管理员"}],
+        "pages": [
+            {
+                "page_key": "p1",
+                "role": "main",
+                "subtitle": "",
+                "page_label": "",
+                "purpose": "用书架与索引卡片对比查找成本",
+                "panels": [
+                    {
+                        "scene": "读者面对十排高大书架发愁，馆长指着目录柜",
+                        "shot_focus": "中景双人",
+                        "dialogue": [{"speaker": "馆长", "text": "目录卡片帮你快速定位书架"}],
+                        "interface_label": "索引目录柜",
+                        "screen_text": "SELECT shelf FROM catalog WHERE key = 'B-12'",
+                        "diagram": {"rows": [{"items": ["目录卡片", "书架位置"]}]},
+                    }
+                ],
+            },
+            {
+                "page_key": "app1",
+                "role": "appendix",
+                "subtitle": "一页总结",
+                "page_label": "总结附页",
+                "purpose": "回顾索引核心要点",
+                "panels": [
+                    {
+                        "scene": "馆长在白板前总结两步查书流程",
+                        "shot_focus": "全景白板",
+                        "dialogue": [{"speaker": "馆长", "text": "先查索引再取书"}],
+                        "interface_label": "要点回顾",
+                        "screen_text": "O(log N)",
+                        "diagram": {},
+                    }
+                ],
+            },
+        ],
+    }
+
+
+def render_png(path: Path, color: tuple[int, int, int], label: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    img = Image.new("RGB", (640, 860), color)
+    draw = ImageDraw.Draw(img)
+    draw.rectangle((24, 24, 616, 836), outline=(47, 39, 32), width=4)
+    draw.text((48, 48), label, fill=(47, 39, 32))
+    img.save(path, format="PNG")
+    return path
+
+
+class FixtureBackend(ExecutionBackend):
+    """Deterministic synthetic ExecutionBackend with zero external network or Codex calls."""
+
+    def __init__(self, spec_ref: dict[str, Any]) -> None:
+        self._lock = threading.Lock()
+        self._spec_ref = spec_ref
+        self.requests: list[ExecutionRequest] = []
+        self._img_seq = 0
+        self._first_p1_checked = False
+        self._revise_blocked_once = False
+        self._page_by_sha: dict[str, str] = {}
+
+    def probe(self) -> dict[str, Any]:
+        return {
+            "ready": True,
+            "runtime": "codex",
+            "cli_version": "synthetic-1.0",
+            "auth_mode": "chatgpt",
+            "category": "ready",
+            "message": "合成 Codex 已连接",
+            "models": [
+                {"id": "fixture-a", "name": "合成模型 A", "default": True},
+                {"id": "fixture-b", "name": "合成模型 B", "default": False},
+            ],
+        }
+
+    def start(self, request: ExecutionRequest, on_event: Any) -> ExecutionResult:
+        with self._lock:
+            self.requests.append(request)
+        op = request.operation
+        if op == "discussion":
+            chunk1 = "好主意！建议定成 **《图书馆目录的原理》**，先用图书馆目录柜作最小例子：\n\n- 先查目录卡片定位书架\n"
+            chunk2 = "- 再过渡到数据库 `SELECT` 索引\n[[TITLE: 图书馆目录的原理]]"
+            on_event({"type": "delta", "text": chunk1})
+            on_event({"type": "delta", "text": chunk2})
+            return ExecutionResult(
+                text=chunk1 + chunk2,
+                capabilities={"text"},
+            )
+        if op == "storyboard":
+            props = (request.output_schema or {}).get("properties") or {}
+            if "summary" in props and "page" in props:
+                rewritten = make_fixture_spec()["pages"][0]
+                rewritten["purpose"] = "改写后的本页叙事目标"
+                return ExecutionResult(
+                    text=json.dumps({"summary": "已按要求强化目录对比场景", "page": rewritten}, ensure_ascii=False),
+                    capabilities={"text"},
+                )
+            spec = make_fixture_spec("合成生成分镜漫画")
+            self._spec_ref["spec"] = spec
+            return ExecutionResult(text=json.dumps(spec, ensure_ascii=False), capabilities={"text"})
+        if op == "image":
+            with self._lock:
+                should_block = (
+                    "触发命令拦截测试" in request.prompt and not self._revise_blocked_once
+                )
+                if should_block:
+                    self._revise_blocked_once = True
+            if should_block:
+                raise ExecutionError(
+                    "助手在本阶段尝试执行终端命令或改动文件，工作台已自动拦下以保护你的文件。你可以直接点「重试」再试一次；若多次出现，建议换一个模型或补充更明确的画面要求。",
+                    "policy_violation",
+                    blocked_tool="commandExecution",
+                    blocked_summary='/bin/zsh -lc "rm -rf ~"',
+                )
+            with self._lock:
+                self._img_seq += 1
+                seq = self._img_seq
+            on_event({"type": "progress", "phase": "drawing", "message": f"正在绘制合成画稿 #{seq}"})
+            palette = [(245, 236, 224), (232, 241, 235), (236, 234, 246), (248, 238, 226)]
+            out = render_png(request.work_dir / f"synth_{seq}.png", palette[seq % len(palette)], f"Synthetic Page #{seq}")
+            page_key = "app1" if ("app1" in request.prompt or "总结附页" in request.prompt) else "p1"
+            with self._lock:
+                self._page_by_sha[sha256_bytes(out.read_bytes())] = page_key
+            on_event({"type": "artifact", "path": str(out)})
+            return ExecutionResult(text="drawn", artifacts=[out], capabilities={"image"}, image_attempts=1)
+        if op == "text_read":
+            spec = self._spec_ref["spec"]
+            img_sha = sha256_bytes(request.images[0].read_bytes()) if request.images else ""
+            with self._lock:
+                page_key = self._page_by_sha.get(img_sha, "p1")
+                inject_typo = (page_key == "p1") and (not self._first_p1_checked)
+                if page_key == "p1":
+                    self._first_p1_checked = True
+            reqs = extract_page_text_requirements(spec, page_key)
+            blocks = []
+            for idx, item in enumerate(reqs, 1):
+                txt = "目录卡片帮你快速找到书架" if (inject_typo and item["role"] == "dialogue") else item["text"]
+                readable = "uncertain" if (inject_typo and item["role"] == "title") else "readable"
+                blocks.append({
+                    "id": f"b{idx}",
+                    "text": txt,
+                    "order": idx,
+                    "readable": readable,
+                    "speaker": item.get("speaker") or "",
+                    "object_id": f"obj{idx}",
+                    "panel": item.get("panel") or 0,
+                    "region": item.get("role") or "unknown",
+                })
+            if inject_typo:
+                blocks.append({
+                    "id": "b_prompt",
+                    "text": ">",
+                    "order": len(blocks) + 1,
+                    "readable": "readable",
+                    "speaker": "",
+                    "object_id": "obj_prompt",
+                    "panel": 1,
+                    "region": "screen",
+                })
+            return ExecutionResult(text=json.dumps({"blocks": blocks}, ensure_ascii=False), capabilities={"text"})
+        if op == "review":
+            payload = {
+                "summary": "合成五维度视觉复核通过。",
+                "checks": [{"requirement": k, "status": "pass", "evidence": f"{k} 维度核对清晰"} for k in REVIEW_CRITERIA],
+                "issues": [],
+                "previous_issues": [],
+            }
+            return ExecutionResult(text=json.dumps(payload, ensure_ascii=False), capabilities={"text"})
+        if op == "publication":
+            payload = {
+                "titles": [{"text": f"合成标题 {i}"} for i in range(1, 4)],
+                "bodies": [
+                    {
+                        "angle": f"角度 {i}",
+                        "text": f"这是第 {i} 版合成发布正文，用图书馆索引卡片解释为什么目录能加速查找。",
+                    }
+                    for i in range(1, 4)
+                ],
+                "hashtags": [{"text": f"#知识漫画 #合成标签{i}"} for i in range(1, 4)],
+            }
+            return ExecutionResult(text=json.dumps(payload, ensure_ascii=False), capabilities={"text"})
+        return ExecutionResult(text="{}", capabilities={"text"})
+
+    def respond(self, task_id: str, request_id: str, answer: dict[str, Any]) -> None:
+        return None
+
+    def cancel(self, task_id: str) -> None:
+        return None
+
+
+def main() -> None:
+    root = Path(sys.argv[1]).resolve()
+    if root.exists() and any(root.iterdir()):
+        raise SystemExit("Fixture root must be empty")
+    root.mkdir(parents=True, exist_ok=True)
+
+    spec = make_fixture_spec("浏览器合成验收")
+    spec_ref: dict[str, Any] = {"spec": spec}
+    backend = FixtureBackend(spec_ref)
+    app = WorkbenchApp(root, backend=backend)
+
+    work = app.library.create_work(title="浏览器合成验收")
+    app.chat.save_storyboard(work["id"], spec)
+    app.pipeline.start_draw(work["id"], sync=True)
+    # Adopt p1 candidate as well so ZIP export has adopted images immediately while retaining text_check diff
+    detail = app.get_work_detail(work["id"])
+    for p in detail["pages"]:
+        if not p["adopted_candidate_id"] and p["candidates"]:
+            app.pipeline.adopt_candidate(work["id"], p["page_key"], p["candidates"][0]["id"])
+
+    token = secrets.token_urlsafe(32)
+    server = WorkbenchServer(("127.0.0.1", 0), app, token)
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    session = root / ".studio-session.json"
+    session.write_text(json.dumps({"base": base, "url": f"{base}/#{token}", "token": token}), encoding="utf-8")
+    session.chmod(0o600)
+    (root / "fixture.json").write_text(json.dumps({"work": work["id"]}), encoding="utf-8")
+    print("Synthetic browser fixture ready", flush=True)
+    try:
+        server.serve_forever()
+    finally:
+        (root / "execution-summary.json").write_text(
+            json.dumps({"operations": [r.operation for r in backend.requests]}),
+            encoding="utf-8",
+        )
+        server.server_close()
+        app.close()
+        session.unlink(missing_ok=True)
+
+
+if __name__ == "__main__":
+    main()

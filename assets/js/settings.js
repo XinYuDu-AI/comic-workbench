@@ -1,0 +1,187 @@
+import { api, clear, el } from './api.js';
+
+export function createSettings(cb) {
+  const dlg = document.getElementById('settingsDialog');
+  let currentSettings = null, draft = null, currentConn = null, currentRuntime = null;
+  let models = [], probing = false, saving = false, errMsg = '';
+
+  const toDraft = (s = {}) => ({
+    model: s.model || '', system_prompt: s.system_prompt || '', personal_prompt: s.personal_prompt || '',
+    enable_visual_review: Boolean(s.enable_visual_review), enable_auto_repair: Boolean(s.enable_auto_repair),
+    codex_path: s.codex_path || '',
+  });
+
+  function renderModelSelect(selectedModel) {
+    const sel = el('select', {
+      id: 'settingsModelSelect', className: 'field', 'aria-label': 'Codex 模型',
+      onChange: (e) => { if (draft) draft.model = e.target.value; },
+    }, el('option', { value: '', text: '跟随 Codex 默认模型' }));
+    const seen = new Set(['']);
+    for (const m of models) {
+      if (!m?.id || seen.has(m.id)) continue;
+      seen.add(m.id);
+      sel.append(el('option', { value: m.id, text: m.name ? `${m.name} (${m.id})` : m.id }));
+    }
+    if (selectedModel && !seen.has(selectedModel)) {
+      sel.append(el('option', { value: selectedModel, text: `${selectedModel}（当前已保存）` }));
+    }
+    sel.value = selectedModel || '';
+    return sel;
+  }
+
+  function draw() {
+    clear(dlg);
+    const s = draft || toDraft(currentSettings || {});
+    const ok = Boolean(currentConn && (currentConn.ready ?? currentConn.available));
+    const modelSel = renderModelSelect(s.model);
+    const sysInput = el('textarea', {
+      id: 'settingsSystemPrompt', rows: 4, className: 'field', value: s.system_prompt, 'aria-label': '系统创作默认',
+      onInput: (e) => { if (draft) draft.system_prompt = e.target.value; },
+    });
+    const perInput = el('textarea', {
+      id: 'settingsPersonalPrompt', rows: 4, className: 'field', value: s.personal_prompt, 'aria-label': '我的创作默认',
+      onInput: (e) => { if (draft) draft.personal_prompt = e.target.value; },
+    });
+    const reviewChk = el('input', {
+      id: 'settingsVisualReview', type: 'checkbox', checked: s.enable_visual_review,
+      onChange: (e) => { if (draft) draft.enable_visual_review = e.target.checked; },
+    });
+    const repairChk = el('input', {
+      id: 'settingsAutoRepair', type: 'checkbox', checked: s.enable_auto_repair,
+      onChange: (e) => { if (draft) draft.enable_auto_repair = e.target.checked; },
+    });
+    const pathInput = el('input', {
+      id: 'settingsCodexPath', type: 'text', className: 'field', value: s.codex_path, placeholder: '留空自动查找本机 codex',
+      onInput: (e) => { if (draft) draft.codex_path = e.target.value; },
+    });
+
+    const rt = currentRuntime || {}, build = rt.build || {};
+    const runtimeLines = [
+      `构建标识：${build.label || build.id || '未知'}`,
+      build.content_sha256 ? `源码摘要：${build.content_sha256}` : '',
+      rt.data_directory ? `数据目录：${rt.data_directory}` : '',
+      rt.runtime_directory ? `运行目录：${rt.runtime_directory}` : '',
+      rt.pid ? `服务进程：PID ${rt.pid}` : '',
+      currentConn?.message ? `连接说明：${currentConn.message}` : '',
+    ].filter(Boolean).join('\n');
+
+    const form = el('form', {
+      onSubmit: async (e) => {
+        e.preventDefault();
+        if (saving) return;
+        const payload = {
+          revision: currentSettings?.revision,
+          model: modelSel.value, system_prompt: sysInput.value, personal_prompt: perInput.value,
+          enable_visual_review: reviewChk.checked, enable_auto_repair: repairChk.checked,
+          codex_path: pathInput.value.trim(),
+        };
+        draft = { ...payload };
+        saving = true; errMsg = ''; draw();
+        let saved = false;
+        try {
+          currentSettings = await api('PUT', '/api/settings', payload);
+          draft = toDraft(currentSettings);
+          saved = true;
+        } catch (err) { errMsg = err.message; }
+        finally {
+          saving = false;
+          if (saved) { dlg.close(); cb.onNotify('创作设置已保存。', 'good'); await cb.onConnectionUpdated(); }
+          else if (dlg.open) draw();
+        }
+      },
+    },
+      el('h2', { id: 'settingsDialogTitle', text: '创作设置' }),
+      el('p', { className: 'hint', text: '仅使用本机 Codex（沿用 ChatGPT 订阅登录），不引入额外 API Key 计费。' }),
+      errMsg ? el('p', { className: 'dialog-error', text: errMsg }) : null,
+
+      el('fieldset', null,
+        el('legend', { text: '执行后台与模型' }),
+        el('div', { className: 'row-between' },
+          el('span', { className: `pill ${ok ? 'good' : 'warn'}`, text: ok ? '本机 Codex 已连接' : (currentConn?.message || '尚未检查或未连接') }),
+          el('button', {
+            type: 'button', className: 'sm', text: probing ? '正在检查…' : '检查可用模型', disabled: probing,
+            onClick: async () => {
+              probing = true; errMsg = ''; draw();
+              try {
+                currentConn = await api('GET', '/api/connection');
+                models = currentConn.models || [];
+                cb.onConnectionLoaded(currentConn);
+              } catch (err) { errMsg = err.message; }
+              finally { probing = false; if (dlg.open) draw(); }
+            },
+          }),
+        ),
+        el('label', { for: 'settingsModelSelect', text: 'Codex 模型' }),
+        modelSel,
+      ),
+
+      el('fieldset', null,
+        el('legend', { text: '核验与修订开关（可选）' }),
+        el('label', { className: 'check-row' }, reviewChk, '绘图后同时执行 5 维视觉深度复核（默认仅轻量盲读核验文字）'),
+        el('label', { className: 'check-row' }, repairChk, '发现明确差异时自动发起一次定向修复'),
+      ),
+
+      el('fieldset', null,
+        el('legend', { text: '创作默认说明' }),
+        el('div', { className: 'row-between' },
+          el('label', { for: 'settingsSystemPrompt', text: '系统创作默认' }),
+          el('button', {
+            type: 'button', className: 'sm', text: '恢复系统默认', disabled: saving,
+            onClick: async () => {
+              if (saving) return;
+              saving = true; errMsg = ''; draw();
+              try {
+                currentSettings = await api('PUT', '/api/settings', { revision: currentSettings?.revision, reset_system: true });
+                if (draft) draft.system_prompt = currentSettings.system_prompt;
+                else draft = toDraft(currentSettings);
+                cb.onNotify('已恢复系统默认创作说明。', 'good');
+              } catch (err) { errMsg = err.message; }
+              finally { saving = false; if (dlg.open) draw(); }
+            },
+          }),
+        ),
+        sysInput,
+        el('label', { for: 'settingsPersonalPrompt', text: '我的创作默认（个人风格与常驻偏好）' }),
+        perInput,
+      ),
+
+      el('fieldset', null,
+        el('legend', { text: '本机程序与运行详情' }),
+        el('label', { for: 'settingsCodexPath', text: 'Codex 程序位置（可选）' }),
+        pathInput,
+        el('details', null,
+          el('summary', { className: 'hint', text: '运行详情' }),
+          el('pre', { id: 'runtimeInfo', className: 'mono', text: runtimeLines || '暂无运行详情' }),
+        ),
+      ),
+
+      el('div', { className: 'dialog-buttons' },
+        el('button', { type: 'button', text: '取消', onClick: () => dlg.close() }),
+        el('button', { type: 'submit', className: 'primary', text: saving ? '保存中…' : '保存设置', disabled: saving }),
+      ),
+    );
+    dlg.append(form);
+  }
+
+  async function open() {
+    errMsg = ''; saving = false; probing = false;
+    dlg.showModal();
+    draw();
+    try {
+      const [settings, rt, conn] = await Promise.all([
+        api('GET', '/api/settings'),
+        api('GET', '/api/runtime'),
+        api('GET', '/api/connection').catch((e) => ({ ready: false, message: e.message, models: [] })),
+      ]);
+      currentSettings = settings;
+      draft = toDraft(settings);
+      currentRuntime = rt;
+      currentConn = conn;
+      models = conn.models || [];
+      cb.onConnectionLoaded(conn);
+    } catch (err) { errMsg = err.message; }
+    if (dlg.open) draw();
+  }
+
+  return { open };
+}

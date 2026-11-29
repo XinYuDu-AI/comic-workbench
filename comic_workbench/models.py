@@ -1,0 +1,272 @@
+"""Pure domain models, storyboard validation, and deterministic hashing."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from typing import Any, NoReturn
+
+PAGE_KEY_RE = re.compile(r"\A[a-z0-9][a-z0-9_-]{0,23}\Z")
+_CODE_TOKENS = ("def ", "class ", "function ", "=>", "{", "};", "#!/")
+
+DEFAULT_SYSTEM_PROMPT = (
+    "你是知识漫画创作伙伴，只走原生整页绘制路线。"
+    "先通过具体场景与最小例子解释核心机制，由人物动作、环境与软件界面共同推进叙事，"
+    "不画装饰头像配大段文字卡片。"
+    "整页画面中的标题、气泡、界面与代码文字必须严格使用给定文案，"
+    "确保中文、代码、数字与标点清晰可读。"
+)
+
+DEFAULT_SETTINGS: dict[str, Any] = {
+    "codex_path": "", "model": "", "system_prompt": DEFAULT_SYSTEM_PROMPT,
+    "personal_prompt": "", "enable_visual_review": False, "enable_auto_repair": False,
+}
+
+DEFAULT_PROJECT_SETTINGS: dict[str, Any] = {
+    "characters": "", "palette": "", "text_style": "", "default_appendix": False,
+    "publication_counts": {"titles": 3, "bodies": 3, "hashtags": 3},
+}
+
+
+def stable_json(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _bad(msg: str) -> NoReturn:
+    raise ValueError(msg)
+
+
+def _str(obj: dict[str, Any], key: str, cap: int, label: str, req: bool = False) -> str:
+    val = obj.get(key)
+    if val is None:
+        return _bad(f"{label}不能为空。") if req else ""
+    if not isinstance(val, str):
+        _bad(f"{label}必须是文字。")
+    text = val.strip()
+    if req and not text:
+        _bad(f"{label}不能为空。")
+    if len(text) > cap:
+        _bad(f"{label}不能超过 {cap} 字。")
+    return text
+
+
+def _str_list(raw: Any, label: str) -> list[str]:
+    if not isinstance(raw, list) or not all(isinstance(c, str) for c in raw):
+        _bad(f"{label}必须是文字列表。")
+    return [clean for c in raw if (clean := c.strip())]
+
+
+def _norm_characters(raw: Any) -> list[dict[str, str]]:
+    if raw is None:
+        return []
+    if not isinstance(raw, list) or len(raw) > 20:
+        _bad("角色设定必须是列表，且不能超过 20 个。")
+    out: list[dict[str, str]] = []
+    for item in raw:
+        if isinstance(item, str):
+            name = item.strip()
+            if not name or len(name) > 60:
+                _bad("角色名称不能为空且不能超过 60 字。")
+            out.append({"name": name, "appearance": ""})
+        elif isinstance(item, dict):
+            out.append({"name": _str(item, "name", 60, "角色名称", req=True),
+                        "appearance": _str(item, "appearance", 300, "角色外观")})
+        else:
+            _bad("角色设定项必须是文字或对象。")
+    return out
+
+
+def _norm_diagram(raw: Any) -> dict[str, Any]:
+    if raw is None or raw == {} or raw == []:
+        return {}
+    if isinstance(raw, list):
+        items = _str_list(raw, "示意图条目")
+        return {"rows": [{"items": items}]} if items else {}
+    if not isinstance(raw, dict):
+        _bad("示意图必须是对象或文字列表。")
+    if "rows" in raw:
+        if not isinstance(raw["rows"], list):
+            _bad("示意图的 rows 必须是列表。")
+        rows: list[dict[str, list[str]]] = []
+        for row in raw["rows"]:
+            if not isinstance(row, (dict, list)):
+                _bad("示意图的每一行必须是包含 items 的对象或文字列表。")
+            src = row.get("items", []) if isinstance(row, dict) else row
+            if items := _str_list(src, "示意图行内容"):
+                rows.append({"items": items})
+        return {"rows": rows} if rows else {}
+    if "items" in raw:
+        items = _str_list(raw["items"], "示意图条目")
+        return {"rows": [{"items": items}]} if items else {}
+    _bad("示意图对象必须包含 rows 或 items。")
+
+
+def _norm_dialogue(raw: Any) -> list[dict[str, str]]:
+    if raw is None:
+        return []
+    if not isinstance(raw, list) or len(raw) > 12:
+        _bad("对白必须是列表，且单格不能超过 12 条。")
+    out: list[dict[str, str]] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            _bad("每条对白必须是包含 speaker 和 text 的对象。")
+        out.append({"speaker": _str(item, "speaker", 60, "说话人"),
+                    "text": _str(item, "text", 1000, "对白内容", req=True)})
+    return out
+
+
+def _norm_panel(raw: Any, pi: int, i: int) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        _bad(f"第 {pi} 页第 {i} 格必须是对象。")
+    p = f"第 {pi} 页第 {i} 格"
+    return {
+        "scene": _str(raw, "scene", 1000, f"{p}画面场景", req=True),
+        "shot_focus": _str(raw, "shot_focus", 300, f"{p}镜头焦点"),
+        "dialogue": _norm_dialogue(raw.get("dialogue")),
+        "screen_text": _str(raw, "screen_text", 2000, f"{p}屏幕文字"),
+        "interface_label": _str(raw, "interface_label", 300, f"{p}界面标签"),
+        "diagram": _norm_diagram(raw.get("diagram")),
+    }
+
+
+def _resolve_page_keys(raw_pages: list[Any]) -> list[str]:
+    used: set[str] = set()
+    explicit: list[str | None] = []
+    for idx, page in enumerate(raw_pages, 1):
+        if not isinstance(page, dict):
+            _bad(f"第 {idx} 页必须是对象。")
+        rk = page.get("page_key")
+        if rk is None or rk == "":
+            explicit.append(None)
+        elif not isinstance(rk, str) or not PAGE_KEY_RE.fullmatch(rk):
+            _bad(f"第 {idx} 页的页面标识「{rk}」格式不正确。")
+        elif rk in used:
+            _bad(f"页面标识「{rk}」重复，请确保每页标识唯一。")
+        else:
+            used.add(rk)
+            explicit.append(rk)
+    keys, seq = [], 1
+    for key in explicit:
+        if key is None:
+            while f"p{seq}" in used:
+                seq += 1
+            key = f"p{seq}"
+            used.add(key)
+        keys.append(key)
+    return keys
+
+
+def validate_storyboard(spec: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(spec, dict):
+        _bad("分镜必须是对象。")
+    raw_pages = spec.get("pages")
+    if not isinstance(raw_pages, list) or not (1 <= len(raw_pages) <= 6):
+        _bad("分镜页数必须在 1 到 6 页之间。")
+    pages: list[dict[str, Any]] = []
+    for idx, (page, key) in enumerate(zip(raw_pages, _resolve_page_keys(raw_pages)), 1):
+        role = "main" if page.get("role", "main") is None else page.get("role", "main")
+        if role not in ("main", "appendix"):
+            _bad(f"第 {idx} 页类型只能是 main 或 appendix。")
+        raw_panels = page.get("panels")
+        if not isinstance(raw_panels, list) or not (1 <= len(raw_panels) <= 12):
+            _bad(f"第 {idx} 页的分格数量必须在 1 到 12 格之间。")
+        pages.append({
+            "page_key": key, "role": role,
+            "subtitle": _str(page, "subtitle", 160, f"第 {idx} 页副标题"),
+            "page_label": _str(page, "page_label", 40, f"第 {idx} 页页码标签"),
+            "purpose": _str(page, "purpose", 400, f"第 {idx} 页目标"),
+            "panels": [_norm_panel(p, idx, i) for i, p in enumerate(raw_panels, 1)],
+        })
+    return {
+        "title": _str(spec, "title", 120, "标题", req=True),
+        "subtitle": _str(spec, "subtitle", 160, "副标题"),
+        "footer": _str(spec, "footer", 160, "页脚"),
+        "core_question": _str(spec, "core_question", 400, "核心问题"),
+        "art_direction": _str(spec, "art_direction", 1000, "画面风格"),
+        "characters": _norm_characters(spec.get("characters")),
+        "pages": pages,
+    }
+
+
+def effective_subtitle(spec: dict[str, Any], page: dict[str, Any]) -> str:
+    p_sub = str(page.get("subtitle") or "").strip()
+    return p_sub or str(spec.get("subtitle") or "").strip()
+
+
+def page_display_marks(spec: dict[str, Any]) -> dict[str, str]:
+    norm = validate_storyboard(spec)
+    total_main = sum(1 for p in norm["pages"] if p["role"] == "main")
+    marks, main_idx = {}, 0
+    for page in norm["pages"]:
+        if page["role"] == "main":
+            main_idx += 1
+            marks[page["page_key"]] = f"{main_idx}/{total_main}"
+        else:
+            marks[page["page_key"]] = page["page_label"] or "附页"
+    return marks
+
+
+def storyboard_sha256(spec: dict[str, Any]) -> str:
+    return sha256_text(stable_json(validate_storyboard(spec)))
+
+
+def _find_page(norm: dict[str, Any], page_key: str) -> dict[str, Any]:
+    for page in norm["pages"]:
+        if page["page_key"] == page_key:
+            return page
+    _bad(f"分镜中找不到页面「{page_key}」。")
+
+
+def page_manuscript_sha256(spec: dict[str, Any], page_key: str) -> str:
+    norm = validate_storyboard(spec)
+    page = _find_page(norm, page_key)
+    fields = ("role", "subtitle", "page_label", "purpose", "panels")
+    payload = {
+        "title": norm["title"], "subtitle": effective_subtitle(norm, page),
+        "footer": norm["footer"], "art_direction": norm["art_direction"],
+        "characters": norm["characters"], "page_mark": page_display_marks(norm)[page_key],
+        "page": {k: page[k] for k in fields},
+    }
+    return sha256_text(stable_json(payload))
+
+
+def extract_page_text_requirements(spec: dict[str, Any], page_key: str) -> list[dict[str, Any]]:
+    norm = validate_storyboard(spec)
+    page = _find_page(norm, page_key)
+    mark = page_display_marks(norm)[page_key]
+    items: list[dict[str, Any]] = []
+
+    def add(iid: str, kind: str, text: str, src: str,
+            *, speaker: str = "", panel: int = 0, role: str = "", line: int = 0) -> None:
+        if clean := text.strip():
+            items.append({"id": iid, "kind": kind, "text": clean, "source": src,
+                          "speaker": speaker, "panel": panel, "role": role, "line": line})
+
+    add("title", "prose", norm["title"], "title", role="title")
+    add("footer", "prose", norm["footer"], "footer", role="footer")
+    add("page_mark", "data", mark, "page_mark", role="page_mark")
+    add("subtitle", "prose", effective_subtitle(norm, page), "subtitle", role="subtitle")
+    for pi, panel in enumerate(page["panels"], 1):
+        for li, dlg in enumerate(panel["dialogue"], 1):
+            add(f"p{pi}_d{li}", "prose", dlg["text"], f"panel_{pi}.dialogue_{li}",
+                speaker=dlg["speaker"], panel=pi, role="dialogue", line=li)
+        add(f"p{pi}_interface", "screen", panel["interface_label"],
+            f"panel_{pi}.interface_label", panel=pi, role="interface")
+        if st := panel["screen_text"]:
+            kind = "code" if any(t in st for t in _CODE_TOKENS) else "screen"
+            add(f"p{pi}_screen", kind, st, f"panel_{pi}.screen_text",
+                panel=pi, role="screen")
+        for ri, row in enumerate(panel["diagram"].get("rows", []), 1):
+            for ci, cell in enumerate(row.get("items", []), 1):
+                add(f"p{pi}_diag_{ri}_{ci}", "data", cell,
+                    f"panel_{pi}.diagram_{ri}_{ci}", panel=pi, role="diagram", line=ci)
+    return items

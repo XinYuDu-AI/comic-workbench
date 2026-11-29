@@ -1,0 +1,574 @@
+"""Unit tests for v1.0 pure domain models and structured SQLite database."""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+PACKAGE = Path(__file__).resolve().parent.parent
+if str(PACKAGE) not in sys.path:
+    sys.path.insert(0, str(PACKAGE))
+
+from comic_workbench.db import (
+    ConflictError,
+    Database,
+    NotFoundError,
+    SchemaIncompatibleError,
+    atomic_write_bytes,
+    atomic_write_text,
+    new_id,
+    now_iso,
+)
+from comic_workbench.models import (
+    DEFAULT_PROJECT_SETTINGS,
+    DEFAULT_SETTINGS,
+    DEFAULT_SYSTEM_PROMPT,
+    effective_subtitle,
+    extract_page_text_requirements,
+    page_display_marks,
+    page_manuscript_sha256,
+    sha256_bytes,
+    sha256_text,
+    stable_json,
+    storyboard_sha256,
+    validate_storyboard,
+)
+
+
+def _sample_spec() -> dict:
+    return {
+        "title": "为什么缓存会穿透",
+        "subtitle": "三分钟看懂空值查询",
+        "footer": "知识漫画实验室",
+        "core_question": "请求查不到数据时，为什么数据库会突然被打满？",
+        "art_direction": "清爽手绘技术漫画风，浅灰暖白底色",
+        "characters": [
+            {"name": "阿哲", "appearance": "戴黑框眼镜，穿浅蓝卫衣"},
+            "小琳",
+        ],
+        "pages": [
+            {
+                "page_key": "p1",
+                "role": "main",
+                "purpose": "展示缓存穿透现象",
+                "panels": [
+                    {
+                        "scene": "阿哲盯着飙红的数据库监控大屏",
+                        "shot_focus": "监控曲线与人物表情",
+                        "dialogue": [
+                            {"speaker": "阿哲", "text": "缓存命中率怎么掉到 10% 了？"},
+                            {"speaker": "小琳", "text": "全是查不存在 ID 的请求！"},
+                        ],
+                        "interface_label": "监控面板 · DB QPS",
+                        "screen_text": "QPS: 9820 / ERR: 0",
+                        "diagram": ["用户请求", "缓存未命中", "直击数据库"],
+                    },
+                    {
+                        "scene": "小琳在白板旁指着代码片段解释",
+                        "screen_text": "def get_user(uid):\n    return cache.get(uid)",
+                        "diagram": {
+                            "rows": [
+                                {"items": ["布隆过滤器", "缓存空对象"]},
+                                {"items": ["拦截非法 ID", "短期兜底"]},
+                            ]
+                        },
+                    },
+                ],
+            },
+            {
+                "page_key": "p2",
+                "role": "main",
+                "subtitle": "两种常见解法对比",
+                "purpose": "总结解决方案",
+                "panels": [
+                    {
+                        "scene": "阿哲在终端开启空值缓存后曲线回落",
+                        "dialogue": [{"speaker": "阿哲", "text": "QPS 终于稳住了。"}],
+                        "diagram": {"items": ["请求", "命中空值", "立即返回"]},
+                    }
+                ],
+            },
+        ],
+    }
+
+
+class TestModels(unittest.TestCase):
+    def test_defaults_and_hashing_helpers(self) -> None:
+        self.assertIn("原生整页", DEFAULT_SYSTEM_PROMPT)
+        self.assertEqual(DEFAULT_SETTINGS["system_prompt"], DEFAULT_SYSTEM_PROMPT)
+        self.assertFalse(DEFAULT_SETTINGS["enable_visual_review"])
+        self.assertFalse(DEFAULT_SETTINGS["enable_auto_repair"])
+        self.assertEqual(
+            DEFAULT_PROJECT_SETTINGS["publication_counts"],
+            {"titles": 3, "bodies": 3, "hashtags": 3},
+        )
+        self.assertEqual(stable_json({"b": 1, "a": "中"}), '{"a":"中","b":1}')
+        self.assertEqual(sha256_text("abc"), sha256_bytes(b"abc"))
+
+    def test_validate_storyboard_normalizes_and_deep_copies(self) -> None:
+        raw = _sample_spec()
+        norm = validate_storyboard(raw)
+        self.assertEqual(
+            norm["characters"],
+            [
+                {"name": "阿哲", "appearance": "戴黑框眼镜，穿浅蓝卫衣"},
+                {"name": "小琳", "appearance": ""},
+            ],
+        )
+        # Diagram normalized from list, dict.rows, and dict.items
+        self.assertEqual(
+            norm["pages"][0]["panels"][0]["diagram"],
+            {"rows": [{"items": ["用户请求", "缓存未命中", "直击数据库"]}]},
+        )
+        self.assertEqual(
+            norm["pages"][1]["panels"][0]["diagram"],
+            {"rows": [{"items": ["请求", "命中空值", "立即返回"]}]},
+        )
+        # Idempotent and detached from original
+        self.assertEqual(validate_storyboard(norm), norm)
+        raw["title"] = "改写原对象"
+        self.assertEqual(norm["title"], "为什么缓存会穿透")
+
+    def test_validate_storyboard_auto_page_keys_avoid_collisions(self) -> None:
+        spec = {
+            "title": "自动编号测试",
+            "pages": [
+                {"panels": [{"scene": "第一页场景"}]},
+                {"page_key": "p1", "panels": [{"scene": "显式占用 p1"}]},
+                {"panels": [{"scene": "第三页场景"}]},
+            ],
+        }
+        norm = validate_storyboard(spec)
+        self.assertEqual(
+            [p["page_key"] for p in norm["pages"]],
+            ["p2", "p1", "p3"],
+        )
+
+    def test_validate_storyboard_rejects_invalid_inputs(self) -> None:
+        # Missing title
+        bad = _sample_spec()
+        bad["title"] = "   "
+        with self.assertRaises(ValueError):
+            validate_storyboard(bad)
+
+        # > 6 pages
+        bad = _sample_spec()
+        bad["pages"] = [{"panels": [{"scene": f"s{i}"}]} for i in range(7)]
+        with self.assertRaises(ValueError):
+            validate_storyboard(bad)
+
+        # > 12 panels
+        bad = _sample_spec()
+        bad["pages"][0]["panels"] = [{"scene": f"s{i}"} for i in range(13)]
+        with self.assertRaises(ValueError):
+            validate_storyboard(bad)
+
+        # Duplicate page_keys
+        bad = _sample_spec()
+        bad["pages"][1]["page_key"] = "p1"
+        with self.assertRaises(ValueError):
+            validate_storyboard(bad)
+
+        # Bad page_key pattern (including trailing newline)
+        for bad_key in ("Invalid Key!", "p1\n", "_p1", "p1/2"):
+            bad = _sample_spec()
+            bad["pages"][0]["page_key"] = bad_key
+            with self.assertRaises(ValueError, msg=f"should reject {bad_key!r}"):
+                validate_storyboard(bad)
+
+        # Bad role
+        bad = _sample_spec()
+        bad["pages"][0]["role"] = "cover"
+        with self.assertRaises(ValueError):
+            validate_storyboard(bad)
+
+        # Empty dialogue text
+        bad = _sample_spec()
+        bad["pages"][0]["panels"][0]["dialogue"] = [{"speaker": "阿哲", "text": "  "}]
+        with self.assertRaises(ValueError):
+            validate_storyboard(bad)
+
+        # Invalid diagram object
+        bad = _sample_spec()
+        bad["pages"][0]["panels"][0]["diagram"] = {"other": ["x"]}
+        with self.assertRaises(ValueError):
+            validate_storyboard(bad)
+
+    def test_page_display_marks_and_manuscript_hashing(self) -> None:
+        spec = _sample_spec()
+        self.assertEqual(page_display_marks(spec), {"p1": "1/2", "p2": "2/2"})
+
+        p1_hash_before = page_manuscript_sha256(spec, "p1")
+        p2_hash_before = page_manuscript_sha256(spec, "p2")
+        sb_hash_before = storyboard_sha256(spec)
+
+        # Add default appendix and custom-labeled appendix
+        with_appendix = _sample_spec()
+        with_appendix["pages"].append({
+            "page_key": "app1",
+            "role": "appendix",
+            "panels": [{"scene": "总结卡片场景"}],
+        })
+        with_appendix["pages"].append({
+            "page_key": "app2",
+            "role": "appendix",
+            "page_label": "互动附页",
+            "panels": [{"scene": "读者思考题场景"}],
+        })
+        self.assertEqual(
+            page_display_marks(with_appendix),
+            {"p1": "1/2", "p2": "2/2", "app1": "附页", "app2": "互动附页"},
+        )
+        # Adding appendix MUST NOT change main page manuscript hashes
+        self.assertEqual(page_manuscript_sha256(with_appendix, "p1"), p1_hash_before)
+        self.assertEqual(page_manuscript_sha256(with_appendix, "p2"), p2_hash_before)
+        # Storyboard hash itself does change
+        self.assertNotEqual(storyboard_sha256(with_appendix), sb_hash_before)
+
+        # Editing page 2 MUST NOT change page 1 manuscript hash
+        edited_p2 = _sample_spec()
+        edited_p2["pages"][1]["panels"][0]["scene"] = "完全换了一个结尾画面"
+        self.assertEqual(page_manuscript_sha256(edited_p2, "p1"), p1_hash_before)
+        self.assertNotEqual(page_manuscript_sha256(edited_p2, "p2"), p2_hash_before)
+
+        # Adding a 3rd main page changes 1/2 -> 1/3, so p1 hash MUST change
+        with_main3 = _sample_spec()
+        with_main3["pages"].append({
+            "page_key": "p3",
+            "role": "main",
+            "panels": [{"scene": "第三页正文"}],
+        })
+        self.assertNotEqual(page_manuscript_sha256(with_main3, "p1"), p1_hash_before)
+
+    def test_effective_subtitle_and_text_requirement_extraction(self) -> None:
+        spec = _sample_spec()
+        self.assertEqual(
+            effective_subtitle(spec, spec["pages"][0]), "三分钟看懂空值查询"
+        )
+        self.assertEqual(
+            effective_subtitle(spec, spec["pages"][1]), "两种常见解法对比"
+        )
+
+        p1_reqs = extract_page_text_requirements(spec, "p1")
+        required_keys = {"id", "kind", "text", "source", "speaker", "panel", "role", "line"}
+        for item in p1_reqs:
+            self.assertEqual(set(item.keys()), required_keys)
+
+        by_id = {item["id"]: item for item in p1_reqs}
+        self.assertEqual(by_id["title"]["kind"], "prose")
+        self.assertEqual(by_id["title"]["panel"], 0)
+        self.assertEqual(by_id["footer"]["text"], "知识漫画实验室")
+        self.assertEqual(by_id["page_mark"], {
+            "id": "page_mark", "kind": "data", "text": "1/2", "source": "page_mark",
+            "speaker": "", "panel": 0, "role": "page_mark", "line": 0,
+        })
+        self.assertEqual(by_id["subtitle"]["text"], "三分钟看懂空值查询")
+        self.assertEqual(by_id["p1_d1"]["speaker"], "阿哲")
+        self.assertEqual(by_id["p1_d1"]["role"], "dialogue")
+        self.assertEqual(by_id["p1_d1"]["panel"], 1)
+        self.assertEqual(by_id["p1_d1"]["line"], 1)
+        self.assertEqual(by_id["p1_d2"]["line"], 2)
+        self.assertEqual(by_id["p1_interface"]["kind"], "screen")
+        self.assertEqual(by_id["p1_interface"]["role"], "interface")
+        self.assertEqual(by_id["p1_screen"]["kind"], "screen")
+        self.assertEqual(by_id["p2_screen"]["kind"], "code")
+        self.assertEqual(by_id["p1_diag_1_1"]["kind"], "data")
+        self.assertEqual(by_id["p1_diag_1_1"]["role"], "diagram")
+        self.assertEqual(by_id["p2_diag_2_2"]["text"], "短期兜底")
+
+        # Page 2 uses per-page subtitle override and skips blank screen/interface fields
+        p2_reqs = extract_page_text_requirements(spec, "p2")
+        p2_by_id = {item["id"]: item for item in p2_reqs}
+        self.assertEqual(p2_by_id["subtitle"]["text"], "两种常见解法对比")
+        self.assertNotIn("p1_interface", p2_by_id)
+        self.assertNotIn("p1_screen", p2_by_id)
+
+
+class TestDatabase(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _create_legacy_08_db(self, db_dir: Path, *, with_work: bool = False, catalog: str | None = None) -> None:
+        db_dir.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(db_dir / "workbench.sqlite3"))
+        conn.executescript(
+            """
+            CREATE TABLE meta(key TEXT PRIMARY KEY, data TEXT NOT NULL);
+            CREATE TABLE works(id TEXT PRIMARY KEY, updated TEXT NOT NULL, data TEXT NOT NULL);
+            CREATE TABLE archived_works(work_id TEXT PRIMARY KEY REFERENCES works(id));
+            CREATE TABLE trashed_works(work_id TEXT PRIMARY KEY REFERENCES works(id), deleted_at TEXT NOT NULL);
+            CREATE TABLE jobs(id TEXT PRIMARY KEY, work_id TEXT NOT NULL REFERENCES works(id), status TEXT NOT NULL, data TEXT NOT NULL);
+            CREATE TABLE events(seq INTEGER PRIMARY KEY AUTOINCREMENT, job_id TEXT NOT NULL REFERENCES jobs(id), data TEXT NOT NULL);
+            CREATE TABLE revisions(id TEXT PRIMARY KEY, work_id TEXT NOT NULL REFERENCES works(id), data TEXT NOT NULL);
+            """
+        )
+        conn.execute("INSERT INTO meta VALUES('settings', '{}')")
+        if catalog is not None:
+            conn.execute("INSERT INTO meta VALUES('series_catalog', ?)", (catalog,))
+        if with_work:
+            conn.execute("INSERT INTO works VALUES('w1', '2026-01-01T00:00:00Z', '{}')")
+        conn.commit()
+        conn.close()
+
+    def test_fresh_init_and_reopen_idempotency(self) -> None:
+        data_root = self.root / "fresh"
+        db = Database(data_root)
+        try:
+            self.assertEqual(os.stat(data_root).st_mode & 0o777, 0o700)
+            row = db.query_one("SELECT value FROM schema_meta WHERE key = 'schema_version'")
+            self.assertEqual(row, {"value": "1"})
+            tables = {
+                r["name"]
+                for r in db.query_all("SELECT name FROM sqlite_master WHERE type='table'")
+            }
+            expected = {
+                "schema_meta", "settings", "projects", "reference_images", "works",
+                "messages", "storyboards", "pages", "candidates", "jobs", "calls",
+                "publications",
+            }
+            self.assertTrue(expected.issubset(tables))
+            db.update_settings({"model": "gpt-5.4"}, expected_revision=1)
+        finally:
+            db.close()
+
+        db2 = Database(data_root)
+        try:
+            st = db2.get_settings()
+            self.assertEqual(st["revision"], 2)
+            self.assertEqual(st["model"], "gpt-5.4")
+        finally:
+            db2.close()
+
+    def test_rejects_workbench_json_directory(self) -> None:
+        legacy_dir = self.root / "legacy_json"
+        legacy_dir.mkdir()
+        (legacy_dir / "workbench.json").write_text("{}", encoding="utf-8")
+        with self.assertRaises(SchemaIncompatibleError):
+            Database(legacy_dir)
+        self.assertFalse((legacy_dir / "workbench.sqlite3").exists())
+
+    def test_empty_legacy_08_db_upgrades_cleanly(self) -> None:
+        legacy_dir = self.root / "legacy_empty"
+        self._create_legacy_08_db(legacy_dir, with_work=False, catalog="[]")
+        db = Database(legacy_dir)
+        try:
+            ver = db.query_one("SELECT value FROM schema_meta WHERE key = 'schema_version'")
+            self.assertEqual(ver, {"value": "1"})
+            tables = {
+                r["name"]
+                for r in db.query_all("SELECT name FROM sqlite_master WHERE type='table'")
+            }
+            self.assertNotIn("archived_works", tables)
+            self.assertNotIn("meta", tables)
+            self.assertIn("projects", tables)
+            self.assertIn("publications", tables)
+        finally:
+            db.close()
+
+    def test_nonempty_legacy_08_works_rejected(self) -> None:
+        legacy_dir = self.root / "legacy_works"
+        self._create_legacy_08_db(legacy_dir, with_work=True)
+        db_file = legacy_dir / "workbench.sqlite3"
+        before_bytes = db_file.read_bytes()
+        with self.assertRaises(SchemaIncompatibleError):
+            Database(legacy_dir)
+        # Ensure original legacy DB is byte-for-byte untouched with no WAL sidecars
+        self.assertEqual(db_file.read_bytes(), before_bytes)
+        self.assertFalse((legacy_dir / "workbench.sqlite3-wal").exists())
+        self.assertFalse((legacy_dir / "workbench.sqlite3-shm").exists())
+
+    def test_readonly_legacy_08_db_rejected_cleanly(self) -> None:
+        legacy_dir = self.root / "legacy_readonly"
+        self._create_legacy_08_db(legacy_dir, with_work=True)
+        db_file = legacy_dir / "workbench.sqlite3"
+        before_bytes = db_file.read_bytes()
+        os.chmod(db_file, 0o444)
+        try:
+            with self.assertRaises(SchemaIncompatibleError):
+                Database(legacy_dir)
+            self.assertEqual(db_file.read_bytes(), before_bytes)
+        finally:
+            os.chmod(db_file, 0o644)
+
+    def test_nonempty_legacy_08_series_catalog_rejected(self) -> None:
+        legacy_dir = self.root / "legacy_catalog"
+        self._create_legacy_08_db(
+            legacy_dir,
+            with_work=False,
+            catalog=json.dumps([{"id": "s1", "name": "系列一"}], ensure_ascii=False),
+        )
+        with self.assertRaises(SchemaIncompatibleError):
+            Database(legacy_dir)
+
+    def test_reentrant_transactions_rollback_and_fk_cascade(self) -> None:
+        db = Database(self.root / "tx")
+        try:
+            ts = now_iso()
+            pid, wid, jid, cid = new_id(), new_id(), new_id(), new_id()
+            with db.transaction():
+                db.execute(
+                    "INSERT INTO projects(id,name,settings_json,created_at,updated_at) "
+                    "VALUES(?,?,?,?,?)",
+                    (pid, "项目A", "{}", ts, ts),
+                )
+                with db.transaction():
+                    db.execute(
+                        "INSERT INTO works(id,project_id,title,created_at,updated_at) "
+                        "VALUES(?,?,?,?,?)",
+                        (wid, pid, "作品一", ts, ts),
+                    )
+                # Inner rollback caught by outer should preserve outer inserts
+                try:
+                    with db.transaction():
+                        db.execute(
+                            "INSERT INTO messages(work_id,role,content,created_at) "
+                            "VALUES(?,?,?,?)",
+                            (wid, "user", "应被回滚", ts),
+                        )
+                        raise RuntimeError("inner fail")
+                except RuntimeError:
+                    pass
+                db.execute(
+                    "INSERT INTO messages(work_id,role,content,created_at) VALUES(?,?,?,?)",
+                    (wid, "user", "保留消息", ts),
+                )
+                db.execute(
+                    "INSERT INTO jobs(id,work_id,kind,status,created_at,updated_at) "
+                    "VALUES(?,?,?,?,?,?)",
+                    (jid, wid, "draw", "running", ts, ts),
+                )
+                db.execute(
+                    "INSERT INTO calls(id,job_id,work_id,stage,status,created_at) "
+                    "VALUES(?,?,?,?,?,?)",
+                    (cid, jid, wid, "draw", "running", ts),
+                )
+                db.execute(
+                    "INSERT INTO publications(work_id,updated_at) VALUES(?,?)",
+                    (wid, ts),
+                )
+
+            msgs = db.query_all("SELECT content FROM messages WHERE work_id = ?", (wid,))
+            self.assertEqual([m["content"] for m in msgs], ["保留消息"])
+
+            # Outer rollback reverts everything inside
+            with self.assertRaises(RuntimeError), db.transaction():
+                db.execute(
+                    "INSERT INTO messages(work_id,role,content,created_at) VALUES(?,?,?,?)",
+                    (wid, "assistant", "外层回滚", ts),
+                )
+                raise RuntimeError("outer fail")
+            self.assertEqual(
+                len(db.query_all("SELECT id FROM messages WHERE work_id = ?", (wid,))), 1
+            )
+
+            # CHECK constraints enforce valid enum values
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO messages(work_id,role,content,created_at) VALUES(?,?,?,?)",
+                    (wid, "invalid_role", "bad", ts),
+                )
+            self.assertTrue(issubclass(NotFoundError, ValueError))
+
+            # Deleting project sets work.project_id = NULL
+            db.execute("DELETE FROM projects WHERE id = ?", (pid,))
+            w = db.query_one("SELECT project_id FROM works WHERE id = ?", (wid,))
+            self.assertEqual(w, {"project_id": None})
+
+            # Deleting work cascades to messages, jobs, calls, publications
+            db.execute("DELETE FROM works WHERE id = ?", (wid,))
+            for tbl in ("messages", "jobs", "calls", "publications"):
+                self.assertEqual(db.query_all(f"SELECT * FROM {tbl}"), [])
+        finally:
+            db.close()
+
+    def test_safe_path_and_atomic_write(self) -> None:
+        db = Database(self.root / "paths")
+        try:
+            ok = db.safe_path("works/w1/page1.png")
+            self.assertEqual(ok, db.root / "works" / "w1" / "page1.png")
+
+            for bad in ("/etc/passwd", "../escape.txt", "a/../../b", "a\x00b", "", "."):
+                with self.assertRaises(ValueError, msg=f"should reject {bad!r}"):
+                    db.safe_path(bad)
+
+            # Symlink pointing outside root must be rejected
+            outside = self.root / "outside_dir"
+            outside.mkdir()
+            (outside / "secret.txt").write_text("secret", encoding="utf-8")
+            link = db.root / "escape_link"
+            link.symlink_to(outside)
+            with self.assertRaises(ValueError):
+                db.safe_path("escape_link/secret.txt")
+            with self.assertRaises(ValueError):
+                db.safe_path("escape_link/new_file.txt")
+
+            # Atomic write bytes and text
+            target_bin = db.safe_path("assets/a/test.bin")
+            atomic_write_bytes(target_bin, b"\x00\x01hello")
+            self.assertEqual(target_bin.read_bytes(), b"\x00\x01hello")
+
+            target_txt = db.safe_path("assets/a/note.txt")
+            atomic_write_text(target_txt, "第一次写入")
+            atomic_write_text(target_txt, "原子替换成功")
+            self.assertEqual(target_txt.read_text(encoding="utf-8"), "原子替换成功")
+            tmp_files = list(target_txt.parent.glob("*.tmp"))
+            self.assertEqual(tmp_files, [])
+        finally:
+            db.close()
+
+    def test_settings_optimistic_concurrency_and_reset(self) -> None:
+        db = Database(self.root / "settings")
+        try:
+            st = db.get_settings()
+            self.assertEqual(st["revision"], 1)
+            self.assertEqual(st["system_prompt"], DEFAULT_SYSTEM_PROMPT)
+
+            # Bool revisions must be rejected even though True == 1 in Python
+            with self.assertRaises(ValueError):
+                db.update_settings({"model": "x"}, expected_revision=True)
+            with self.assertRaises(ValueError):
+                db.update_settings({"model": "x", "revision": True})
+            with self.assertRaises(ValueError):
+                db.update_settings({"model": "x", "revision": "1"})
+            self.assertEqual(db.get_settings()["revision"], 1)
+
+            updated = db.update_settings(
+                {
+                    "system_prompt": "自定义系统提示词",
+                    "personal_prompt": "偏爱简洁线条",
+                    "enable_visual_review": True,
+                },
+                expected_revision=1,
+            )
+            self.assertEqual(updated["revision"], 2)
+            self.assertEqual(updated["system_prompt"], "自定义系统提示词")
+            self.assertTrue(updated["enable_visual_review"])
+
+            # Stale revision raises ConflictError without modifying DB
+            with self.assertRaises(ConflictError):
+                db.update_settings({"personal_prompt": "冲突覆盖"}, expected_revision=1)
+            self.assertEqual(db.get_settings()["personal_prompt"], "偏爱简洁线条")
+
+            # Invalid field type raises ValueError
+            with self.assertRaises(ValueError):
+                db.update_settings({"enable_auto_repair": "yes"}, expected_revision=2)
+
+            # reset_system restores DEFAULT_SYSTEM_PROMPT
+            reset = db.update_settings({"reset_system": True}, expected_revision=2)
+            self.assertEqual(reset["revision"], 3)
+            self.assertEqual(reset["system_prompt"], DEFAULT_SYSTEM_PROMPT)
+        finally:
+            db.close()
+
+
+if __name__ == "__main__":
+    unittest.main()
