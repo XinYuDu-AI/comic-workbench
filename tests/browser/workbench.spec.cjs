@@ -283,6 +283,221 @@ test('narrow mobile 390x844 has zero horizontal overflow and preserves state', a
   expect(errors).toEqual([]);
 });
 
+const TINY_PNG = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGOI6rn0HwAFtAK48SQA/QAAAABJRU5ErkJggg==',
+  'base64',
+);
+
+async function apiGet(request, p) {
+  const res = await request.get(`${session.base}${p}`, { headers });
+  expect(res.ok(), `GET ${p} -> ${res.status()}`).toBeTruthy();
+  return res.json();
+}
+
+async function clearActiveLibrary(request, purge = false) {
+  const lib = await apiGet(request, '/api/library');
+  const projIds = (lib.projects || []).map((p) => p.id);
+  const workIds = (lib.standalone_works || []).map((w) => w.id);
+  for (const pid of projIds) {
+    expect((await request.delete(`${session.base}/api/projects/${encodeURIComponent(pid)}`, { headers })).ok()).toBeTruthy();
+    if (purge) expect((await request.post(`${session.base}/api/trash/empty`, { headers, data: { kind: 'project', id: pid } })).ok()).toBeTruthy();
+  }
+  for (const wid of workIds) {
+    expect((await request.delete(`${session.base}/api/works/${encodeURIComponent(wid)}`, { headers })).ok()).toBeTruthy();
+    if (purge) expect((await request.post(`${session.base}/api/trash/empty`, { headers, data: { kind: 'work', id: wid } })).ok()).toBeTruthy();
+  }
+  return { projIds, workIds };
+}
+
+async function withEmptyLibrary(page, fn) {
+  const saved = await clearActiveLibrary(page.request, false);
+  try {
+    await fn();
+  } finally {
+    await clearActiveLibrary(page.request, true);
+    for (const pid of saved.projIds) {
+      expect((await page.request.post(`${session.base}/api/trash/restore`, { headers, data: { kind: 'project', id: pid } })).ok()).toBeTruthy();
+    }
+    for (const wid of saved.workIds) {
+      expect((await page.request.post(`${session.base}/api/trash/restore`, { headers, data: { kind: 'work', id: wid } })).ok()).toBeTruthy();
+    }
+  }
+}
+
+async function assertEmptyWorkbenchState(page) {
+  await expect(page.locator('#messages .empty-state')).toContainText('自动创建新主题');
+  await expect(page.locator('#sendDiscussBtn')).toBeDisabled();
+  await expect(page.locator('#generateStoryboardBtn')).toBeDisabled();
+  await expect(page.locator('#saveMaterialsBtn')).toBeDisabled();
+  await expect(page.locator('#uploadWorkRefBtn')).toBeDisabled();
+}
+
+test('desktop empty-state auto-creates topic via shortcut, saves materials, auto-titles, and persists across reload', async ({ page }) => {
+  test.skip(!writable, 'Only mutate isolated fixture library');
+  await withEmptyLibrary(page, async () => {
+    const errors = await openWorkbench(page);
+    await assertEmptyWorkbenchState(page);
+
+    await page.locator('#materialsDrawer summary').click();
+    await page.locator('#materialsInput').fill('核心素材：图书馆索引卡片定位法\n\n');
+    await expect(page.locator('#sendDiscussBtn')).toBeDisabled();
+    await expect(page.locator('#generateStoryboardBtn')).toBeEnabled();
+    await expect(page.locator('#saveMaterialsBtn')).toBeEnabled();
+
+    const composer = page.locator('#composerInput');
+    await composer.fill('   \n ');
+    await expect(page.locator('#sendDiscussBtn')).toBeDisabled();
+    await composer.fill('想画一篇讲图书馆索引卡片如何加快查找的漫画。');
+    await expect(page.locator('#sendDiscussBtn')).toBeEnabled();
+    await expect(page.locator('#generateStoryboardBtn')).toBeEnabled();
+
+    await composer.press(process.platform === 'darwin' ? 'Meta+Enter' : 'Control+Enter');
+    const assistantBody = page.locator('#messages .message.assistant .body.md-body');
+    await expect(assistantBody).toContainText('图书馆目录柜');
+    await expect(assistantBody.locator('strong')).toContainText('《图书馆目录的原理》');
+    await expect(assistantBody).not.toContainText('**');
+    await expect(page.locator('#workTitle')).toHaveText('图书馆目录的原理');
+    await expect(page.locator('#materialsInput')).toHaveValue('核心素材：图书馆索引卡片定位法');
+    await expect(page.locator('#materialsStatus')).toHaveText('已保存');
+
+    const lib = await apiGet(page.request, '/api/library');
+    expect(lib.standalone_works).toHaveLength(1);
+    const createdId = lib.standalone_works[0].id;
+    const detail = await apiGet(page.request, `/api/works/${encodeURIComponent(createdId)}`);
+    expect(detail.work.materials).toBe('核心素材：图书馆索引卡片定位法');
+
+    await page.reload();
+    await expect(page.locator('#workTitle')).toHaveText('图书馆目录的原理');
+    await expect(page.locator('#messages .message.user .body')).toContainText('想画一篇讲图书馆索引卡片如何加快查找的漫画。');
+    await expect(page.locator('#messages .message.assistant .body.md-body')).toContainText('图书馆目录柜');
+    await expect(page.locator('#materialsInput')).toHaveValue('核心素材：图书馆索引卡片定位法');
+    expect(await page.evaluate(() => sessionStorage.getItem('cw_active_work'))).toBe(createdId);
+    expect(errors).toEqual([]);
+  });
+});
+
+test('desktop empty-state generates storyboard directly from materials-only input', async ({ page }) => {
+  test.skip(!writable, 'Only mutate isolated fixture library');
+  await withEmptyLibrary(page, async () => {
+    const errors = await openWorkbench(page);
+    await assertEmptyWorkbenchState(page);
+
+    await page.locator('#materialsDrawer summary').click();
+    await page.locator('#materialsInput').fill('目录卡片：先按字母查抽屉，再直达书架位置。');
+    await expect(page.locator('#sendDiscussBtn')).toBeDisabled();
+    await expect(page.locator('#generateStoryboardBtn')).toBeEnabled();
+    await expect(page.locator('#saveMaterialsBtn')).toBeEnabled();
+
+    await page.locator('#generateStoryboardBtn').click();
+    await expect(page.getByRole('tab', { name: '分镜与文案' })).toHaveAttribute('aria-selected', 'true');
+    await expect(page.locator('#paneStoryboard').getByLabel('漫画标题')).toHaveValue('合成生成分镜漫画');
+
+    const lib = await apiGet(page.request, '/api/library');
+    expect(lib.standalone_works).toHaveLength(1);
+    const detail = await apiGet(page.request, `/api/works/${encodeURIComponent(lib.standalone_works[0].id)}`);
+    expect(detail.work.materials).toBe('目录卡片：先按字母查抽屉，再直达书架位置。');
+    expect(errors).toEqual([]);
+  });
+});
+
+test('desktop empty-state saves materials and uploads reference image while preserving unsaved draft', async ({ page }) => {
+  test.skip(!writable, 'Only mutate isolated fixture library');
+  await withEmptyLibrary(page, async () => {
+    const errors = await openWorkbench(page);
+    await assertEmptyWorkbenchState(page);
+
+    // 1. Save materials directly from empty state while preserving unsaved draft
+    await page.locator('#composerInput').fill('尚未发送的构思草稿');
+    await page.locator('#materialsDrawer summary').click();
+    await page.locator('#materialsInput').fill('  专业术语：B+ 树叶子节点  \n\n');
+    await page.locator('#saveMaterialsBtn').click();
+
+    await expect(page.locator('#materialsStatus')).toHaveText('已保存');
+    await expect(page.locator('#materialsInput')).toHaveValue('专业术语：B+ 树叶子节点');
+    await expect(page.locator('#messages .empty-state')).toContainText('先聊聊这篇想讲清什么');
+    await expect(page.locator('#workTitle')).toHaveText('未命名主题');
+    await expect(page.locator('#composerInput')).toHaveValue('尚未发送的构思草稿');
+    const libAfterMat = await apiGet(page.request, '/api/library');
+    expect(libAfterMat.standalone_works).toHaveLength(1);
+
+    // Return to empty library for reference-image upload scenario
+    await clearActiveLibrary(page.request, true);
+    await page.evaluate(() => sessionStorage.removeItem('cw_active_work'));
+    await page.reload();
+    await expect(page.locator('#connectionStatus')).toContainText('Codex 已连接');
+    await assertEmptyWorkbenchState(page);
+
+    // 2. Upload reference image directly from empty state while preserving unsaved draft
+    await page.locator('#composerInput').fill('带参考图的未发草稿');
+    await page.locator('#materialsDrawer summary').click();
+    await page.locator('#workRefMode').selectOption('style');
+    await page.locator('#workRefFile').setInputFiles({ name: 'mascot.png', mimeType: 'image/png', buffer: TINY_PNG });
+    await expect(page.locator('#uploadWorkRefBtn')).toBeEnabled();
+    await page.locator('#uploadWorkRefBtn').click();
+
+    const refImg = page.locator('#workRefsList img');
+    await expect(refImg).toHaveCount(1);
+    await expect.poll(() => refImg.first().evaluate((i) => i.complete && i.naturalWidth > 0 && i.src.startsWith('blob:'))).toBeTruthy();
+    await expect(page.locator('#workRefsList')).toContainText('mascot');
+    await expect(page.locator('#messages .empty-state')).toContainText('先聊聊这篇想讲清什么');
+    await expect(page.locator('#composerInput')).toHaveValue('带参考图的未发草稿');
+    await expect(page.locator('#workRefFile')).toHaveValue('');
+    const libAfterRef = await apiGet(page.request, '/api/library');
+    expect(libAfterRef.standalone_works).toHaveLength(1);
+    expect(errors).toEqual([]);
+  });
+});
+
+test('desktop empty-state recovers cleanly from create-work and send-message failures without duplicate works', async ({ page }) => {
+  test.skip(!writable, 'Only mutate isolated fixture library');
+  await withEmptyLibrary(page, async () => {
+    const errors = await openWorkbench(page);
+    await assertEmptyWorkbenchState(page);
+
+    let failCreateWork = true;
+    let failFirstMessage = true;
+    await page.route('**/api/works', async (route) => {
+      if (route.request().method() === 'POST' && failCreateWork) {
+        return route.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify({ error: '模拟创建主题失败' }) });
+      }
+      return route.fallback();
+    });
+    await page.route('**/api/works/*/messages', async (route) => {
+      if (route.request().method() === 'POST' && failFirstMessage) {
+        failFirstMessage = false;
+        return route.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify({ error: '模拟发送消息失败' }) });
+      }
+      return route.fallback();
+    });
+
+    const composer = page.locator('#composerInput');
+    await composer.fill('测试失败恢复与防重复建主题');
+
+    // 1. POST /api/works fails -> stays in empty state, input preserved, 0 works created
+    await page.locator('#sendDiscussBtn').click();
+    await expect(page.locator('#notice .notice-msg')).toContainText('模拟创建主题失败');
+    await expect(page.locator('#messages .empty-state')).toContainText('自动创建新主题');
+    await expect(composer).toHaveValue('测试失败恢复与防重复建主题');
+    expect((await apiGet(page.request, '/api/library')).standalone_works).toHaveLength(0);
+
+    // 2. POST /api/works succeeds, first POST /messages fails -> new topic stays active, input restored
+    failCreateWork = false;
+    await page.locator('#sendDiscussBtn').click();
+    await expect(page.locator('#notice .notice-msg')).toContainText('模拟发送消息失败');
+    await expect(page.locator('#workTitle')).toHaveText('未命名主题');
+    await expect(page.locator('#libraryNav .shelf-row.active')).toHaveCount(1);
+    await expect(composer).toHaveValue('测试失败恢复与防重复建主题');
+    expect((await apiGet(page.request, '/api/library')).standalone_works).toHaveLength(1);
+
+    // 3. Retry succeeds on the same work without creating a duplicate work
+    await page.locator('#sendDiscussBtn').click();
+    await expect(page.locator('#messages .message.assistant .body.md-body')).toContainText('图书馆目录柜');
+    await expect(page.locator('#workTitle')).toHaveText('图书馆目录的原理');
+    expect((await apiGet(page.request, '/api/library')).standalone_works).toHaveLength(1);
+    expect(errors).toEqual([]);
+  });
+});
+
 test('exit button cleanly shuts down isolated server', async ({ page }) => {
   test.skip(!writable, 'Only shut down isolated fixture server');
   const errors = await openWorkbench(page);
