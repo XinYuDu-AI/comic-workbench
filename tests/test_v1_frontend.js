@@ -34,10 +34,12 @@ async function loadJsModule(filename) {
     return await import(pathToFileURL(modPath).href);
   } catch {
     let src = fs.readFileSync(modPath, 'utf8');
-    if (src.includes('./api.js')) {
-      const apiSrc = fs.readFileSync(path.join(JS_DIR, 'api.js'), 'utf8');
-      const apiUrl = `data:text/javascript;base64,${Buffer.from(apiSrc, 'utf8').toString('base64')}`;
-      src = src.replace(/(['"])\.\/api\.js\1/g, JSON.stringify(apiUrl));
+    for (const dep of ['api.js', 'markdown.js']) {
+      if (src.includes(`./${dep}`)) {
+        const depSrc = fs.readFileSync(path.join(JS_DIR, dep), 'utf8');
+        const depUrl = `data:text/javascript;base64,${Buffer.from(depSrc, 'utf8').toString('base64')}`;
+        src = src.replace(new RegExp(`(['"])\\./${dep.replace('.', '\\.')}\\1`, 'g'), JSON.stringify(depUrl));
+      }
     }
     return import(`data:text/javascript;base64,${Buffer.from(src, 'utf8').toString('base64')}`);
   }
@@ -45,6 +47,7 @@ async function loadJsModule(filename) {
 
 const loadApiModule = () => loadJsModule('api.js');
 const loadMarkdownModule = () => loadJsModule('markdown.js');
+const loadChatModule = () => loadJsModule('chat.js');
 const loadGalleryModule = () => loadJsModule('gallery.js');
 
 test('parseSseChunk handles complete frames, comments, multiline data, and flush', async () => {
@@ -436,6 +439,11 @@ test('frontend state-safety regressions stay guarded', () => {
 
   const sidebarSrc = fs.readFileSync(path.join(JS_DIR, 'sidebar.js'), 'utf8');
   assert.match(sidebarSrc, /try\s*\{\s*\$\('trashError'\)\.textContent = '';\s*await api\('POST', '\/api\/trash\/restore'[\s\S]*catch\s*\(err\)\s*\{\s*\$\('trashError'\)\.textContent = err\.message;/, 'sidebar trash restore must catch and display errors');
+  assert.match(appSrc, /onEnsureWork:\s*\(\)\s*=>\s*ensureWork\(\)/, 'app must wire onEnsureWork to chat');
+  assert.match(appSrc, /async function ensureWork\(\)[\s\S]*?api\('POST', '\/api\/works', \{ title: '未命名主题', project_id: null \}\)/, 'app ensureWork must auto-create standalone work');
+  assert.match(appSrc, /const seq = \+\+libSeq;[\s\S]*?if \(seq !== libSeq\) return;/, 'app refreshLibrary must ignore stale out-of-order responses');
+  assert.match(appSrc, /async function ensureWork\(\)[\s\S]*?libSeq \+= 1;/, 'app ensureWork must invalidate in-flight refreshLibrary requests');
+  assert.match(chatSrc, /if \(switched\)[\s\S]*?if \(refFile\) refFile\.value = '';/, 'chat must clear workRefFile when switching works or returning to empty state');
 });
 
 test('gallery.js formats structured and legacy issues into plain Chinese with major/minor tiers', async () => {
@@ -884,5 +892,1037 @@ test('gallery.js guards retryRevise across works, restores failed candidateId af
   } finally {
     globalThis.document = prevDoc;
     globalThis.fetch = prevFetch;
+  }
+});
+
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+
+const jsonResp = (data, status = 200) => ({
+  ok: status >= 200 && status < 300,
+  status,
+  headers: { get: () => 'application/json' },
+  json: async () => data,
+});
+
+async function withChatHarness(opts, fn) {
+  class ChatEl {
+    constructor(nodeType, tagOrText) {
+      this.nodeType = nodeType;
+      this.tag = nodeType === 1 ? tagOrText.toLowerCase() : null;
+      this.data = nodeType === 3 ? String(tagOrText) : null;
+      this.className = '';
+      this.dataset = {};
+      this.attrs = {};
+      this.childNodes = [];
+      this.parentNode = null;
+      this.listeners = {};
+      this._value = '';
+      this.checked = false;
+      this.disabled = false;
+      this.hidden = false;
+      this.files = [];
+      this.scrollTop = 0;
+      this.scrollHeight = 120;
+    }
+    get value() { return this._value; }
+    set value(v) { this._value = String(v); if (this._value === '') this.files = []; }
+    get firstChild() { return this.childNodes[0] || null; }
+    append(...nodes) {
+      for (const raw of nodes) {
+        const n = typeof raw === 'string' ? new ChatEl(3, raw) : raw;
+        if (n.nodeType === 11) {
+          while (n.childNodes.length) this.appendChild(n.childNodes.shift());
+        } else {
+          this.appendChild(n);
+        }
+      }
+    }
+    appendChild(child) {
+      if (child.nodeType === 11) {
+        while (child.childNodes.length) this.appendChild(child.childNodes.shift());
+        return child;
+      }
+      child.parentNode = this;
+      this.childNodes.push(child);
+      return child;
+    }
+    removeChild(child) {
+      const idx = this.childNodes.indexOf(child);
+      if (idx !== -1) { this.childNodes.splice(idx, 1); child.parentNode = null; }
+      return child;
+    }
+    remove() { if (this.parentNode) this.parentNode.removeChild(this); }
+    querySelector(sel) {
+      if (!sel.startsWith('.')) return null;
+      const cls = sel.slice(1);
+      for (const c of this.childNodes) {
+        if (c.nodeType !== 1) continue;
+        if (c.className.split(/\s+/).includes(cls)) return c;
+        const found = c.querySelector(sel);
+        if (found) return found;
+      }
+      return null;
+    }
+    setAttribute(k, v) { this.attrs[k] = String(v); }
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+    addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
+    async trigger(type, ev = {}) {
+      for (const fn of this.listeners[type] || []) await fn({ target: this, preventDefault() {}, ...ev });
+    }
+    focus() { doc.activeElement = this; }
+    get textContent() {
+      return this.nodeType === 3 ? this.data : this.childNodes.map((c) => c.textContent).join('');
+    }
+    set textContent(v) {
+      this.childNodes = v === '' ? [] : [new ChatEl(3, String(v))];
+    }
+  }
+
+  const ids = [
+    'messages', 'composerInput', 'composerProject', 'draftStatus', 'sendDiscussBtn',
+    'generateStoryboardBtn', 'materialsInput', 'materialsStatus', 'saveMaterialsBtn',
+    'workRefsList', 'workRefFile', 'uploadWorkRefBtn', 'workRefMode', 'activeJobBanner', 'interactionsBox',
+  ];
+  const els = Object.fromEntries(ids.map((id) => [id, new ChatEl(1, id.endsWith('Btn') ? 'button' : 'div')]));
+  els.workRefMode.value = 'appearance';
+
+  const doc = {
+    activeElement: null,
+    getElementById: (id) => els[id] || null,
+    createDocumentFragment: () => new ChatEl(11, '#fragment'),
+    createElement: (tag) => { const n = new ChatEl(1, tag); n.ownerDocument = doc; return n; },
+    createTextNode: (text) => new ChatEl(3, text),
+  };
+
+  const prevDoc = globalThis.document;
+  const prevFetch = globalThis.fetch;
+  const prevFileReader = globalThis.FileReader;
+  const calls = [];
+  const notices = [];
+  let ensureCount = 0, refreshWorkCount = 0, refreshLibCount = 0, storyboardReadyCount = 0;
+
+  globalThis.document = doc;
+  globalThis.FileReader = class MockFileReader {
+    readAsDataURL(file) {
+      queueMicrotask(() => {
+        if (file?.failRead) { this.onerror?.(new Error('read failed')); return; }
+        this.result = file?.dataUrl || 'data:image/png;base64,QUJD';
+        this.onload?.();
+      });
+    }
+  };
+  globalThis.fetch = async (url, fetchOpts = {}) => {
+    const method = fetchOpts.method || 'GET';
+    const body = fetchOpts.body ? JSON.parse(fetchOpts.body) : null;
+    calls.push({ method, url, body });
+    if (opts.onFetch) return opts.onFetch(method, url, body, calls);
+    return jsonResp({ ok: true });
+  };
+
+  try {
+    const { createChat } = await loadChatModule();
+    const chat = createChat({
+      onNotify: (msg, kind) => notices.push({ msg, kind }),
+      onEnsureWork: async () => {
+        ensureCount += 1;
+        if (opts.onEnsureWork) return opts.onEnsureWork(ensureCount);
+        return `w-auto-${ensureCount}`;
+      },
+      onRefreshWork: async () => {
+        refreshWorkCount += 1;
+        if (opts.onRefreshWork) return opts.onRefreshWork(chat, refreshWorkCount);
+      },
+      onRefreshLibrary: async () => {
+        refreshLibCount += 1;
+        if (opts.onRefreshLibrary) return opts.onRefreshLibrary(chat, refreshLibCount);
+      },
+      onStoryboardReady: async () => {
+        storyboardReadyCount += 1;
+        if (opts.onStoryboardReady) return opts.onStoryboardReady(chat, storyboardReadyCount);
+      },
+      onOpenLightbox: () => {},
+    });
+    const byClass = (root, cls) => findElements(root).filter((n) => n.className.split(/\s+/).includes(cls));
+    await fn({
+      chat, els, calls, notices, byClass,
+      counts: () => ({ ensureCount, refreshWorkCount, refreshLibCount, storyboardReadyCount }),
+    });
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.fetch = prevFetch;
+    globalThis.FileReader = prevFileReader;
+  }
+}
+
+test('chat.js empty-state disables buttons initially, enables dynamically on input/file, preserves dirty inputs across SSE, and supports Cmd/Ctrl+Enter', async () => {
+  await withChatHarness({}, async ({ chat, els, calls, counts }) => {
+    chat.render(null);
+    assert.ok(els.messages.textContent.includes('自动创建新主题'), 'empty-state copy should explain auto-create');
+    assert.equal(els.sendDiscussBtn.disabled, true);
+    assert.equal(els.generateStoryboardBtn.disabled, true);
+    assert.equal(els.saveMaterialsBtn.disabled, true);
+    assert.equal(els.uploadWorkRefBtn.disabled, true);
+
+    // Whitespace-only input must keep buttons disabled and ignore Cmd+Enter
+    els.composerInput.value = '   \n ';
+    await els.composerInput.trigger('input');
+    assert.equal(els.sendDiscussBtn.disabled, true);
+    assert.equal(els.generateStoryboardBtn.disabled, true);
+    await els.composerInput.trigger('keydown', { metaKey: true, key: 'Enter' });
+    assert.equal(counts().ensureCount, 0);
+
+    // Non-empty composer enables discuss + storyboard, preserves across SSE render(null)
+    els.composerInput.value = '讲清布隆过滤器';
+    await els.composerInput.trigger('input');
+    assert.equal(els.sendDiscussBtn.disabled, false);
+    assert.equal(els.generateStoryboardBtn.disabled, false);
+    assert.equal(els.saveMaterialsBtn.disabled, true);
+    assert.equal(els.uploadWorkRefBtn.disabled, true);
+    chat.render(null);
+    assert.equal(els.composerInput.value, '讲清布隆过滤器', 'SSE render(null) must not wipe empty-state composer input');
+
+    // Clearing composer back to whitespace re-disables buttons
+    els.composerInput.value = '   ';
+    await els.composerInput.trigger('input');
+    assert.equal(els.sendDiscussBtn.disabled, true);
+    assert.equal(els.generateStoryboardBtn.disabled, true);
+
+    // Materials input enables storyboard + saveMaterials, preserves across SSE render(null)
+    els.materialsInput.value = '术语：位数组与多个哈希函数';
+    await els.materialsInput.trigger('input');
+    assert.equal(els.sendDiscussBtn.disabled, true);
+    assert.equal(els.generateStoryboardBtn.disabled, false);
+    assert.equal(els.saveMaterialsBtn.disabled, false);
+    chat.render(null);
+    assert.equal(els.materialsInput.value, '术语：位数组与多个哈希函数', 'SSE render(null) must not wipe empty-state materials');
+
+    // Clearing materials re-disables buttons
+    els.materialsInput.value = '  ';
+    await els.materialsInput.trigger('input');
+    assert.equal(els.generateStoryboardBtn.disabled, true);
+    assert.equal(els.saveMaterialsBtn.disabled, true);
+
+    // Selecting a reference file enables uploadWorkRefBtn; clearing disables it
+    els.workRefFile.files = [{ name: 'role.png' }];
+    await els.workRefFile.trigger('change');
+    assert.equal(els.uploadWorkRefBtn.disabled, false);
+    els.workRefFile.files = [];
+    await els.workRefFile.trigger('change');
+    assert.equal(els.uploadWorkRefBtn.disabled, true);
+
+    // Ctrl+Enter works directly from empty state
+    els.composerInput.value = '用 Ctrl+Enter 发起讨论';
+    await els.composerInput.trigger('input');
+    let prevented = false;
+    await els.composerInput.trigger('keydown', { ctrlKey: true, key: 'Enter', preventDefault() { prevented = true; } });
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(prevented, true);
+    assert.equal(counts().ensureCount, 1);
+    assert.deepEqual(calls.map((c) => `${c.method} ${c.url}`), ['POST /api/works/w-auto-1/messages']);
+  });
+
+  // Cmd+Enter also works directly from empty state
+  await withChatHarness({}, async ({ chat, els, calls, counts }) => {
+    chat.render(null);
+    els.composerInput.value = '用 Cmd+Enter 发起讨论';
+    await els.composerInput.trigger('input');
+    await els.composerInput.trigger('keydown', { metaKey: true, key: 'Enter' });
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(counts().ensureCount, 1);
+    assert.deepEqual(calls.map((c) => `${c.method} ${c.url}`), ['POST /api/works/w-auto-1/messages']);
+  });
+});
+
+test('chat.js empty-state discuss creates work once, flushes materials before messages, and survives concurrent SSE render', async () => {
+  const msgGate = deferred();
+  const finalDetail = {
+    work: { id: 'w-auto-1', title: 'LSM-Tree 写入原理', materials: '核心材料：LSM-Tree', composer_draft: '' },
+    messages: [
+      { role: 'user', content: '请讲清 LSM-Tree 为什么写得快' },
+      { role: 'assistant', content: '它把随机写变成了**顺序写**。' },
+    ],
+  };
+
+  await withChatHarness({
+    onFetch: async (method, url) => {
+      if (method === 'POST' && url.endsWith('/messages')) {
+        await msgGate.promise;
+        return jsonResp({ title: 'LSM-Tree 写入原理' });
+      }
+      return jsonResp({ ok: true });
+    },
+    onRefreshWork: async (chat) => chat.render(finalDetail),
+  }, async ({ chat, els, calls, counts, byClass }) => {
+    chat.render(null);
+    els.materialsInput.value = '核心材料：LSM-Tree';
+    await els.materialsInput.trigger('input');
+    els.composerInput.value = '请讲清 LSM-Tree 为什么写得快';
+    await els.composerInput.trigger('input');
+
+    const sendPromise = els.sendDiscussBtn.trigger('click');
+    await new Promise((r) => setTimeout(r, 10));
+
+    // Order must be: ensureWork -> PUT /materials -> POST /messages (no spurious PUT /draft on brand-new work)
+    assert.equal(counts().ensureCount, 1);
+    assert.deepEqual(calls.map((c) => `${c.method} ${c.url}`), [
+      'PUT /api/works/w-auto-1/materials',
+      'POST /api/works/w-auto-1/messages',
+    ]);
+    assert.equal(calls[0].body.text, '核心材料：LSM-Tree');
+    assert.equal(els.materialsStatus.textContent, '已保存');
+    assert.equal(els.sendDiscussBtn.disabled, true);
+    assert.equal(els.generateStoryboardBtn.disabled, true);
+    assert.equal(byClass(els.messages, 'user').length, 1);
+
+    // Concurrent stale SSE render(detail) before POST /messages finishes must NOT wipe user bubble or materials
+    chat.render({ work: { id: 'w-auto-1', title: '未命名主题', materials: '', composer_draft: '' }, messages: [] });
+    const userBubbles = byClass(els.messages, 'user');
+    assert.equal(userBubbles.length, 1, 'optimistic user bubble must survive concurrent SSE render');
+    assert.ok(userBubbles[0].textContent.includes('请讲清 LSM-Tree 为什么写得快'));
+    assert.equal(els.materialsInput.value, '核心材料：LSM-Tree', 'saved materials must not be rolled back by stale SSE');
+    assert.equal(els.materialsStatus.textContent, '已保存');
+
+    // Streaming delta for the newly created work must render cleanly
+    chat.appendDelta('w-auto-1', '正在分析**顺序写**…');
+    assert.equal(byClass(els.messages, 'streaming').length, 1);
+
+    msgGate.resolve();
+    await sendPromise;
+
+    assert.equal(counts().refreshWorkCount, 1);
+    assert.equal(counts().refreshLibCount, 1);
+    assert.equal(byClass(els.messages, 'user').length, 1, 'no duplicate user bubble after refresh');
+    assert.equal(byClass(els.messages, 'assistant').length, 1);
+    assert.equal(els.sendDiscussBtn.disabled, true, 'empty composer keeps send disabled');
+    assert.equal(els.generateStoryboardBtn.disabled, false, 'existing work keeps storyboard enabled');
+  });
+});
+
+test('chat.js prevents duplicate work creation and double send under concurrent clicks and Cmd+Enter', async () => {
+  const ensureGate = deferred();
+  await withChatHarness({
+    onEnsureWork: async () => {
+      await ensureGate.promise;
+      return 'w-once';
+    },
+  }, async ({ chat, els, calls, counts }) => {
+    chat.render(null);
+    els.composerInput.value = '只应创建一个主题并发送一条消息';
+    await els.composerInput.trigger('input');
+
+    const p1 = els.sendDiscussBtn.trigger('click');
+    const p2 = els.sendDiscussBtn.trigger('click');
+    const p3 = els.composerInput.trigger('keydown', { metaKey: true, key: 'Enter' });
+
+    assert.equal(counts().ensureCount, 1);
+    assert.equal(els.sendDiscussBtn.disabled, true);
+    ensureGate.resolve();
+    await Promise.all([p1, p2, p3]);
+
+    assert.equal(counts().ensureCount, 1);
+    assert.deepEqual(calls.map((c) => `${c.method} ${c.url}`), ['POST /api/works/w-once/messages']);
+  });
+});
+
+test('chat.js keeps newly created work and restores input on POST /messages or PUT /materials failure, and reuses workId on retry', async () => {
+  // Subcase A: ensureWork + PUT /materials succeed, POST /messages fails once then succeeds on retry
+  let msgAttempts = 0;
+  await withChatHarness({
+    onFetch: async (method, url) => {
+      if (method === 'POST' && url.endsWith('/messages')) {
+        msgAttempts += 1;
+        if (msgAttempts === 1) return jsonResp({ error: '模型暂时繁忙' }, 503);
+      }
+      return jsonResp({ ok: true });
+    },
+    onRefreshWork: async (chat) => chat.render({
+      work: { id: 'w-auto-1', title: '未命名主题', materials: '参考A', composer_draft: '' },
+      messages: [],
+    }),
+  }, async ({ chat, els, calls, notices, counts }) => {
+    chat.render(null);
+    els.materialsInput.value = '参考A';
+    await els.materialsInput.trigger('input');
+    els.composerInput.value = '第一次发送尝试';
+    await els.composerInput.trigger('input');
+
+    await els.sendDiscussBtn.trigger('click');
+    assert.equal(counts().ensureCount, 1);
+    assert.equal(els.composerInput.value, '第一次发送尝试', 'composer input must be restored after POST /messages failure');
+    assert.equal(els.materialsInput.value, '参考A');
+    assert.equal(els.sendDiscussBtn.disabled, false);
+    assert.ok(notices.some((n) => n.kind === 'error' && n.msg.includes('模型暂时繁忙') && n.msg.includes('输入已保留')));
+
+    // Retry: must reuse w-auto-1 without calling onEnsureWork or re-saving already-saved materials
+    await els.sendDiscussBtn.trigger('click');
+    assert.equal(counts().ensureCount, 1, 'retry must not create a second work');
+    const matCalls = calls.filter((c) => c.url.endsWith('/materials'));
+    const msgCalls = calls.filter((c) => c.url.endsWith('/messages'));
+    assert.equal(matCalls.length, 1, 'already-saved materials need not be re-PUT on retry');
+    assert.deepEqual(msgCalls.map((c) => c.url), ['/api/works/w-auto-1/messages', '/api/works/w-auto-1/messages']);
+  });
+
+  // Subcase B: ensureWork succeeds, PUT /materials fails -> aborts POST /messages, preserves inputs, retries both on same workId
+  let matAttempts = 0;
+  await withChatHarness({
+    onFetch: async (method, url) => {
+      if (method === 'PUT' && url.endsWith('/materials')) {
+        matAttempts += 1;
+        if (matAttempts === 1) return jsonResp({ error: '写入参考材料失败' }, 500);
+      }
+      return jsonResp({ ok: true });
+    },
+    onRefreshWork: async (chat) => chat.render({
+      work: { id: 'w-auto-1', title: '未命名主题', materials: '', composer_draft: '' },
+      messages: [],
+    }),
+  }, async ({ chat, els, calls, notices, counts }) => {
+    chat.render(null);
+    els.materialsInput.value = '参考B';
+    await els.materialsInput.trigger('input');
+    els.composerInput.value = '带材料发送';
+    await els.composerInput.trigger('input');
+
+    await els.sendDiscussBtn.trigger('click');
+    assert.equal(counts().ensureCount, 1);
+    assert.equal(calls.some((c) => c.url.endsWith('/messages')), false, 'must abort POST /messages when PUT /materials fails');
+    assert.equal(els.composerInput.value, '带材料发送');
+    assert.equal(els.materialsInput.value, '参考B');
+    assert.ok(notices.some((n) => n.kind === 'error' && n.msg.includes('写入参考材料失败')));
+
+    // Retry reuses w-auto-1, retries PUT /materials, then sends POST /messages
+    await els.sendDiscussBtn.trigger('click');
+    assert.equal(counts().ensureCount, 1);
+    assert.deepEqual(
+      calls.filter((c) => c.url.endsWith('/materials') || c.url.endsWith('/messages')).map((c) => `${c.method} ${c.url}`),
+      [
+        'PUT /api/works/w-auto-1/materials',
+        'PUT /api/works/w-auto-1/materials',
+        'POST /api/works/w-auto-1/messages',
+      ],
+    );
+  });
+});
+
+test('chat.js stays in empty state and preserves all inputs when onEnsureWork fails', async () => {
+  await withChatHarness({
+    onEnsureWork: async () => { throw new Error('无法创建新主题'); },
+  }, async ({ chat, els, calls, notices, counts }) => {
+    chat.render(null);
+    els.composerInput.value = '别丢掉我的想法';
+    await els.composerInput.trigger('input');
+    els.materialsInput.value = '别丢掉我的参考材料';
+    await els.materialsInput.trigger('input');
+
+    await els.sendDiscussBtn.trigger('click');
+    assert.equal(calls.length, 0);
+    assert.equal(counts().refreshWorkCount, 0);
+    assert.equal(els.composerInput.value, '别丢掉我的想法');
+    assert.equal(els.materialsInput.value, '别丢掉我的参考材料');
+    assert.ok(els.messages.querySelector('.empty-state'), 'must remain in empty state');
+    assert.equal(els.sendDiscussBtn.disabled, false);
+    assert.ok(notices.some((n) => n.kind === 'error' && n.msg.includes('无法创建新主题')));
+
+    // Save materials failure on ensureWork also preserves materials and empty state
+    await els.saveMaterialsBtn.trigger('click');
+    assert.equal(calls.length, 0);
+    assert.equal(els.materialsInput.value, '别丢掉我的参考材料');
+    assert.equal(notices.filter((n) => n.kind === 'error').length, 2);
+  });
+});
+
+test('chat.js empty-state generateStoryboard works with instruction-only and materials-only inputs', async () => {
+  // Instruction-only from empty state
+  await withChatHarness({}, async ({ chat, els, calls, notices, counts }) => {
+    chat.render(null);
+    els.composerInput.value = '4页讲透 TCP 三次握手';
+    await els.composerInput.trigger('input');
+    assert.equal(els.generateStoryboardBtn.disabled, false);
+
+    await els.generateStoryboardBtn.trigger('click');
+    assert.equal(counts().ensureCount, 1);
+    assert.deepEqual(calls.map((c) => `${c.method} ${c.url}`), ['POST /api/works/w-auto-1/storyboard/generate']);
+    assert.deepEqual(calls[0].body, { instruction: '4页讲透 TCP 三次握手' });
+    assert.equal(els.composerInput.value, '');
+    assert.equal(counts().storyboardReadyCount, 1);
+    assert.ok(notices.some((n) => n.kind === 'good'));
+  });
+
+  // Materials-only (empty composer) from empty state
+  await withChatHarness({}, async ({ chat, els, calls, counts }) => {
+    chat.render(null);
+    els.materialsInput.value = 'SYN -> SYN-ACK -> ACK 握手过程';
+    await els.materialsInput.trigger('input');
+    assert.equal(els.sendDiscussBtn.disabled, true);
+    assert.equal(els.generateStoryboardBtn.disabled, false);
+
+    await els.generateStoryboardBtn.trigger('click');
+    assert.equal(counts().ensureCount, 1);
+    assert.deepEqual(calls.map((c) => `${c.method} ${c.url}`), [
+      'PUT /api/works/w-auto-1/materials',
+      'POST /api/works/w-auto-1/storyboard/generate',
+    ]);
+    assert.deepEqual(calls[0].body, { text: 'SYN -> SYN-ACK -> ACK 握手过程' });
+    assert.deepEqual(calls[1].body, { instruction: '' });
+    assert.equal(els.materialsStatus.textContent, '已保存');
+    assert.equal(counts().storyboardReadyCount, 1);
+  });
+});
+
+test('chat.js empty-state saveMaterials and uploadWorkRef auto-create work and complete operation', async () => {
+  // Save materials from empty state
+  await withChatHarness({}, async ({ chat, els, calls, counts }) => {
+    chat.render(null);
+    els.materialsInput.value = '专有名词：写时复制 COW';
+    await els.materialsInput.trigger('input');
+    assert.equal(els.saveMaterialsBtn.disabled, false);
+
+    await els.saveMaterialsBtn.trigger('click');
+    assert.equal(counts().ensureCount, 1);
+    assert.deepEqual(calls.map((c) => `${c.method} ${c.url}`), ['PUT /api/works/w-auto-1/materials']);
+    assert.deepEqual(calls[0].body, { text: '专有名词：写时复制 COW' });
+    assert.equal(els.materialsStatus.textContent, '已保存');
+  });
+
+  // Upload reference image from empty state
+  await withChatHarness({}, async ({ chat, els, calls, counts }) => {
+    chat.render(null);
+    els.workRefMode.value = 'style';
+    els.workRefFile.value = 'C:\\fakepath\\mascot.png';
+    els.workRefFile.files = [{ name: 'mascot.png', dataUrl: 'data:image/png;base64,QUJD' }];
+    await els.workRefFile.trigger('change');
+    assert.equal(els.uploadWorkRefBtn.disabled, false);
+
+    await els.uploadWorkRefBtn.trigger('click');
+    assert.equal(counts().ensureCount, 1);
+    assert.deepEqual(calls.map((c) => `${c.method} ${c.url}`), ['POST /api/works/w-auto-1/references']);
+    assert.deepEqual(calls[0].body, { name: 'mascot', use_mode: 'style', data_base64: 'data:image/png;base64,QUJD' });
+    assert.equal(els.workRefFile.value, '');
+    assert.equal(counts().refreshWorkCount, 1);
+  });
+});
+
+test('chat.js keeps generateStoryboardBtn and saveMaterialsBtn enabled on existing works even when inputs are empty', async () => {
+  await withChatHarness({}, async ({ chat, els, calls, counts }) => {
+    chat.render({
+      work: { id: 'w-existing', title: '已有主题', composer_draft: '', materials: '旧参考材料' },
+      messages: [
+        { role: 'user', content: '聊聊索引' },
+        { role: 'assistant', content: '好的，我们用图书馆卡片类比。' },
+      ],
+    });
+    assert.equal(els.sendDiscussBtn.disabled, true, 'empty composer disables sendDiscussBtn even on existing work');
+    assert.equal(els.generateStoryboardBtn.disabled, false, 'existing work allows generateStoryboard with empty composer');
+    assert.equal(els.saveMaterialsBtn.disabled, false);
+    assert.equal(els.uploadWorkRefBtn.disabled, false);
+
+    // Clearing existing materials must stay allowed without auto-creating a work
+    els.materialsInput.value = '';
+    await els.materialsInput.trigger('input');
+    assert.equal(els.saveMaterialsBtn.disabled, false);
+    await els.saveMaterialsBtn.trigger('click');
+    assert.equal(counts().ensureCount, 0);
+    assert.deepEqual(calls[0], { method: 'PUT', url: '/api/works/w-existing/materials', body: { text: '' } });
+
+    // Generating storyboard with empty composer and empty materials works on existing work
+    await els.generateStoryboardBtn.trigger('click');
+    assert.equal(counts().ensureCount, 0);
+    assert.deepEqual(calls[1], { method: 'POST', url: '/api/works/w-existing/storyboard/generate', body: { instruction: '' } });
+
+    // Existing work with dirty materials flushes PUT /materials before POST /messages on discuss
+    els.materialsInput.value = '补充参考材料';
+    await els.materialsInput.trigger('input');
+    els.composerInput.value = '结合补充材料继续讨论';
+    await els.composerInput.trigger('input');
+    await els.sendDiscussBtn.trigger('click');
+    assert.equal(counts().ensureCount, 0);
+    assert.deepEqual(
+      calls.slice(2).map((c) => `${c.method} ${c.url}`),
+      [
+        'PUT /api/works/w-existing/materials',
+        'PUT /api/works/w-existing/draft',
+        'POST /api/works/w-existing/messages',
+      ],
+    );
+    assert.equal(els.materialsStatus.textContent, '已保存');
+  });
+});
+
+test('chat.js resets workRefFile, inputs, and buttons when returning from existing work to empty state, then auto-creates on next input', async () => {
+  await withChatHarness({}, async ({ chat, els, calls, counts }) => {
+    chat.render({
+      work: { id: 'w-last', title: '最后一篇作品', composer_draft: '旧草稿', materials: '旧材料' },
+      messages: [],
+    });
+    els.workRefFile.value = 'C:\\fakepath\\stale.png';
+    els.workRefFile.files = [{ name: 'stale.png' }];
+    await els.workRefFile.trigger('change');
+    assert.equal(els.composerInput.value, '旧草稿');
+    assert.equal(els.materialsInput.value, '旧材料');
+    assert.equal(els.uploadWorkRefBtn.disabled, false);
+
+    // Delete last work -> render(null) must reset file input + draft + materials and disable all 4 buttons
+    chat.render(null);
+    assert.equal(els.composerInput.value, '');
+    assert.equal(els.materialsInput.value, '');
+    assert.equal(els.workRefFile.value, '');
+    assert.equal(els.workRefFile.files.length, 0);
+    assert.equal(els.sendDiscussBtn.disabled, true);
+    assert.equal(els.generateStoryboardBtn.disabled, true);
+    assert.equal(els.saveMaterialsBtn.disabled, true);
+    assert.equal(els.uploadWorkRefBtn.disabled, true);
+
+    // Typing again after returning to empty state auto-creates a fresh work
+    els.composerInput.value = '删除后再直接输入新建主题';
+    await els.composerInput.trigger('input');
+    assert.equal(els.sendDiscussBtn.disabled, false);
+    await els.sendDiscussBtn.trigger('click');
+    assert.equal(counts().ensureCount, 1);
+    assert.deepEqual(calls.map((c) => `${c.method} ${c.url}`), ['POST /api/works/w-auto-1/messages']);
+  });
+});
+
+test('chat.js empty-state saveMaterials, uploadWorkRef, and generateStoryboard preserve inputs, refresh work immediately, normalize trailing whitespace, and handle failures', async () => {
+  // 1. Empty-state saveMaterials with unsaved draft + trailing newline: refreshes immediately, keeps draft, keeps '已保存' across SSE
+  await withChatHarness({
+    onFetch: async (method, url, body) => {
+      if (method === 'PUT' && url.endsWith('/materials')) return jsonResp({ id: 'w-auto-1', materials: body.text.trim() });
+      return jsonResp({ ok: true });
+    },
+    onRefreshWork: async (chat) => chat.render({
+      work: { id: 'w-auto-1', title: '未命名主题', materials: '关键术语A', composer_draft: '' },
+      messages: [],
+    }),
+  }, async ({ chat, els, counts }) => {
+    chat.render(null);
+    els.composerInput.value = '尚未发送的构思草稿';
+    await els.composerInput.trigger('input');
+    els.materialsInput.value = '  关键术语A\n\n';
+    await els.materialsInput.trigger('input');
+
+    await els.saveMaterialsBtn.trigger('click');
+    assert.equal(counts().ensureCount, 1);
+    assert.equal(counts().refreshWorkCount, 1, 'empty-state saveMaterials must refresh work immediately');
+    assert.equal(els.materialsInput.value, '关键术语A', 'materialsInput must sync canonical stripped value');
+    assert.equal(els.materialsStatus.textContent, '已保存');
+    assert.equal(els.composerInput.value, '尚未发送的构思草稿', 'unsaved draft must survive onRefreshWork');
+    assert.ok(els.messages.textContent.includes('先聊聊这篇想讲清什么'));
+
+    // Subsequent SSE render with stripped materials must NOT clear '已保存'
+    chat.render({ work: { id: 'w-auto-1', title: '未命名主题', materials: '关键术语A', composer_draft: '' }, messages: [] });
+    assert.equal(els.materialsStatus.textContent, '已保存');
+    assert.equal(els.composerInput.value, '尚未发送的构思草稿');
+  });
+
+  // 2. Empty-state saveMaterials fails after ensureWork: refreshes work, keeps matDirty & inputs, retry reuses workId
+  let saveMatAttempts = 0;
+  await withChatHarness({
+    onFetch: async (method, url, body) => {
+      if (method === 'PUT' && url.endsWith('/materials')) {
+        saveMatAttempts += 1;
+        if (saveMatAttempts === 1) return jsonResp({ error: '保存失败' }, 500);
+        return jsonResp({ id: 'w-auto-1', materials: body.text.trim() });
+      }
+      return jsonResp({ ok: true });
+    },
+    onRefreshWork: async (chat) => chat.render({
+      work: { id: 'w-auto-1', title: '未命名主题', materials: '', composer_draft: '' },
+      messages: [],
+    }),
+  }, async ({ chat, els, notices, counts }) => {
+    chat.render(null);
+    els.materialsInput.value = '待保存材料';
+    await els.materialsInput.trigger('input');
+    await els.saveMaterialsBtn.trigger('click');
+    assert.equal(counts().ensureCount, 1);
+    assert.equal(counts().refreshWorkCount, 1, 'failed empty-state saveMaterials after ensureWork must still refresh work');
+    assert.equal(els.materialsInput.value, '待保存材料');
+    assert.ok(notices.some((n) => n.kind === 'error' && n.msg.includes('保存失败')));
+
+    await els.saveMaterialsBtn.trigger('click');
+    assert.equal(counts().ensureCount, 1, 'retry must reuse existing workId');
+    assert.equal(els.materialsStatus.textContent, '已保存');
+  });
+
+  // 3. Empty-state uploadWorkRef: preserves draft & materials across onRefreshWork; read failure does not create work; POST failure keeps workId & file for retry
+  await withChatHarness({
+    onRefreshWork: async (chat) => chat.render({
+      work: { id: 'w-auto-1', title: '未命名主题', materials: '', composer_draft: '' },
+      messages: [], references: [],
+    }),
+  }, async ({ chat, els, counts }) => {
+    chat.render(null);
+    els.composerInput.value = '未发草稿';
+    await els.composerInput.trigger('input');
+    els.materialsInput.value = '未存材料';
+    await els.materialsInput.trigger('input');
+    els.workRefFile.value = 'C:\\fakepath\\hero.png';
+    els.workRefFile.files = [{ name: 'hero.png' }];
+    await els.workRefFile.trigger('change');
+
+    await els.uploadWorkRefBtn.trigger('click');
+    assert.equal(counts().ensureCount, 1);
+    assert.equal(counts().refreshWorkCount, 1);
+    assert.equal(els.composerInput.value, '未发草稿', 'draft must survive upload onRefreshWork');
+    assert.equal(els.materialsInput.value, '未存材料', 'materials must survive upload onRefreshWork');
+    assert.equal(els.workRefFile.value, '');
+    assert.equal(els.workRefFile.files.length, 0);
+  });
+
+  await withChatHarness({}, async ({ chat, els, calls, notices, counts }) => {
+    chat.render(null);
+    els.workRefFile.value = 'C:\\fakepath\\broken.png';
+    els.workRefFile.files = [{ name: 'broken.png', failRead: true }];
+    await els.workRefFile.trigger('change');
+
+    await els.uploadWorkRefBtn.trigger('click');
+    assert.equal(counts().ensureCount, 0, 'unreadable file must not auto-create a work');
+    assert.equal(calls.length, 0);
+    assert.ok(notices.some((n) => n.kind === 'error' && n.msg.includes('无法读取')));
+  });
+
+  let refAttempts = 0;
+  await withChatHarness({
+    onFetch: async (method, url) => {
+      if (method === 'POST' && url.endsWith('/references')) {
+        refAttempts += 1;
+        if (refAttempts === 1) return jsonResp({ error: '参考图过大' }, 413);
+      }
+      return jsonResp({ ok: true });
+    },
+    onRefreshWork: async (chat) => chat.render({
+      work: { id: 'w-auto-1', title: '未命名主题', materials: '', composer_draft: '' },
+      messages: [], references: [],
+    }),
+  }, async ({ chat, els, calls, notices, counts }) => {
+    chat.render(null);
+    els.workRefFile.value = 'C:\\fakepath\\role.png';
+    els.workRefFile.files = [{ name: 'role.png' }];
+    await els.workRefFile.trigger('change');
+
+    await els.uploadWorkRefBtn.trigger('click');
+    assert.equal(counts().ensureCount, 1);
+    assert.equal(counts().refreshWorkCount, 1, 'failed empty-state upload after ensureWork must refresh work');
+    assert.equal(els.workRefFile.files.length, 1, 'selected file must be preserved on upload failure');
+    assert.ok(notices.some((n) => n.kind === 'error' && n.msg.includes('参考图过大')));
+
+    await els.uploadWorkRefBtn.trigger('click');
+    assert.equal(counts().ensureCount, 1, 'retry upload must reuse workId');
+    assert.equal(calls.filter((c) => c.url === '/api/works/w-auto-1/references').length, 2);
+    assert.equal(els.workRefFile.value, '');
+    assert.equal(els.workRefFile.files.length, 0);
+  });
+
+  // 4. Empty-state generateStoryboard when PUT /materials fails: aborts generate, refreshes work, preserves inputs, retry reuses workId
+  let sbMatAttempts = 0;
+  await withChatHarness({
+    onFetch: async (method, url, body) => {
+      if (method === 'PUT' && url.endsWith('/materials')) {
+        sbMatAttempts += 1;
+        if (sbMatAttempts === 1) return jsonResp({ error: '材料写入超时' }, 500);
+        return jsonResp({ id: 'w-auto-1', materials: body.text.trim() });
+      }
+      return jsonResp({ ok: true });
+    },
+    onRefreshWork: async (chat) => chat.render({
+      work: { id: 'w-auto-1', title: '未命名主题', materials: '', composer_draft: '' },
+      messages: [],
+    }),
+  }, async ({ chat, els, calls, notices, counts }) => {
+    chat.render(null);
+    els.composerInput.value = '按 3 页拆解';
+    await els.composerInput.trigger('input');
+    els.materialsInput.value = '核心术语：幂等性';
+    await els.materialsInput.trigger('input');
+
+    await els.generateStoryboardBtn.trigger('click');
+    assert.equal(counts().ensureCount, 1);
+    assert.equal(counts().refreshWorkCount, 1);
+    assert.equal(calls.some((c) => c.url.endsWith('/storyboard/generate')), false, 'must abort generate when PUT /materials fails');
+    assert.equal(els.composerInput.value, '按 3 页拆解');
+    assert.equal(els.materialsInput.value, '核心术语：幂等性');
+    assert.ok(notices.some((n) => n.kind === 'error' && n.msg.includes('材料写入超时')));
+
+    await els.generateStoryboardBtn.trigger('click');
+    assert.equal(counts().ensureCount, 1, 'retry generate must reuse workId');
+    assert.deepEqual(calls.map((c) => `${c.method} ${c.url}`), [
+      'PUT /api/works/w-auto-1/materials',
+      'PUT /api/works/w-auto-1/materials',
+      'POST /api/works/w-auto-1/storyboard/generate',
+      'PUT /api/works/w-auto-1/draft',
+    ]);
+    assert.equal(counts().storyboardReadyCount, 1);
+  });
+});
+
+function buildModuleDataUrl(filename, cache, salt) {
+  if (cache.has(filename)) return cache.get(filename);
+  let src = fs.readFileSync(path.join(JS_DIR, filename), 'utf8');
+  src = src.replace(/(\bfrom\s+)(['"])\.\/([^'"]+\.js)\2/g, (_m, pre, _q, dep) => `${pre}${JSON.stringify(buildModuleDataUrl(dep, cache, salt))}`);
+  const url = `data:text/javascript;base64,${Buffer.from(`${src}\n// ${salt}\n`, 'utf8').toString('base64')}`;
+  cache.set(filename, url);
+  return url;
+}
+
+test('app.js + chat.js runtime integration ignores stale in-flight GET /api/library resolving after ensureWork()', async () => {
+  class AppEl {
+    constructor(nodeType, tagOrText) {
+      this.nodeType = nodeType;
+      this.tag = nodeType === 1 ? tagOrText.toLowerCase() : null;
+      this.data = nodeType === 3 ? String(tagOrText) : null;
+      this.className = '';
+      this.dataset = {};
+      this.attrs = {};
+      this.style = {};
+      this.childNodes = [];
+      this.parentNode = null;
+      this.listeners = {};
+      this._value = '';
+      this.checked = false;
+      this.disabled = false;
+      this.hidden = false;
+      this.open = false;
+      this.files = [];
+      this.scrollTop = 0;
+      this.scrollHeight = 120;
+    }
+    get value() { return this._value; }
+    set value(v) { this._value = String(v); if (this._value === '') this.files = []; }
+    get parentElement() { return this.parentNode; }
+    get firstChild() { return this.childNodes[0] || null; }
+    get firstElementChild() { return this.childNodes.find((c) => c.nodeType === 1) || null; }
+    append(...nodes) {
+      for (const raw of nodes) {
+        const n = typeof raw === 'string' ? new AppEl(3, raw) : raw;
+        if (n.nodeType === 11) {
+          while (n.childNodes.length) this.appendChild(n.childNodes.shift());
+        } else {
+          this.appendChild(n);
+        }
+      }
+    }
+    appendChild(child) {
+      if (child.nodeType === 11) {
+        while (child.childNodes.length) this.appendChild(child.childNodes.shift());
+        return child;
+      }
+      if (child.parentNode) child.parentNode.removeChild(child);
+      child.parentNode = this;
+      this.childNodes.push(child);
+      return child;
+    }
+    removeChild(child) {
+      const idx = this.childNodes.indexOf(child);
+      if (idx !== -1) { this.childNodes.splice(idx, 1); child.parentNode = null; }
+      return child;
+    }
+    remove() { if (this.parentNode) this.parentNode.removeChild(this); }
+    contains(target) {
+      if (target === this) return true;
+      return this.childNodes.some((c) => c === target || (c.nodeType === 1 && c.contains(target)));
+    }
+    querySelector(sel) {
+      if (!sel.startsWith('.')) return null;
+      const cls = sel.slice(1);
+      for (const c of this.childNodes) {
+        if (c.nodeType !== 1) continue;
+        if (c.className.split(/\s+/).includes(cls)) return c;
+        const found = c.querySelector(sel);
+        if (found) return found;
+      }
+      return null;
+    }
+    querySelectorAll(tag) { return findElements(this, tag); }
+    setAttribute(k, v) { this.attrs[k] = String(v); }
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+    removeAttribute(k) { delete this.attrs[k]; }
+    addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
+    removeEventListener(type, fn) { this.listeners[type] = (this.listeners[type] || []).filter((f) => f !== fn); }
+    async trigger(type, ev = {}) {
+      for (const fn of this.listeners[type] || []) await fn({ target: this, preventDefault() {}, stopPropagation() {}, ...ev });
+    }
+    showModal() { this.open = true; }
+    close() { this.open = false; }
+    focus() { doc.activeElement = this; }
+    get textContent() {
+      return this.nodeType === 3 ? this.data : this.childNodes.map((c) => c.textContent).join('');
+    }
+    set textContent(v) {
+      this.childNodes = v === '' ? [] : [new AppEl(3, String(v))];
+    }
+  }
+
+  const byId = new Map();
+  const getEl = (id) => {
+    if (!byId.has(id)) byId.set(id, new AppEl(1, id.endsWith('Btn') ? 'button' : 'div'));
+    return byId.get(id);
+  };
+  getEl('workRefMode').value = 'appearance';
+  getEl('workTitle').textContent = '漫画工作台';
+  const bodyEl = new AppEl(1, 'body');
+  const doc = {
+    body: bodyEl,
+    activeElement: null,
+    getElementById: getEl,
+    addEventListener() {},
+    createDocumentFragment: () => new AppEl(11, '#fragment'),
+    createElement: (tag) => { const n = new AppEl(1, tag); n.ownerDocument = doc; return n; },
+    createTextNode: (text) => new AppEl(3, text),
+  };
+
+  const store = new Map();
+  const mockSession = {
+    getItem: (k) => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => { store.set(k, String(v)); },
+    removeItem: (k) => { store.delete(k); },
+  };
+  const sseChunks = [];
+  let sseWaiter = null;
+  let sseClosed = false;
+  const pushSse = (text) => {
+    const bytes = new TextEncoder().encode(text);
+    if (sseWaiter) { const w = sseWaiter; sseWaiter = null; w.resolve({ value: bytes, done: false }); }
+    else sseChunks.push(bytes);
+  };
+  const closeSse = () => {
+    sseClosed = true;
+    if (sseWaiter) {
+      const w = sseWaiter; sseWaiter = null;
+      const err = new Error('aborted'); err.name = 'AbortError';
+      w.reject(err);
+    }
+  };
+
+  const staleLibStarted = deferred();
+  const staleLibGate = deferred();
+  const msgStarted = deferred();
+  const msgGate = deferred();
+  let libFetchCount = 0;
+  let currentWork = null;
+  let currentMessages = [];
+
+  const prev = {
+    document: globalThis.document,
+    window: globalThis.window,
+    location: globalThis.location,
+    history: globalThis.history,
+    sessionStorage: globalThis.sessionStorage,
+    fetch: globalThis.fetch,
+  };
+  globalThis.document = doc;
+  globalThis.window = { matchMedia: () => ({ matches: false, addEventListener() {} }), innerWidth: 1280, innerHeight: 800 };
+  globalThis.location = { hash: '', pathname: '/', search: '' };
+  globalThis.history = { replaceState() {} };
+  globalThis.sessionStorage = mockSession;
+  globalThis.fetch = async (url, opts = {}) => {
+    const method = opts.method || 'GET';
+    const body = opts.body ? JSON.parse(opts.body) : null;
+    if (url === '/api/events') {
+      if (sseClosed) { const err = new Error('aborted'); err.name = 'AbortError'; throw err; }
+      return {
+        ok: true, status: 200, headers: { get: () => 'text/event-stream' },
+        body: {
+          getReader: () => ({
+            read: () => {
+              if (sseChunks.length) return Promise.resolve({ value: sseChunks.shift(), done: false });
+              if (sseClosed) { const err = new Error('aborted'); err.name = 'AbortError'; return Promise.reject(err); }
+              return new Promise((resolve, reject) => { sseWaiter = { resolve, reject }; });
+            },
+          }),
+        },
+      };
+    }
+    if (url === '/api/connection') return jsonResp({ ready: true });
+    if (url === '/api/library') {
+      libFetchCount += 1;
+      if (libFetchCount === 1) return jsonResp({ projects: [], standalone_works: [], trash_count: 0 });
+      if (libFetchCount === 2) {
+        staleLibStarted.resolve();
+        await staleLibGate.promise;
+        return jsonResp({ projects: [], standalone_works: [], trash_count: 0 });
+      }
+      return jsonResp({ projects: [], standalone_works: currentWork ? [currentWork] : [], trash_count: 0 });
+    }
+    if (method === 'POST' && url === '/api/works') {
+      currentWork = { id: 'w-race-1', title: '未命名主题', project_id: null, materials: '', composer_draft: '' };
+      return jsonResp(currentWork);
+    }
+    if (method === 'PUT' && url === '/api/works/w-race-1/materials') {
+      currentWork = { ...currentWork, materials: body.text.trim() };
+      return jsonResp(currentWork);
+    }
+    if (method === 'POST' && url === '/api/works/w-race-1/messages') {
+      msgStarted.resolve();
+      await msgGate.promise;
+      currentWork = { ...currentWork, title: '竞态保护成功' };
+      currentMessages = [
+        { role: 'user', content: body.text },
+        { role: 'assistant', content: '已收到，旧库响应没有覆盖新建主题。' },
+      ];
+      return jsonResp({ title: currentWork.title });
+    }
+    if (method === 'GET' && url === '/api/works/w-race-1') {
+      return jsonResp({
+        work: currentWork, project: null, messages: currentMessages,
+        storyboard: null, pages: [], references: [], publication: null, active_job: null, pending_interactions: [],
+      });
+    }
+    if (method === 'POST' && url === '/api/shutdown') return jsonResp({ ok: true });
+    return jsonResp({ ok: true });
+  };
+
+  try {
+    await import(buildModuleDataUrl('app.js', new Map(), `race-${Date.now()}`));
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(getEl('workTitle').textContent, '漫画工作台');
+    assert.equal(getEl('sendDiscussBtn').disabled, true);
+
+    // 1. Trigger a stale in-flight GET /api/library BEFORE user starts auto-create
+    pushSse('event: library.updated\ndata: {}\n\n');
+    await staleLibStarted.promise;
+
+    // 2. While stale GET /api/library is still in flight, user enters materials + message and clicks Send
+    getEl('materialsInput').value = '参考材料Z\n';
+    await getEl('materialsInput').trigger('input');
+    getEl('composerInput').value = '验证旧库响应不会回滚新建主题';
+    await getEl('composerInput').trigger('input');
+    const sendPromise = getEl('sendDiscussBtn').trigger('click');
+    await msgStarted.promise;
+
+    assert.equal(mockSession.getItem('cw_active_work'), 'w-race-1');
+    assert.equal(getEl('workTitle').textContent, '未命名主题');
+    assert.ok(getEl('libraryNav').textContent.includes('未命名主题'));
+    assert.equal(findElements(getEl('messages')).filter((n) => n.className.includes('user')).length, 1);
+
+    // 3. Stale GET /api/library now resolves with EMPTY standalone_works -> MUST be ignored via libSeq!
+    staleLibGate.resolve();
+    await new Promise((r) => setTimeout(r, 20));
+
+    assert.equal(mockSession.getItem('cw_active_work'), 'w-race-1');
+    assert.equal(getEl('workTitle').textContent, '未命名主题', 'stale GET /api/library must not roll back workTitle');
+    assert.ok(getEl('libraryNav').textContent.includes('未命名主题'), 'stale GET /api/library must not wipe sidebar');
+    assert.equal(getEl('materialsInput').value, '参考材料Z');
+    assert.equal(getEl('materialsStatus').textContent, '已保存');
+    assert.equal(
+      findElements(getEl('messages')).filter((n) => n.className.includes('user')).length, 1,
+      'stale GET /api/library must not clear optimistic user bubble',
+    );
+
+    // 4. Finish POST /messages and allow scheduled refreshLibrary timer (150ms) to settle cleanly
+    msgGate.resolve();
+    await sendPromise;
+    await new Promise((r) => setTimeout(r, 180));
+
+    assert.equal(getEl('workTitle').textContent, '竞态保护成功');
+    assert.equal(findElements(getEl('messages')).filter((n) => n.className.includes('user')).length, 1);
+    assert.equal(findElements(getEl('messages')).filter((n) => n.className.includes('assistant')).length, 1);
+  } finally {
+    closeSse();
+    await new Promise((r) => setTimeout(r, 10));
+    Object.assign(globalThis, prev);
   }
 });

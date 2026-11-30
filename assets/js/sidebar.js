@@ -100,7 +100,7 @@ export function createSidebar(cb) {
     }
     nav.append(el('div', { className: 'shelf-section-label', text: '独立主题' }));
     if (!library.standalone_works.length) {
-      nav.append(el('p', { className: 'hint', text: library.projects.length ? '暂无独立主题' : '点击上方「+ 新主题」开始创作。' }));
+      nav.append(el('p', { className: 'hint', text: library.projects.length ? '暂无独立主题' : '点击上方「+ 新主题」，或直接在右侧输入开始创作。' }));
     } else {
       library.standalone_works.forEach((w) => nav.append(workRow(w)));
     }

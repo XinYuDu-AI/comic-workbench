@@ -15,13 +15,8 @@ const TABS = {
 };
 
 let library = { projects: [], standalone_works: [], trash_count: 0 };
-let activeWorkId = null;
-let workDetail = null;
-let sse = null;
-let noticeTimer = null;
-let refreshWorkTimer = null;
-let refreshLibTimer = null;
-let isShutdown = false;
+let activeWorkId = null, workDetail = null, sse = null, isShutdown = false;
+let noticeTimer = null, refreshWorkTimer = null, refreshLibTimer = null, libSeq = 0;
 
 function allWorks(lib) {
   return [...(lib.projects || []).flatMap((p) => p.works || []), ...(lib.standalone_works || [])];
@@ -137,6 +132,7 @@ const sidebar = createSidebar({
 
 const chat = createChat({
   onNotify: notify,
+  onEnsureWork: () => ensureWork(),
   onRefreshWork: () => refreshWork(),
   onRefreshLibrary: () => refreshLibrary(),
   onStoryboardReady: async () => { storyboard.resetDirty(); await refreshWork(); switchTab('storyboard', true); },
@@ -181,8 +177,11 @@ async function refreshConnection() {
 
 async function refreshLibrary() {
   if (isShutdown) return;
+  const seq = ++libSeq;
   try {
-    library = await api('GET', '/api/library');
+    const nextLib = await api('GET', '/api/library');
+    if (seq !== libSeq) return;
+    library = nextLib;
     const works = allWorks(library);
     if (activeWorkId && !works.some((w) => w.id === activeWorkId)) {
       activeWorkId = works[0]?.id || null;
@@ -192,7 +191,7 @@ async function refreshLibrary() {
     sidebar.render(library, activeWorkId);
     if (activeWorkId && !workDetail) await refreshWork();
     else if (!activeWorkId) renderWorkViews();
-  } catch (err) { notify(err.message, 'error'); }
+  } catch (err) { if (seq === libSeq) notify(err.message, 'error'); }
 }
 
 async function refreshWork() {
@@ -218,6 +217,17 @@ async function selectWork(id) {
   sidebar.render(library, activeWorkId);
   if ($('shelfDrawer').open) $('shelfDrawer').close();
   await refreshWork();
+}
+
+async function ensureWork() {
+  if (activeWorkId) return activeWorkId;
+  const created = await api('POST', '/api/works', { title: '未命名主题', project_id: null });
+  libSeq += 1; activeWorkId = created.id; workDetail = null; notify('');
+  try { sessionStorage.setItem('cw_active_work', created.id); } catch { /* ignore */ }
+  if (!$('workTitle').textContent || $('workTitle').textContent === '漫画工作台') $('workTitle').textContent = created.title || '未命名主题';
+  library = { ...library, standalone_works: [created, ...(library.standalone_works || []).filter((w) => w.id !== created.id)] };
+  sidebar.render(library, activeWorkId); scheduleLibRefresh();
+  return created.id;
 }
 
 async function createWork(projectId = null) {
