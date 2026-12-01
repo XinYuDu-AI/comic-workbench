@@ -497,6 +497,20 @@ test('gallery.js formats structured and legacy issues into plain Chinese with ma
   assert.equal(spk.tag, '说话人有误');
   assert.equal(spk.text, '第 4 格 · 对白 1：画面像「老王：你好」，原稿为「小林：你好」');
 
+  const pmStruct = formatIssue({ id: 'text-panel-p4_s1', kind: 'panel_mismatch', severity: 'major', location: '第 4 格 · 屏幕文字', observed: '在第 6 格读到「测试助手」', expected: '应在第 4 格显示「测试助手」' });
+  assert.equal(pmStruct.kind, 'panel_mismatch');
+  assert.equal(pmStruct.severity, 'major');
+  assert.equal(pmStruct.tag, '位置偏差');
+  assert.equal(pmStruct.tagCls, 'warn');
+  assert.equal(pmStruct.text, '第 4 格 · 屏幕文字：在第 6 格读到「测试助手」，应在第 4 格显示「测试助手」');
+
+  const pmLegacy = formatIssue({ id: 'text-panel-diag', location: 'panel_1.diagram_1_1', observed: '在第 2 格读到「12」', expected: '应在第 1 格显示「12」' });
+  assert.equal(pmLegacy.kind, 'panel_mismatch');
+  assert.equal(pmLegacy.severity, 'major');
+  assert.equal(pmLegacy.tag, '位置偏差');
+  assert.equal(pmLegacy.tagCls, 'warn');
+  assert.equal(pmLegacy.text, '第 1 格 · 示意图：在第 2 格读到「12」，应在第 1 格显示「12」');
+
   const rev = formatIssue({ id: 'comp-1', requirement: 'composition', location: '第 2 格', observed: '气泡遮脸', expected: '移开气泡' });
   assert.equal(rev.severity, 'major');
   assert.equal(rev.tag, '画面可读');

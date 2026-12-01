@@ -28,7 +28,7 @@ const isSymbolOnly = (s) => { const t = String(s || '').trim(); return t.length 
 
 const ID_PREFIX_KIND = [
   ['text-missing-', 'missing'], ['text-extra-', 'extra'], ['text-uncertain-match-', 'uncertain_match'],
-  ['text-decorative-', 'decorative_symbol'], ['text-speaker-', 'speaker'], ['text-status-', 'status'], ['text-order-', 'order'],
+  ['text-decorative-', 'decorative_symbol'], ['text-speaker-', 'speaker'], ['text-status-', 'status'], ['text-order-', 'order'], ['text-panel-', 'panel_mismatch'],
 ];
 
 function inferIssueKind(iss) {
@@ -54,6 +54,7 @@ export function formatIssue(iss) {
     case 'speaker': return { kind, severity, tag: '说话人有误', tagCls: 'warn', text: `${loc}：画面像「${obs}」，原稿为「${exp}」` };
     case 'status': return { kind, severity, tag: '状态词有误', tagCls: 'warn', text: `${loc}：画面读到「${obs}」，原稿为「${exp}」` };
     case 'order': return { kind, severity, tag: '顺序有误', tagCls: 'warn', text: `${loc}：${obs}` };
+    case 'panel_mismatch': return { kind, severity, tag: '位置偏差', tagCls: 'warn', text: `${loc}：${obs}，${exp}` };
     case 'extra': return { kind, severity, tag: '多出文字', tagCls: 'warn', text: `${loc}：画面多出「${obs}」（原稿未写）` };
     case 'uncertain_text': return { kind, severity, tag: '字迹不清', tagCls: 'danger', text: `${loc}：画面疑似有「${obs}」，建议目视核对` };
     case 'uncertain_match': return { kind, severity, tag: '目视确认', tagCls: '', text: `${loc}：读出「${obs}」与原稿一致，字形或标点建议目视确认` };

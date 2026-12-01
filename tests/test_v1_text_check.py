@@ -450,12 +450,253 @@ class ComparePageTextRegressionTests(unittest.TestCase):
         self.assertEqual(res_tw['decision'], 'differ')
         self.assertEqual([(i['kind'], i['location']) for i in res_tw['issues']], [('difference', '第 4 格 · 对白 1')])
 
+    def test_monotonic_shifted_panel_and_space_wrap_pass_home_server_scenario(self):
+        # Exact 3/6 home-server scenario: panels 1-3 normal, panel 3 drawn as 3 sub-panels
+        # so all 4 items of panel 4 are numbered panel=6, including space-wrapped screen text.
+        reqs = [
+            {'id': 'title', 'kind': 'prose', 'text': '把测试托付给家用小主机', 'source': 'title', 'speaker': '', 'panel': 0, 'role': 'title', 'line': 0},
+            {'id': 'pm', 'kind': 'data', 'text': '3/6', 'source': 'page_mark', 'speaker': '', 'panel': 0, 'role': 'page_mark', 'line': 0},
+            {'id': 'p1_d1', 'kind': 'prose', 'text': '先把旧电脑接上电。', 'source': 'panel_1.dialogue_1', 'speaker': '小林', 'panel': 1, 'role': 'dialogue', 'line': 1},
+            {'id': 'p2_d1', 'kind': 'prose', 'text': '定时任务每十分钟巡检一次。', 'source': 'panel_2.dialogue_1', 'speaker': '小林', 'panel': 2, 'role': 'dialogue', 'line': 1},
+            {'id': 'p3_s1', 'kind': 'screen', 'text': '检测到新提交，开始运行测试', 'source': 'panel_3.screen_text', 'speaker': '', 'panel': 3, 'role': 'screen', 'line': 0},
+            {'id': 'p4_iface', 'kind': 'screen', 'text': '测试助手', 'source': 'panel_4.interface_label', 'speaker': '', 'panel': 4, 'role': 'interface', 'line': 0},
+            {'id': 'p4_s1', 'kind': 'screen', 'text': '登录测试失败：预期状态码 200，实际为 500。', 'source': 'panel_4.screen_text.row1', 'speaker': '', 'panel': 4, 'role': 'screen', 'line': 0},
+            {'id': 'p4_s2', 'kind': 'screen', 'text': '已定位到 auth.py 第 42 行', 'source': 'panel_4.screen_text.row2', 'speaker': '', 'panel': 4, 'role': 'screen', 'line': 0},
+            {'id': 'p4_d1', 'kind': 'prose', 'text': '这样合上电脑也能第一时间收到提醒！', 'source': 'panel_4.dialogue_1', 'speaker': '小林', 'panel': 4, 'role': 'dialogue', 'line': 1},
+        ]
+        # Case A: panel 6 screen text split across two consecutive empty-object_id blocks at the space
+        obs_split = [
+            {'id': 'b1', 'text': '把测试托付给家用小主机', 'order': 1, 'readable': 'readable', 'speaker': '', 'object_id': 't1', 'panel': 0, 'region': 'title'},
+            {'id': 'b2', 'text': '3/6', 'order': 2, 'readable': 'readable', 'speaker': '', 'object_id': 'pm', 'panel': 0, 'region': 'page_mark'},
+            {'id': 'b3', 'text': '先把旧电脑接上电。', 'order': 3, 'readable': 'readable', 'speaker': '小林', 'object_id': 'd1', 'panel': 1, 'region': 'dialogue'},
+            {'id': 'b4', 'text': '定时任务每十分钟巡检一次。', 'order': 4, 'readable': 'readable', 'speaker': '小林', 'object_id': 'd2', 'panel': 2, 'region': 'dialogue'},
+            {'id': 'b5', 'text': '检测到新提交，开始运行测试', 'order': 5, 'readable': 'readable', 'speaker': '', 'object_id': 's3', 'panel': 3, 'region': 'screen'},
+            {'id': 'b6', 'text': '测试助手', 'order': 6, 'readable': 'readable', 'speaker': '', 'object_id': '', 'panel': 6, 'region': 'interface'},
+            {'id': 'b7', 'text': '登录测试失败：预期状态码', 'order': 7, 'readable': 'readable', 'speaker': '', 'object_id': '', 'panel': 6, 'region': 'screen'},
+            {'id': 'b8', 'text': '200，实际为 500。', 'order': 8, 'readable': 'readable', 'speaker': '', 'object_id': '', 'panel': 6, 'region': 'screen'},
+            {'id': 'b9', 'text': '已定位到 auth.py 第 42 行', 'order': 9, 'readable': 'readable', 'speaker': '', 'object_id': '', 'panel': 6, 'region': 'screen'},
+            {'id': 'b10', 'text': '这样合上电脑也能第一时间收到提醒！', 'order': 10, 'readable': 'readable', 'speaker': '小林', 'object_id': 'd4', 'panel': 6, 'region': 'dialogue'},
+        ]
+        res_split = text_check.compare_page_text(reqs, obs_split)
+        self.assertEqual(res_split['decision'], 'pass')
+        self.assertEqual(res_split['issues'], [])
+        self.assertEqual(len(res_split['matches']), len(reqs))
+
+        # Case B: single multiline screen block with newline at the space
+        obs_multiline = obs_split[:6] + [
+            {'id': 'b7m', 'text': '登录测试失败：预期状态码\n200，实际为 500。', 'order': 7, 'readable': 'readable', 'speaker': '', 'object_id': '', 'panel': 6, 'region': 'screen'},
+        ] + obs_split[8:]
+        res_multi = text_check.compare_page_text(reqs, obs_multiline)
+        self.assertEqual(res_multi['decision'], 'pass')
+        self.assertEqual(res_multi['issues'], [])
+        self.assertEqual(len(res_multi['matches']), len(reqs))
+
+    def test_shifted_panel_with_single_typo_reports_only_difference(self):
+        reqs = [
+            {'id': 'p1_d1', 'kind': 'prose', 'text': '先把旧电脑接上电。', 'source': 'panel_1.dialogue_1', 'speaker': '小林', 'panel': 1, 'role': 'dialogue', 'line': 1},
+            {'id': 'p2_d1', 'kind': 'prose', 'text': '定时任务每十分钟巡检一次。', 'source': 'panel_2.dialogue_1', 'speaker': '小林', 'panel': 2, 'role': 'dialogue', 'line': 1},
+            {'id': 'p4_iface', 'kind': 'screen', 'text': '测试助手', 'source': 'panel_4.interface_label', 'speaker': '', 'panel': 4, 'role': 'interface', 'line': 0},
+            {'id': 'p4_d1', 'kind': 'prose', 'text': '这样合上电脑也能第一时间收到提醒！', 'source': 'panel_4.dialogue_1', 'speaker': '小林', 'panel': 4, 'role': 'dialogue', 'line': 1},
+        ]
+        obs = [
+            {'id': 'b1', 'text': '先把旧电脑接上电。', 'order': 1, 'readable': 'readable', 'speaker': '小林', 'object_id': 'd1', 'panel': 1, 'region': 'dialogue'},
+            {'id': 'b2', 'text': '定时任务每十分钟巡检一次。', 'order': 2, 'readable': 'readable', 'speaker': '小林', 'object_id': 'd2', 'panel': 2, 'region': 'dialogue'},
+            {'id': 'b3', 'text': '测试助手', 'order': 3, 'readable': 'readable', 'speaker': '', 'object_id': 'i4', 'panel': 6, 'region': 'interface'},
+            {'id': 'b4', 'text': '这样合上电脑也能第一时间收到提型！', 'order': 4, 'readable': 'readable', 'speaker': '小林', 'object_id': 'd4', 'panel': 6, 'region': 'dialogue'},
+        ]
+        res = text_check.compare_page_text(reqs, obs)
+        self.assertEqual(res['decision'], 'differ')
+        self.assertEqual(len(res['issues']), 1)
+        self.assertEqual(res['issues'][0]['kind'], 'difference')
+        self.assertEqual(res['issues'][0]['id'], 'text-difference-p4_d1')
+        self.assertEqual(res['issues'][0]['location'], '第 4 格 · 对白 1')
+        self.assertFalse(any(i['kind'] in ('missing', 'extra') for i in res['issues']))
+
+    def test_true_cross_panel_misplacement_emits_single_panel_mismatch_without_missing_or_extra(self):
+        # 1. Single-panel split (same shape as wrong_panel): one item stayed in panel 1, another moved to panel 2
+        reqs_split = [
+            {'id': 'diag', 'kind': 'data', 'text': '12', 'source': 'panel_1.diagram_1_1', 'speaker': '', 'panel': 1, 'role': 'diagram', 'line': 1},
+            {'id': 'iface', 'kind': 'screen', 'text': '按钮', 'source': 'panel_1.interface_label', 'speaker': '', 'panel': 1, 'role': 'interface', 'line': 0},
+        ]
+        obs_split = [
+            {'id': 'b1', 'text': '12', 'order': 1, 'readable': 'readable', 'speaker': '', 'object_id': '', 'panel': 2, 'region': 'screen'},
+            {'id': 'b2', 'text': '按钮', 'order': 2, 'readable': 'readable', 'speaker': '', 'object_id': '', 'panel': 1, 'region': 'interface'},
+        ]
+        res_split = text_check.compare_page_text(reqs_split, obs_split)
+        self.assertEqual(res_split['decision'], 'differ')
+        self.assertEqual(len(res_split['issues']), 1)
+        iss = res_split['issues'][0]
+        self.assertEqual(iss['kind'], 'panel_mismatch')
+        self.assertEqual(iss['id'], 'text-panel-diag')
+        self.assertEqual(iss['location'], '第 1 格 · 示意图')
+        self.assertEqual(iss['observed'], '在第 2 格读到「12」')
+        self.assertEqual(iss['expected'], '应在第 1 格显示「12」')
+        self.assertFalse(any(i['kind'] in ('missing', 'extra') for i in res_split['issues']))
+
+        # 2. Two panels swapped (panel 1 <-> panel 2): both report panel_mismatch, zero missing/extra
+        reqs_swap = [
+            {'id': 'p1_d1', 'kind': 'prose', 'text': '第一格台词。', 'source': 'panel_1.dialogue_1', 'speaker': '小林', 'panel': 1, 'role': 'dialogue', 'line': 1},
+            {'id': 'p2_d1', 'kind': 'prose', 'text': '第二格台词。', 'source': 'panel_2.dialogue_1', 'speaker': '小林', 'panel': 2, 'role': 'dialogue', 'line': 1},
+        ]
+        obs_swap = [
+            {'id': 'b1', 'text': '第二格台词。', 'order': 1, 'readable': 'readable', 'speaker': '小林', 'object_id': 'o1', 'panel': 1, 'region': 'dialogue'},
+            {'id': 'b2', 'text': '第一格台词。', 'order': 2, 'readable': 'readable', 'speaker': '小林', 'object_id': 'o2', 'panel': 2, 'region': 'dialogue'},
+        ]
+        res_swap = text_check.compare_page_text(reqs_swap, obs_swap)
+        self.assertEqual(res_swap['decision'], 'differ')
+        self.assertEqual([i['kind'] for i in res_swap['issues']], ['panel_mismatch', 'panel_mismatch'])
+        self.assertTrue(all(i['id'].startswith('text-panel-') for i in res_swap['issues']))
+        self.assertFalse(any(i['kind'] in ('missing', 'extra') for i in res_swap['issues']))
+
+        # 3. Cross-panel collision into an already occupied panel (panel 2 text misplaced into panel 1)
+        obs_collide = [
+            {'id': 'b1', 'text': '第一格台词。', 'order': 1, 'readable': 'readable', 'speaker': '小林', 'object_id': 'o1', 'panel': 1, 'region': 'dialogue'},
+            {'id': 'b2', 'text': '第二格台词。', 'order': 2, 'readable': 'readable', 'speaker': '小林', 'object_id': 'o2', 'panel': 1, 'region': 'dialogue'},
+        ]
+        res_collide = text_check.compare_page_text(reqs_swap, obs_collide)
+        self.assertEqual(res_collide['decision'], 'differ')
+        self.assertEqual(len(res_collide['issues']), 1)
+        self.assertEqual(res_collide['issues'][0]['kind'], 'panel_mismatch')
+        self.assertEqual(res_collide['issues'][0]['id'], 'text-panel-p2_d1')
+        self.assertFalse(any(i['kind'] in ('missing', 'extra') for i in res_collide['issues']))
+
+    def test_extra_text_does_not_borrow_previous_panel_location(self):
+        reqs = [
+            {'id': 'p3_s1', 'kind': 'screen', 'text': '运行中', 'source': 'panel_3.screen_text', 'speaker': '', 'panel': 3, 'role': 'screen', 'line': 0},
+        ]
+        obs = [
+            {'id': 'b1', 'text': '运行中', 'order': 1, 'readable': 'readable', 'speaker': '', 'object_id': 's3', 'panel': 3, 'region': 'screen'},
+            {'id': 'b2', 'text': '未知弹窗', 'order': 2, 'readable': 'readable', 'speaker': '', 'object_id': 's6', 'panel': 6, 'region': 'screen'},
+        ]
+        res = text_check.compare_page_text(reqs, obs)
+        self.assertEqual(res['decision'], 'differ')
+        self.assertEqual(len(res['issues']), 1)
+        self.assertEqual(res['issues'][0]['kind'], 'extra')
+        self.assertEqual(res['issues'][0]['location'], '第 6 格 · 屏幕文字')
+        self.assertNotIn('第 3 格', res['issues'][0]['location'])
+
+    def test_missing_duplicate_label_in_earlier_panel_does_not_poison_shifted_panel(self):
+        # Panels 1-3 normal except panel 2 is missing duplicate label '测试助手';
+        # panel 4 is cleanly shifted to panel 6 with both '测试助手' and '格四。'.
+        reqs = [
+            {'id': 'p1_d1', 'kind': 'prose', 'text': '格一。', 'source': 'panel_1.dialogue_1', 'speaker': '小林', 'panel': 1, 'role': 'dialogue', 'line': 1},
+            {'id': 'p2_iface', 'kind': 'screen', 'text': '测试助手', 'source': 'panel_2.interface_label', 'speaker': '', 'panel': 2, 'role': 'interface', 'line': 0},
+            {'id': 'p2_d1', 'kind': 'prose', 'text': '格二。', 'source': 'panel_2.dialogue_1', 'speaker': '小林', 'panel': 2, 'role': 'dialogue', 'line': 1},
+            {'id': 'p3_d1', 'kind': 'prose', 'text': '格三。', 'source': 'panel_3.dialogue_1', 'speaker': '小林', 'panel': 3, 'role': 'dialogue', 'line': 1},
+            {'id': 'p4_iface', 'kind': 'screen', 'text': '测试助手', 'source': 'panel_4.interface_label', 'speaker': '', 'panel': 4, 'role': 'interface', 'line': 0},
+            {'id': 'p4_d1', 'kind': 'prose', 'text': '格四。', 'source': 'panel_4.dialogue_1', 'speaker': '小林', 'panel': 4, 'role': 'dialogue', 'line': 1},
+        ]
+        obs = [
+            {'id': 'b1', 'text': '格一。', 'order': 1, 'readable': 'readable', 'speaker': '小林', 'object_id': 'd1', 'panel': 1, 'region': 'dialogue'},
+            {'id': 'b2', 'text': '格二。', 'order': 2, 'readable': 'readable', 'speaker': '小林', 'object_id': 'd2', 'panel': 2, 'region': 'dialogue'},
+            {'id': 'b3', 'text': '格三。', 'order': 3, 'readable': 'readable', 'speaker': '小林', 'object_id': 'd3', 'panel': 3, 'region': 'dialogue'},
+            {'id': 'b4', 'text': '测试助手', 'order': 4, 'readable': 'readable', 'speaker': '', 'object_id': 'i4', 'panel': 6, 'region': 'interface'},
+            {'id': 'b5', 'text': '格四。', 'order': 5, 'readable': 'readable', 'speaker': '小林', 'object_id': 'd4', 'panel': 6, 'region': 'dialogue'},
+        ]
+        res = text_check.compare_page_text(reqs, obs)
+        self.assertEqual(res['decision'], 'differ')
+        self.assertEqual([(i['id'], i['kind']) for i in res['issues']], [('text-missing-p2_iface', 'missing')])
+        matched_reqs = {m['requirement'] for m in res['matches']}
+        self.assertTrue({'p4_iface', 'p4_d1'}.issubset(matched_reqs))
+
+    def test_fuzzy_anchored_panel_catches_collision_split_and_unanchored_rollback(self):
+        # Case A: typo anchors panel 1 + panel 2 text collided into panel 1 -> difference + panel_mismatch
+        reqs_a = [
+            {'id': 'p1_d1', 'kind': 'prose', 'text': '第一格的完整台词。', 'source': 'panel_1.dialogue_1', 'speaker': '小林', 'panel': 1, 'role': 'dialogue', 'line': 1},
+            {'id': 'p2_d1', 'kind': 'prose', 'text': '第二格的完整台词。', 'source': 'panel_2.dialogue_1', 'speaker': '小林', 'panel': 2, 'role': 'dialogue', 'line': 1},
+        ]
+        obs_a = [
+            {'id': 'b1', 'text': '第一格的完整台词错。', 'order': 1, 'readable': 'readable', 'speaker': '小林', 'object_id': 'o1', 'panel': 1, 'region': 'dialogue'},
+            {'id': 'b2', 'text': '第二格的完整台词。', 'order': 2, 'readable': 'readable', 'speaker': '小林', 'object_id': 'o2', 'panel': 1, 'region': 'dialogue'},
+        ]
+        res_a = text_check.compare_page_text(reqs_a, obs_a)
+        self.assertEqual(res_a['decision'], 'differ')
+        self.assertEqual(
+            {(i['id'], i['kind']) for i in res_a['issues']},
+            {('text-difference-p1_d1', 'difference'), ('text-panel-p2_d1', 'panel_mismatch')},
+        )
+
+        # Case B: typo anchors panel 1 + panel 1's second item split into panel 2 -> difference + panel_mismatch
+        reqs_b = [
+            {'id': 'p1_a', 'kind': 'prose', 'text': '第一格第一句完整台词。', 'source': 'panel_1.dialogue_1', 'speaker': '小林', 'panel': 1, 'role': 'dialogue', 'line': 1},
+            {'id': 'p1_b', 'kind': 'screen', 'text': '按钮', 'source': 'panel_1.interface_label', 'speaker': '', 'panel': 1, 'role': 'interface', 'line': 0},
+            {'id': 'p3_a', 'kind': 'prose', 'text': '第三格台词。', 'source': 'panel_3.dialogue_1', 'speaker': '小林', 'panel': 3, 'role': 'dialogue', 'line': 1},
+        ]
+        obs_b = [
+            {'id': 'b1', 'text': '第一格第一句完整台词错。', 'order': 1, 'readable': 'readable', 'speaker': '小林', 'object_id': 'o1', 'panel': 1, 'region': 'dialogue'},
+            {'id': 'b2', 'text': '按钮', 'order': 2, 'readable': 'readable', 'speaker': '', 'object_id': 'o2', 'panel': 2, 'region': 'interface'},
+            {'id': 'b3', 'text': '第三格台词。', 'order': 3, 'readable': 'readable', 'speaker': '小林', 'object_id': 'o3', 'panel': 3, 'region': 'dialogue'},
+        ]
+        res_b = text_check.compare_page_text(reqs_b, obs_b)
+        self.assertEqual(res_b['decision'], 'differ')
+        self.assertEqual(
+            {(i['id'], i['kind']) for i in res_b['issues']},
+            {('text-difference-p1_a', 'difference'), ('text-panel-p1_b', 'panel_mismatch')},
+        )
+
+        # Case C: unanchored rollback (2-panel page, panel 1 missing, panel 2 drawn in panel 1) -> missing + panel_mismatch
+        obs_c = [
+            {'id': 'b1', 'text': '第二格的完整台词。', 'order': 1, 'readable': 'readable', 'speaker': '小林', 'object_id': 'o1', 'panel': 1, 'region': 'dialogue'},
+        ]
+        res_c = text_check.compare_page_text(reqs_a, obs_c)
+        self.assertEqual(res_c['decision'], 'differ')
+        self.assertEqual(
+            {(i['id'], i['kind']) for i in res_c['issues']},
+            {('text-missing-p1_d1', 'missing'), ('text-panel-p2_d1', 'panel_mismatch')},
+        )
+
+        # Case D: 3-panel page with panels 1 & 2 swapped while panel 3 is anchored -> BOTH swapped items report panel_mismatch
+        reqs_d = reqs_a + [
+            {'id': 'p3_d1', 'kind': 'prose', 'text': '第三格的完整台词。', 'source': 'panel_3.dialogue_1', 'speaker': '小林', 'panel': 3, 'role': 'dialogue', 'line': 1},
+        ]
+        obs_d = [
+            {'id': 'b1', 'text': '第二格的完整台词。', 'order': 1, 'readable': 'readable', 'speaker': '小林', 'object_id': 'o1', 'panel': 1, 'region': 'dialogue'},
+            {'id': 'b2', 'text': '第一格的完整台词。', 'order': 2, 'readable': 'readable', 'speaker': '小林', 'object_id': 'o2', 'panel': 2, 'region': 'dialogue'},
+            {'id': 'b3', 'text': '第三格的完整台词。', 'order': 3, 'readable': 'readable', 'speaker': '小林', 'object_id': 'o3', 'panel': 3, 'region': 'dialogue'},
+        ]
+        res_d = text_check.compare_page_text(reqs_d, obs_d)
+        self.assertEqual(res_d['decision'], 'differ')
+        self.assertEqual(
+            {(i['id'], i['kind']) for i in res_d['issues']},
+            {('text-panel-p1_d1', 'panel_mismatch'), ('text-panel-p2_d1', 'panel_mismatch')},
+        )
+
+    def test_cross_panel_and_empty_oid_merge_protects_strictly_matched_screen_blocks(self):
+        # Cross-panel merge must not swallow panel 1's exact-matched '状态' + '正常' to satisfy missing panel 4 '状态 正常'
+        reqs = [
+            {'id': 'p1_s1', 'kind': 'screen', 'text': '状态', 'source': 'panel_1.screen_text.row1', 'speaker': '', 'panel': 1, 'role': 'screen', 'line': 0},
+            {'id': 'p1_s2', 'kind': 'screen', 'text': '正常', 'source': 'panel_1.screen_text.row2', 'speaker': '', 'panel': 1, 'role': 'screen', 'line': 0},
+            {'id': 'p4_s1', 'kind': 'screen', 'text': '状态 正常', 'source': 'panel_4.screen_text', 'speaker': '', 'panel': 4, 'role': 'screen', 'line': 0},
+        ]
+        obs = [
+            {'id': 'b1', 'text': '状态', 'order': 1, 'readable': 'readable', 'speaker': '', 'object_id': '', 'panel': 1, 'region': 'screen'},
+            {'id': 'b2', 'text': '正常', 'order': 2, 'readable': 'readable', 'speaker': '', 'object_id': '', 'panel': 1, 'region': 'screen'},
+        ]
+        res = text_check.compare_page_text(reqs, obs)
+        self.assertEqual(res['decision'], 'differ')
+        self.assertEqual([(i['id'], i['kind']) for i in res['issues']], [('text-missing-p4_s1', 'missing')])
+        self.assertEqual({m['requirement'] for m in res['matches']}, {'p1_s1', 'p1_s2'})
+
+        # Same-panel empty-object_id merge must also protect exact-matched blocks
+        reqs_same = [
+            {'id': 'p1_s1', 'kind': 'screen', 'text': '状态', 'source': 'panel_1.screen_text.row1', 'speaker': '', 'panel': 1, 'role': 'screen', 'line': 0},
+            {'id': 'p1_s2', 'kind': 'screen', 'text': '正常', 'source': 'panel_1.screen_text.row2', 'speaker': '', 'panel': 1, 'role': 'screen', 'line': 0},
+            {'id': 'p1_s3', 'kind': 'screen', 'text': '状态 正常', 'source': 'panel_1.screen_text.row3', 'speaker': '', 'panel': 1, 'role': 'screen', 'line': 0},
+        ]
+        res_same = text_check.compare_page_text(reqs_same, obs)
+        self.assertEqual(res_same['decision'], 'differ')
+        self.assertEqual([(i['id'], i['kind']) for i in res_same['issues']], [('text-missing-p1_s3', 'missing')])
+        self.assertEqual({m['requirement'] for m in res_same['matches']}, {'p1_s1', 'p1_s2'})
+
 
 class BindingAndVisualReviewTests(unittest.TestCase):
     def test_binding_and_reuse_invalidation(self):
         bound = text_check.text_check_binding('p1', 'a' * 64, 'b' * 64, 'gpt-5')
+        self.assertEqual(bound['contract'], 2)
         saved = {'binding': bound, 'decision': 'pass', 'observations': []}
         self.assertTrue(text_check.is_check_reusable(saved, bound))
+        legacy_saved = {'binding': {**bound, 'contract': 1}, 'decision': 'pass', 'observations': []}
+        self.assertFalse(text_check.is_check_reusable(legacy_saved, bound))
         self.assertFalse(text_check.is_check_reusable(saved, text_check.text_check_binding('p1', 'c' * 64, 'b' * 64, 'gpt-5')))
         self.assertFalse(text_check.is_check_reusable(saved, text_check.text_check_binding('p1', 'a' * 64, 'd' * 64, 'gpt-5')))
         self.assertFalse(text_check.is_check_reusable(saved, text_check.text_check_binding('p1', 'a' * 64, 'b' * 64, 'gpt-5-mini')))
