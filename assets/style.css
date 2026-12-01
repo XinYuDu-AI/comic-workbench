@@ -288,8 +288,11 @@ legend { font-weight: 600; padding: 0 6px; font-size: 13px; }
 .minor-issues[open] summary::before { transform: rotate(90deg); }
 .minor-issues .issue-list { margin: 0; padding: 0 8px 8px; }
 .minor-issues .issue-item { background: var(--paper); }
-.revise-bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line); }
-.revise-bar input[type="text"] { flex: 1; min-width: 160px; }
+.revise-bar { display: flex; flex-direction: column; gap: 7px; margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line); }
+.revise-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.revise-row input[type="text"] { flex: 1; min-width: 160px; }
+.revise-options { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.revise-options .check-inline { white-space: normal; }
 .alert-banner { padding: 8px 11px; border-radius: 8px; font-size: 12.5px; margin: 8px 0; background: var(--warn-bg); color: var(--warn); border: 1px solid #ebd3b0; }
 .page-error-box {
   padding: 10px 12px; border-radius: 8px; font-size: 12.5px; margin: 10px 0 0;

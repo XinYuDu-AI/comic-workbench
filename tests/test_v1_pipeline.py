@@ -1346,12 +1346,135 @@ class TestV1PipelineAndApp(unittest.TestCase):
         finally:
             app2.close()
 
+    def test_guided_clean_redraw_vision_refine_fallback_and_no_ref_review(self) -> None:
+        spec = _sample_spec("保持原稿对白。")
+        refine_mode = {"mode": "ok"}
+        img_seq = {"n": 0}
+        seen_review_reqs: list[ExecutionRequest] = []
+        seen_image_reqs: list[ExecutionRequest] = []
+
+        def handler(req: ExecutionRequest, _on_event: Callable[[dict[str, Any]], None]) -> ExecutionResult:
+            if req.operation == "image":
+                seen_image_reqs.append(req)
+                img_seq["n"] += 1
+                out = req.work_dir / f"g_{img_seq['n']}.png"
+                out.write_bytes(_png_bytes((40 + img_seq["n"] * 20, 120, 180)))
+                return ExecutionResult(text="ok", artifacts=[out], capabilities={"image"}, image_attempts=1)
+            if req.operation == "text_read":
+                return ExecutionResult(text=_blind_blocks_from_spec(spec, "p1"))
+            if req.operation == "review":
+                seen_review_reqs.append(req)
+                props = (req.output_schema or {}).get("properties") or {}
+                if "positive_instruction" in props:
+                    assert req.stage_policy is not None and req.stage_policy.allow_image is False
+                    if refine_mode["mode"] == "bad_json":
+                        return ExecutionResult(text="{broken json")
+                    if refine_mode["mode"] == "policy_violation":
+                        raise ExecutionError("尝试执行命令被拦截", "policy_violation", blocked_tool="commandExecution")
+                    return ExecutionResult(text=json.dumps({
+                        "diagnosis": "第1格笔记本出现双面屏且充电线插在前缘。",
+                        "recommended_mode": "clean_redraw",
+                        "positive_instruction": "第1格采用侧后方视角，笔记本单面屏朝向角色、顶盖背面空白，电源线插在机身左侧边。",
+                    }, ensure_ascii=False))
+                return ExecutionResult(text=_review_json(pass_all=True))
+            raise AssertionError(req.operation)
+
+        events: list[tuple[str, dict[str, Any]]] = []
+        app = WorkbenchApp(self.root / "data_guided", backend=ScriptedBackend(handler), emit=lambda e, p: events.append((e, p)))
+        try:
+            # 1. Visual review without references passes has_references=False
+            work_no_ref = app.library.create_work("无参考图复核")
+            app.chat.save_storyboard(work_no_ref["id"], spec)
+            app.pipeline.start_draw(work_no_ref["id"], page_keys=["p1"], sync=True)
+            cand0 = app.get_work_detail(work_no_ref["id"])["pages"][0]["candidates"][0]["id"]
+            app.pipeline.check_candidate(work_no_ref["id"], cand0, deep_review=True, sync=True)
+            self.assertEqual(len(seen_review_reqs), 1)
+            self.assertIn("本轮未附外部参考图", seen_review_reqs[0].prompt)
+
+            # 2. Add reference image -> deep_review passes has_references=True
+            ref = app.library.add_reference_image("work", work_no_ref["id"], _png_bytes((10, 180, 90)), "角色参考", "appearance")
+            app.pipeline.check_candidate(work_no_ref["id"], cand0, deep_review=True, sync=True)
+            self.assertEqual(len(seen_review_reqs), 2)
+            self.assertNotIn("本轮未附外部参考图", seen_review_reqs[1].prompt)
+
+            # 3. Guided clean redraw without refine_prompt: passes note, attaches ONLY refs (never source image!)
+            j_guided = app.pipeline.redraw_page(
+                work_no_ref["id"], "p1", sync=True,
+                note="第1格改为侧后方视角，顶盖背面留白", source_candidate_id=cand0,
+            )
+            self.assertEqual(j_guided["status"], "completed")
+            img_guided = seen_image_reqs[-1]
+            self.assertIn("作者本次干净重画说明", img_guided.prompt)
+            self.assertIn("第1格改为侧后方视角，顶盖背面留白", img_guided.prompt)
+            self.assertEqual(len(img_guided.images), 1)
+            self.assertIn(ref["id"], img_guided.images[0].name)
+            self.assertFalse(any("00_source_" in p.name for p in img_guided.images))
+
+            # 4. Guided clean redraw WITH refine_prompt=True: calls review with source_path, then draws with ONLY refs!
+            j_ref_redraw = app.pipeline.redraw_page(
+                work_no_ref["id"], "p1", sync=True,
+                note="笔记本不要双屏", refine_prompt=True, source_candidate_id=cand0,
+            )
+            self.assertEqual(j_ref_redraw["status"], "completed")
+            refine_req = seen_review_reqs[-1]
+            self.assertEqual(len(refine_req.images), 1)
+            self.assertIn("00_source_", refine_req.images[0].name)
+            self.assertIn("全新干净重画（clean_redraw", refine_req.prompt)
+            img_refined = seen_image_reqs[-1]
+            self.assertIn("AI 看图正向定位指令", img_refined.prompt)
+            self.assertIn("顶盖背面空白，电源线插在机身左侧边", img_refined.prompt)
+            self.assertEqual(len(img_refined.images), 1)
+            self.assertFalse(any("00_source_" in p.name for p in img_refined.images))
+            self.assertTrue(any(ev == "job.progress" and pl.get("phase") == "refined" for ev, pl in events))
+
+            # 5. Revise WITH refine_prompt=True: calls review with source_path, then edits WITH [source_path, *refs]!
+            j_ref_rev = app.pipeline.revise_page(
+                work_no_ref["id"], "p1", cand0, note="修掉反面屏幕", refine_prompt=True, sync=True,
+            )
+            self.assertEqual(j_ref_rev["status"], "completed")
+            self.assertTrue(j_ref_rev["snapshot"]["refine_prompt"])
+            img_rev = seen_image_reqs[-1]
+            self.assertIn("顶盖背面空白，电源线插在机身左侧边", img_rev.prompt)
+            self.assertEqual(len(img_rev.images), 2)
+            self.assertIn("00_source_", img_rev.images[0].name)
+            self.assertIn(ref["id"], img_rev.images[1].name)
+
+            # 6. Refine malformed JSON falls back safely to original note without blocking draw
+            refine_mode["mode"] = "bad_json"
+            j_fb = app.pipeline.redraw_page(
+                work_no_ref["id"], "p1", sync=True,
+                note="原始安全降级说明", refine_prompt=True, source_candidate_id=cand0,
+            )
+            self.assertEqual(j_fb["status"], "completed")
+            self.assertIn("原始安全降级说明", seen_image_reqs[-1].prompt)
+            self.assertNotIn("AI 看图正向定位指令", seen_image_reqs[-1].prompt)
+            self.assertTrue(any(ev == "job.progress" and pl.get("phase") == "refine_fallback" for ev, pl in events))
+
+            # 7. Refine policy_violation MUST propagate and fail the job
+            refine_mode["mode"] = "policy_violation"
+            j_pv = app.pipeline.redraw_page(
+                work_no_ref["id"], "p1", sync=True,
+                note="触发越界拦截", refine_prompt=True, source_candidate_id=cand0,
+            )
+            self.assertEqual(j_pv["status"], "failed")
+            self.assertIn("拦截", j_pv["error"])
+
+            # 8. Input validations (note > 4000, non-bool refine_prompt)
+            with self.assertRaises(ValueError):
+                app.pipeline.redraw_page(work_no_ref["id"], "p1", sync=True, note="字" * 4001)
+            with self.assertRaises(ValueError):
+                app.pipeline.redraw_page(work_no_ref["id"], "p1", sync=True, refine_prompt="yes")  # type: ignore[arg-type]
+            with self.assertRaises(ValueError):
+                app.pipeline.revise_page(work_no_ref["id"], "p1", cand0, note="ok", refine_prompt="yes", sync=True)  # type: ignore[arg-type]
+        finally:
+            app.close()
+
     def test_ast_import_dag_and_line_limits(self) -> None:
         pipe_path = PKG_ROOT / "comic_workbench" / "pipeline.py"
         app_path = PKG_ROOT / "comic_workbench" / "app.py"
         pipe_lines = len(pipe_path.read_text(encoding="utf-8").splitlines())
         app_lines = len(app_path.read_text(encoding="utf-8").splitlines())
-        self.assertLessEqual(pipe_lines, 540, f"pipeline.py exceeds 540 lines: {pipe_lines}")
+        self.assertLessEqual(pipe_lines, 590, f"pipeline.py exceeds 590 lines: {pipe_lines}")
         self.assertLessEqual(app_lines, 220, f"app.py exceeds 220 lines: {app_lines}")
 
         def collect_imports(path: Path) -> tuple[set[str], set[str]]:

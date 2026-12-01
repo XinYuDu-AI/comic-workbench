@@ -196,6 +196,14 @@ class FixtureBackend(ExecutionBackend):
                 })
             return ExecutionResult(text=json.dumps({"blocks": blocks}, ensure_ascii=False), capabilities={"text"})
         if op == "review":
+            props = (request.output_schema or {}).get("properties") or {}
+            if "positive_instruction" in props:
+                payload = {
+                    "diagnosis": "第1格设备机位存在反面屏幕与接口错位问题。",
+                    "recommended_mode": "clean_redraw",
+                    "positive_instruction": "第1格采用角色右后方 3/4 视角，笔记本单面屏朝向角色、顶盖背面空白，充电线接在机身左侧边。",
+                }
+                return ExecutionResult(text=json.dumps(payload, ensure_ascii=False), capabilities={"text"})
             payload = {
                 "summary": "合成五维度视觉复核通过。",
                 "checks": [{"requirement": k, "status": "pass", "evidence": f"{k} 维度核对清晰"} for k in REVIEW_CRITERIA],

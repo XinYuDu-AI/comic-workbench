@@ -765,6 +765,81 @@ test('desktop storyboard selective draw checkboxes, single-page draw, and select
   }
 });
 
+test('desktop gallery guided clean redraw with AI vision-refine checkbox creates new version and clears note', async ({ page }) => {
+  test.skip(!writable, 'Only mutate isolated fixture library');
+  const createdRes = await page.request.post(`${session.base}/api/works`, { headers, data: { title: '带说明干净重画回归', project_id: null } });
+  expect(createdRes.ok()).toBeTruthy();
+  const workId = (await createdRes.json()).id;
+
+  const waitWorkIdle = async (predicate) => {
+    let detail = null;
+    await expect.poll(async () => {
+      detail = await apiGet(page.request, `/api/works/${encodeURIComponent(workId)}`);
+      return !detail.active_job && predicate(detail);
+    }, { timeout: 20000 }).toBeTruthy();
+    return detail;
+  };
+
+  try {
+    const spec = {
+      title: '带说明干净重画回归',
+      subtitle: '防常识错误与看图润色定位',
+      footer: '知识漫画工坊',
+      core_question: '如何通过带说明干净重画修复顽固结构错误？',
+      art_direction: '暖白纸面手绘线稿',
+      characters: [{ name: '馆长', appearance: '蓝色围巾的图书管理员' }],
+      pages: [
+        {
+          page_key: 'p1', role: 'main', subtitle: '', page_label: '', purpose: '目录柜与终端机位',
+          panels: [{ scene: '馆长坐在桌前查看单面屏笔记本电脑，电源线插在机身左侧', shot_focus: '中景', dialogue: [{ speaker: '馆长', text: '先查目录再取书' }], interface_label: '索引终端', screen_text: 'SELECT * FROM catalog', diagram: {} }],
+        },
+      ],
+    };
+    expect((await page.request.put(`${session.base}/api/works/${encodeURIComponent(workId)}/storyboard`, { headers, data: { spec } })).ok()).toBeTruthy();
+    expect((await page.request.post(`${session.base}/api/works/${encodeURIComponent(workId)}/draw`, { headers, data: { request_id: `guided-init-${workId}` } })).ok()).toBeTruthy();
+    await waitWorkIdle((d) => (d.pages.find((p) => p.page_key === 'p1')?.candidates.length || 0) >= 1);
+
+    const errors = await openWorkbench(page);
+    const workBtn = page.locator(`#libraryNav button[data-work-id="${workId}"]`);
+    await expect(workBtn).toBeVisible();
+    await workBtn.click();
+    await page.getByRole('tab', { name: '画稿与审阅' }).click();
+
+    const p1Card = page.locator('#paneGallery article[data-page-key="p1"]');
+    const noteInput = p1Card.getByLabel('p1 补充修订说明');
+    const refineChk = p1Card.getByLabel('先由 AI 看图润色定位指令');
+    const guidedBtn = p1Card.getByRole('button', { name: '带说明重画此页', exact: true });
+
+    await expect(refineChk).not.toBeChecked();
+
+    // Empty note guard shows friendly reminder without submitting redraw
+    await guidedBtn.click();
+    await expect(page.locator('#notice')).toContainText('请先填写补充说明或勾选问题');
+
+    // Check AI refine + fill note + click 带说明重画此页 -> sends refine_prompt=true & creates 版本 2 & clears note
+    await refineChk.check();
+    await expect(refineChk).toBeChecked();
+    await noteInput.fill('第1格笔记本顶盖背面空白，电源线改插机身左侧边');
+
+    const [redrawReq] = await Promise.all([
+      page.waitForRequest((r) => r.url().includes(`/api/works/${workId}/pages/p1/redraw`) && r.method() === 'POST'),
+      guidedBtn.click(),
+    ]);
+    const reqBody = redrawReq.postDataJSON();
+    expect(reqBody.refine_prompt).toBe(true);
+    expect(reqBody.note).toContain('第1格笔记本顶盖背面空白，电源线改插机身左侧边');
+    expect(reqBody.source_candidate_id).toBeTruthy();
+
+    await expect(p1Card.getByRole('button', { name: '版本 2', exact: true })).toBeVisible({ timeout: 20000 });
+    await waitWorkIdle((d) => (d.pages.find((p) => p.page_key === 'p1')?.candidates.length || 0) >= 2);
+    await expect(noteInput).toHaveValue('');
+    expect(errors).toEqual([]);
+  } finally {
+    await page.request.delete(`${session.base}/api/works/${encodeURIComponent(workId)}`, { headers });
+    await page.request.post(`${session.base}/api/trash/empty`, { headers, data: { kind: 'work', id: workId } });
+  }
+});
+
 test('exit button cleanly shuts down isolated server', async ({ page }) => {
   test.skip(!writable, 'Only shut down isolated fixture server');
   const errors = await openWorkbench(page);

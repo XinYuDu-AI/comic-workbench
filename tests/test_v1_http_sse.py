@@ -222,6 +222,14 @@ class FakeHTTPBackend(ExecutionBackend):
                 }
             return ExecutionResult(text=json.dumps(obs, ensure_ascii=False))
         if op == "review":
+            props = (request.output_schema or {}).get("properties") or {}
+            if "positive_instruction" in props:
+                payload = {
+                    "diagnosis": "第1格设备视角需要调整。",
+                    "recommended_mode": "clean_redraw",
+                    "positive_instruction": "第1格采用侧后方视角，笔记本单面屏幕朝内，接口在机身左侧。",
+                }
+                return ExecutionResult(text=json.dumps(payload, ensure_ascii=False))
             payload = {
                 "summary": "画面清晰，文字准确。",
                 "dimensions": {
@@ -666,7 +674,11 @@ class TestHTTPAuthSecurityAndStatic(unittest.TestCase):
             ("POST", f"/api/works/{wid}/pages/page-1/revise", {"candidate_id": "c1", "selected_issue_ids": None}),
             ("POST", f"/api/works/{wid}/pages/page-1/revise", {"candidate_id": "c1", "selected_issue_ids": [1]}),
             ("POST", f"/api/works/{wid}/pages/page-1/revise", {"candidate_id": "c1", "note": 99}),
+            ("POST", f"/api/works/{wid}/pages/page-1/revise", {"candidate_id": "c1", "note": "ok", "refine_prompt": "yes"}),
             ("POST", f"/api/works/{wid}/pages/page-1/redraw", {"request_id": None}),
+            ("POST", f"/api/works/{wid}/pages/page-1/redraw", {"note": 123}),
+            ("POST", f"/api/works/{wid}/pages/page-1/redraw", {"note": "ok", "refine_prompt": "yes"}),
+            ("POST", f"/api/works/{wid}/pages/page-1/redraw", {"source_candidate_id": 123}),
             ("POST", f"/api/works/{wid}/pages/page-1/adopt", {"candidate_id": None}),
             ("POST", f"/api/works/{wid}/candidates/c1/check", {"deep_review": "yes"}),
             ("POST", f"/api/works/{wid}/candidates/c1/check", {"request_id": 123}),
@@ -874,19 +886,25 @@ class TestFullRESTFlowAndSSE(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertTrue(self.h.app.pipeline.wait_active(timeout=5.0))
 
-        # Revise page + Redraw page + Adopt candidate
-        st, _ = self.h.json_req(
+        # Revise page (with refine_prompt=True) + Guided Redraw page (note + refine_prompt + source_candidate_id) + Adopt candidate
+        st, rev_job = self.h.json_req(
             "POST",
             f"/api/works/{wid}/pages/page-1/revise",
-            {"candidate_id": cid1, "note": "把标题字号放大一点", "request_id": "rev-1"},
+            {"candidate_id": cid1, "note": "把标题字号放大一点", "refine_prompt": True, "request_id": "rev-1"},
         )
         self.assertEqual(st, 200)
+        self.assertTrue(rev_job["snapshot"]["refine_prompt"])
         self.assertTrue(self.h.app.pipeline.wait_active(timeout=5.0))
 
-        st, _ = self.h.json_req(
-            "POST", f"/api/works/{wid}/pages/page-1/redraw", {"request_id": "redraw-1"}
+        st, redraw_job = self.h.json_req(
+            "POST",
+            f"/api/works/{wid}/pages/page-1/redraw",
+            {"note": "去掉双面屏，接口改在侧面", "refine_prompt": True, "source_candidate_id": cid1, "request_id": "redraw-1"},
         )
         self.assertEqual(st, 200)
+        self.assertEqual(redraw_job["snapshot"]["note"], "去掉双面屏，接口改在侧面")
+        self.assertTrue(redraw_job["snapshot"]["refine_prompt"])
+        self.assertEqual(redraw_job["snapshot"]["source_candidate_id"], cid1)
         self.assertTrue(self.h.app.pipeline.wait_active(timeout=5.0))
 
         st, detail = self.h.json_req("GET", f"/api/works/{wid}")

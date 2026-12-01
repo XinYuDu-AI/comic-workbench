@@ -22,12 +22,19 @@ _REF_USE_LABELS = {
 }
 _REVIEW_DIMENSIONS = {
     'copy': '准确文案：标题、对白、界面文字、代码和数据完整、清晰、准确。',
-    'meaning': '事实与叙事：动作、发言归属、阅读顺序和机制符合分镜与事实边界。',
-    'reference': '人物与美术：对照参考图与角色设定，不继承参考图中的旧剧情。',
+    'meaning': '事实与叙事：动作、发言归属、对白阅读顺序和机制符合分镜与事实边界；核查物理常识、器物结构透视（双屏/顶盖反面显示、接口错插掌托前缘、手指器物穿模）与跨格服饰道具的场景合理性（如深夜在家不背通勤双肩包）。',
+    'reference': '人物与美术：有参考图时对照参考图与角色设定（不继承旧剧情）；未附参考图时仅对照分镜角色与场景设定，不得仅因缺少参考图判为 uncertain。',
     'composition': '画面可读：文字与环境融合，气泡、界面、人物和关键手势没有不当遮挡。',
     'intent': '本篇要求与修订意图：满足明确要求；若有修改前图片，检查是否产生非目标改动。',
 }
 _NO_SHELL_RULE = '所有原图与参考图均已直接随本轮消息附上；禁止运行任何终端命令、脚本或扫描工作目录（如 ls/rg/find/python），请直接调用内置绘图/图像编辑工具完成本页。'
+_STORYBOARD_PHYSICAL_RULES = (
+    '【物理常识与镜头可画性规范】\n'
+    '- 每格只画一个清晰瞬时定格，不在单格硬塞前后冲突的多步动作。\n'
+    '- 涉及电脑、手机、连线与设备时明确机位与物理结构：翻盖笔记本仅单面屏幕朝内、顶盖背面空白无显示、充电/USB 接口位于机身侧面而非掌托前缘，不要求屏幕同时朝向角色与读者两面。\n'
+    '- 跨格服饰与道具须符合场景逻辑（如深夜在家不背通勤双肩包，切换通勤场景再出现）。\n'
+    '- 对白人物站位与阅读顺序匹配：先说话者位于更左侧或更上方。'
+)
 
 
 def _obj(props: dict[str, Any]) -> dict[str, Any]:
@@ -65,6 +72,11 @@ PUBLICATION_SCHEMA: dict[str, Any] = _obj({
     'titles': _arr(_obj({'text': _NONEMPTY}), lo=1, hi=10),
     'bodies': _arr(_obj({'angle': _STR, 'text': _NONEMPTY}), lo=1, hi=10),
     'hashtags': _arr(_obj({'text': _NONEMPTY}), lo=1, hi=10),
+})
+REVISION_REFINE_SCHEMA: dict[str, Any] = _obj({
+    'diagnosis': _s(600, True),
+    'recommended_mode': {'type': 'string', 'enum': ['revise', 'clean_redraw']},
+    'positive_instruction': _s(2000, True),
 })
 
 
@@ -181,6 +193,7 @@ def storyboard_prompt(
         ('请整理一份可直接用于原生整页绘制的知识漫画分镜，只返回符合给定 Schema 的严格 JSON（1 到 6 页，每页 1 到 12 格）。'
          '用具体场景、人物动作、环境和软件界面解释核心机制，不画空洞头像配文字卡片。所有可见文案均为最终入画权威文案，不得占位。'
          '正文页 role 填 "main"（程序按 1/N 编号）；总结或互动附页 role 填 "appendix"（page_label 默认填 "附页"）。'),
+        _STORYBOARD_PHYSICAL_RULES,
         '本篇需要包含一页总结与互动附页（role="appendix"，page_label="附页"），与正文分开编号。' if default_appendix else '',
         f'【参考资料】\n{m}' if (m := (materials or '').strip()) else '',
         f'【讨论记录】\n{h}' if (h := _format_history(history)) else '',
@@ -197,6 +210,7 @@ def page_rewrite_prompt(storyboard: dict[str, Any], page_key: str, instruction: 
     ctx['pages_overview'] = [{'page_key': p['page_key'], 'role': p.get('role', 'main'), 'mark': marks[p['page_key']], 'purpose': p.get('purpose', '')} for p in storyboard.get('pages') or []]
     return _join([
         f'请只重写页面「{page_key}」（页码标识：{marks[page_key]}），保持与其他页衔接自然，只返回符合 Schema 的 JSON（page 与 summary）。保持 page_key 不变；文案须简洁可读。',
+        _STORYBOARD_PHYSICAL_RULES,
         '【整篇上下文】\n' + stable_json(ctx),
         '【当前页原分镜】\n' + stable_json(page),
         '【本轮改写要求】\n' + (instruction or '').strip(),
@@ -206,6 +220,7 @@ def page_rewrite_prompt(storyboard: dict[str, Any], page_key: str, instruction: 
 def full_page_draw_prompt(
     storyboard: dict[str, Any], page_key: str,
     project_settings: dict[str, Any] | None = None, references_meta: tuple[dict[str, Any], ...] = (),
+    user_note: str = '',
 ) -> str:
     """Build native full-page drawing prompt with exact copy, computed page mark, and references."""
     page = _find_page(storyboard, page_key)
@@ -218,13 +233,18 @@ def full_page_draw_prompt(
     return _join([
         '第一项动作必须立即调用内置 image_gen 工具绘制这一整页知识漫画并保存图片。不要先输出计划、表格或分镜复述，不要写代码排版替代，没有图像工具时直接说明。',
         _NO_SHELL_RULE,
-        '【原生整页绘制铁律】\n- 所有文字直接画在漫画画面中（页眉、页码、气泡、屏幕界面、代码与示意图），不依赖后期程序叠字。\n- 严格按下方精确文案逐字呈现，确保中文、代码、数字与全半角标点清晰可读，绝不擅自增造多余文字或水印。\n- 对白气泡内只绘制纯对白文字，靠气泡尾巴指向说话人，不要把「说话人：」或外层「」画进气泡。',
+        ('【原生整页绘制铁律】\n'
+         '- 所有文字直接画在漫画画面中（页眉、页码、气泡、屏幕界面、代码与示意图），不依赖后期程序叠字。\n'
+         '- 严格按下方精确文案逐字呈现，确保中文、代码、数字与全半角标点清晰可读，绝不擅自增造多余文字或水印。\n'
+         '- 对白气泡内只绘制纯对白文字，靠气泡尾巴指向说话人，不要把「说话人：」或外层「」画进气泡。\n'
+         '- 严守物理常识与器物结构：翻盖笔记本仅内侧有单面屏幕、顶盖背面空白无显示，充电/USB 接口位于机身侧边而非掌托前缘，手指与器物不穿模；不跨格误带无关道具（如室内不背通勤双肩包）；对白气泡按从左到右、从上到下的发言顺序排布。'),
         '【本页页眉、页码与页脚】\n' + '\n'.join(header),
         f'【画风与视觉方向】\n{art}' if (art := str(storyboard.get('art_direction') or '').strip()) else '',
         f'【项目风格补充】\n{ps}' if (ps := _format_project_settings(project_settings)) else '',
         f'【角色设定】\n{chars}' if chars else '',
         _format_references(references_meta),
         '【本页分格与精确文案】\n' + _format_panels(page),
+        f'【作者本次干净重画说明（请按以下正向画面与空间要求全新构图，不要沿用旧版破损透视或结构错误）】\n{u}' if (u := (user_note or '').strip()) else '',
     ])
 
 
@@ -249,20 +269,53 @@ def targeted_revision_prompt(
         '【本次勾选的定向修订问题】\n' + ('\n'.join(issue_lines) if issue_lines else '（按下方补充要求修订）'),
         f'【作者补充修订说明】\n{n}' if (n := (user_note or '').strip()) else '',
         f'【项目风格保持】\n{ps}' if (ps := _format_project_settings(project_settings)) else '',
-        '【保留要求】只修改上面明确列出的问题，尽量保留其余正确文案、人物身份外观、动作与已成立的分格关系；所有中文、代码、数字与标点必须清晰可读，不得新增原稿没有的文字。对白气泡内只绘制纯对白文字，靠气泡尾巴指向说话人，不要把「说话人：」或外层「」画进气泡。\n【本页原稿对照】\n' + _format_panels(page),
+        ('【保留与正向结构替换要求】只修改上面明确列出的问题，尽量保留其余正确文案、人物身份外观、动作与已成立的分格关系；'
+         '遇到器物结构、透视或物理常识错误（如双屏/顶盖反面显示、充电/USB 接口错插掌托前缘、手指器物穿模、不合场景的多余道具），'
+         '请直接用正向空间与机位关系彻底重绘该局部结构，不要沿用破损透视；所有中文、代码、数字与标点必须清晰可读，不得新增原稿没有的文字。'
+         '对白气泡内只绘制纯对白文字，靠气泡尾巴指向说话人，不要把「说话人：」或外层「」画进气泡，并保持从左到右、从上到下的发言阅读顺序。\n'
+         '【本页原稿对照】\n' + _format_panels(page)),
+    ])
+
+
+def revision_refine_prompt(
+    storyboard: dict[str, Any], page_key: str, selected_issues: list[dict[str, Any]],
+    user_note: str = '', target_mode: str = 'revise',
+) -> str:
+    """Build vision-assisted prompt that converts complaints into unambiguous positive spatial instructions."""
+    page, mark = _find_page(storyboard, page_key), page_display_marks(storyboard)[page_key]
+    issue_lines = [
+        f'- [{i.get("id", "issue")}] 位置：{i.get("location", "当前页")}｜当前：{i.get("observed", "")}｜应为：{i.get("expected", "")}｜要求：{i.get("instruction", "")}'
+        for i in selected_issues or [] if isinstance(i, dict)
+    ]
+    mode_desc = '全新干净重画（clean_redraw，不沿用旧图）' if target_mode == 'clean_redraw' else '基于当前画稿定向修订（revise）'
+    return _join([
+        ('请结合附图（当前画稿）与本页分镜，先定位具体分格的物理常识、器物结构、构图或文字问题，再把作者的口语或负向抱怨改写为无歧义的正向空间、机位、器物结构与画面描述指令。'
+         '只返回符合 Schema 的严格 JSON；不要调用工具、不要绘图、不要写代码，也绝对不要篡改本页原稿文案。'),
+        f'【本次目标模式】页面 {page_key}（{mark}）· 拟执行：{mode_desc}。若旧图存在顽固破损透视、双屏/反面显示或接口错位，可在 recommended_mode 中建议 clean_redraw，否则填 revise。',
+        '【勾选的待修问题】\n' + ('\n'.join(issue_lines) if issue_lines else '（无单独勾选问题，请结合附图与下方作者说明定位）'),
+        f'【作者原始说明】\n{n}' if (n := (user_note or '').strip()) else '【作者原始说明】\n（无额外文字说明）',
+        '【改写原则】\n- diagnosis 用白话指明第几格出现了什么具体结构/透视/文字问题。\n- positive_instruction 用明确正向描述写出应画成的空间与机位关系（如人物朝向、笔记本单面屏幕朝向与空白顶盖背面、接口位于机身侧边、场景对应服饰道具、对白气泡先后位置），避免只写“不要画错”。\n- 严禁删改原稿对白、代码、数字与页码。',
+        '【本页原稿分镜】\n' + _format_panels(page),
     ])
 
 
 def visual_review_prompt(
     storyboard: dict[str, Any], page_key: str,
     revision_context: dict[str, Any] | None = None, project_settings: dict[str, Any] | None = None,
+    has_references: bool = True,
 ) -> str:
     """Build optional 5-dimension visual review prompt returning REVIEW_SCHEMA JSON."""
     page, mark = _find_page(storyboard, page_key), page_display_marks(storyboard)[page_key]
     ctx = {'page_key': page_key, 'page_mark': mark, 'title': storyboard.get('title', ''), 'subtitle': effective_subtitle(storyboard, page),
            'footer': storyboard.get('footer', ''), 'art_direction': storyboard.get('art_direction', ''), 'characters': storyboard.get('characters', []), 'page': page}
+    no_ref_note = (
+        '【参考图说明】本轮未附外部参考图，`reference` 维度请仅依据角色文字设定与跨格服装/道具一致性评估，不要因缺少参考图而标为 uncertain。'
+    ) if not has_references else ''
     return _join([
-        '请对照分镜原稿，对附图中的当前整页做五维度严格视觉复核，只返回符合 Schema 的严格 JSON。不要调用工具、不要绘图、不要写代码。只判断当前这一页；看不清或证据不足必须标为 uncertain，不得猜测通过。',
+        ('请对照分镜原稿，对附图中的当前整页做五维度严格视觉复核，只返回符合 Schema 的严格 JSON。不要调用工具、不要绘图、不要写代码。'
+         '只判断当前这一页；请重点核查物理结构与常识错误（双屏/顶盖反面屏幕、充电或 USB 接口错插掌托前缘、手指与器物穿模、不合场景的跨格道具泄漏如室内背书包）及对白阅读顺序。'
+         '看不清或证据不足必须标为 uncertain，不得猜测通过。'),
+        no_ref_note,
         '【五维度评估标准（checks 必须恰好覆盖这 5 项，每项 change 须配具体 issues）】\n' + stable_json(_REVIEW_DIMENSIONS),
         '【当前页原稿】\n' + stable_json(ctx),
         f'【项目默认设定】\n{ps}' if (ps := _format_project_settings(project_settings)) else '',

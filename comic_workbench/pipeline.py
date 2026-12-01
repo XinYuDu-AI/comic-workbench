@@ -333,7 +333,7 @@ class ProductionPipeline:
         ps: dict[str, Any] | None, ref_paths: tuple[Path, ...], job_dir: Path, rev_ctx: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         pk, binding = cand["page_key"], text_check.text_check_binding(cand["page_key"], cand["image_sha256"], models.page_manuscript_sha256(spec, cand["page_key"]), settings["model"])
-        res = self._run_call(job_id, work_id, pk, "review", prompts.visual_review_prompt(spec, pk, revision_context=rev_ctx, project_settings=ps),
+        res = self._run_call(job_id, work_id, pk, "review", prompts.visual_review_prompt(spec, pk, revision_context=rev_ctx, project_settings=ps, has_references=bool(ref_paths)),
                              prompts.compose_instructions(settings["system_prompt"], settings["personal_prompt"], ps), work_dir=job_dir,
                              images=(self.db.safe_path(cand["image_path"]), *ref_paths), output_schema=text_check.REVIEW_SCHEMA, model=settings["model"], fingerprint=cand["image_sha256"])
         raw = _jload(res.text) or {}
@@ -344,6 +344,36 @@ class ProductionPipeline:
             self.db.execute("UPDATE candidates SET review_json=? WHERE id=?", (json.dumps(review, ensure_ascii=False), cand["id"]))
         self._emit("candidate.checked", {"work_id": work_id, "job_id": job_id, "page_key": pk, "candidate_id": cand["id"], "kind": "review", "review": review})
         return review
+
+    def _refine_revision_note(
+        self, job_id: str, work_id: str, page_key: str, snap: dict[str, Any],
+        source_path: Path, selected_issues: list[dict[str, Any]], user_note: str, target_mode: str,
+    ) -> str:
+        spec, settings, ps = snap["spec"], snap["settings"], snap["project_settings"]
+        (page_dir := self.db.safe_path(f"works/{work_id}/jobs/{job_id}/pages/{page_key}")).mkdir(parents=True, exist_ok=True)
+        self._emit("job.progress", {"job_id": job_id, "work_id": work_id, "page_key": page_key, "stage": "review", "phase": "refining", "message": "正在结合当前画稿润色正向定位指令…"})
+        p = prompts.revision_refine_prompt(spec, page_key, selected_issues, user_note=user_note, target_mode=target_mode)
+        instr = prompts.compose_instructions(settings["system_prompt"], settings["personal_prompt"], ps)
+        try:
+            res = self._run_call(job_id, work_id, page_key, "review", p, instr, work_dir=page_dir, images=(source_path,), output_schema=prompts.REVISION_REFINE_SCHEMA, model=settings["model"])
+            parsed = bk.validate_json_output(res.text, prompts.REVISION_REFINE_SCHEMA)
+            refined = str(parsed.get("positive_instruction") or "").strip()
+            if not refined:
+                raise ValueError("empty")
+        except InterruptedError:
+            raise
+        except bk.ExecutionError as exc:
+            if exc.category == "policy_violation" or self._is_cancelled(job_id):
+                raise InterruptedError() if self._is_cancelled(job_id) else exc
+            self._emit("job.progress", {"job_id": job_id, "work_id": work_id, "page_key": page_key, "stage": "review", "phase": "refine_fallback", "message": "看图润色未返回有效结构，已沿用原说明继续绘制…"})
+            return user_note
+        except Exception:  # noqa: BLE001
+            if self._is_cancelled(job_id):
+                raise InterruptedError()
+            self._emit("job.progress", {"job_id": job_id, "work_id": work_id, "page_key": page_key, "stage": "review", "phase": "refine_fallback", "message": "看图润色未返回有效结构，已沿用原说明继续绘制…"})
+            return user_note
+        self._emit("job.progress", {"job_id": job_id, "work_id": work_id, "page_key": page_key, "stage": "review", "phase": "refined", "message": "已根据当前画稿润色正向定位指令，准备重绘…"})
+        return f"{user_note}\n\n【AI 看图正向定位指令】\n{refined}" if user_note else refined
 
     def _draw_and_check_one(
         self, job_id: str, work_id: str, page_key: str, snap: dict[str, Any], prompt: str, images: tuple[Path, ...],
@@ -444,6 +474,7 @@ class ProductionPipeline:
     def revise_page(
         self, work_id: str, page_key: str, candidate_id: str,
         selected_issue_ids: list[str] | tuple[str, ...] = (), note: str = "", request_id: str = "", sync: bool = False,
+        refine_prompt: bool = False,
     ) -> dict[str, Any]:
         existing, work, sb_rev, spec, sb_sha, req_id = self._prepare(work_id, request_id, page_key)
         if existing:
@@ -451,30 +482,49 @@ class ProductionPipeline:
         cand, cand_path = self._require_cand(work_id, candidate_id, page_key)
         pool = {i["id"]: i for src in (cand["text_check"], cand["review"]) if isinstance(src, dict) for i in (src.get("issues") or []) if isinstance(i, dict) and isinstance(i.get("id"), str)}
         clean_note = (note or "").strip() if isinstance(note, str) else _bad("修订说明必须是文字。")
+        if len(clean_note) > 4000:
+            _bad("修订说明不能超过 4000 字。")
+        if not isinstance(refine_prompt, bool):
+            _bad("参数 refine_prompt 必须是布尔值。")
         selected = [pool[iid] if isinstance(iid, str) and iid in pool else _bad(f"找不到对应的问题编号：{iid}") for iid in dict.fromkeys(selected_issue_ids or ())]
         if not selected and not clean_note:
             _bad("请至少勾选一个待修问题，或填写补充修订说明。")
 
         def worker(jid: str, s: dict[str, Any]) -> str:
-            refs = tuple(self.db.safe_path(r["frozen_rel_path"]) for r in s["references"])
-            p = prompts.targeted_revision_prompt(s["spec"], page_key, s["selected_issues"], user_note=s["note"], project_settings=s["project_settings"], references_meta=tuple(s["references"]))
-            self._draw_and_check_one(jid, work_id, page_key, s, p, (self.db.safe_path(s["source_rel_path"]), *refs), rev_ctx={"prior_candidate_id": candidate_id, "issues": s["selected_issues"], "user_note": s["note"]})
+            refs, src_path = tuple(self.db.safe_path(r["frozen_rel_path"]) for r in s["references"]), self.db.safe_path(s["source_rel_path"])
+            eff_note = self._refine_revision_note(jid, work_id, page_key, s, src_path, s["selected_issues"], s["note"], "revise") if s.get("refine_prompt") else s["note"]
+            p = prompts.targeted_revision_prompt(s["spec"], page_key, s["selected_issues"], user_note=eff_note, project_settings=s["project_settings"], references_meta=tuple(s["references"]))
+            self._draw_and_check_one(jid, work_id, page_key, s, p, (src_path, *refs), rev_ctx={"prior_candidate_id": candidate_id, "issues": s["selected_issues"], "user_note": eff_note})
             return ""
 
         return self._submit_job(work, sb_rev, spec, sb_sha, "revise", req_id, worker, sync=sync, source_copy=(candidate_id, cand_path),
-                                extra={"page_keys": [page_key], "source_candidate_id": candidate_id, "selected_issues": selected, "note": clean_note})
+                                extra={"page_keys": [page_key], "source_candidate_id": candidate_id, "selected_issues": selected, "note": clean_note, "refine_prompt": bool(refine_prompt)})
 
-    def redraw_page(self, work_id: str, page_key: str, request_id: str = "", sync: bool = False) -> dict[str, Any]:
+    def redraw_page(
+        self, work_id: str, page_key: str, request_id: str = "", sync: bool = False,
+        *, note: str = "", refine_prompt: bool = False, source_candidate_id: str = "",
+    ) -> dict[str, Any]:
         existing, work, sb_rev, spec, sb_sha, req_id = self._prepare(work_id, request_id, page_key)
         if existing:
             return existing
+        clean_note = (note or "").strip() if isinstance(note, str) else _bad("重画说明必须是文字。")
+        if len(clean_note) > 4000:
+            _bad("重画说明不能超过 4000 字。")
+        if not isinstance(refine_prompt, bool):
+            _bad("参数 refine_prompt 必须是布尔值。")
+        src_cid = (source_candidate_id or "").strip() if isinstance(source_candidate_id, str) else _bad("来源候选编号必须是文字。")
+        source_copy = (src_cid, self._require_cand(work_id, src_cid, page_key)[1]) if src_cid else None
 
         def worker(jid: str, s: dict[str, Any]) -> str:
-            refs = tuple(self.db.safe_path(r["frozen_rel_path"]) for r in s["references"])
-            self._draw_and_check_one(jid, work_id, page_key, s, prompts.full_page_draw_prompt(s["spec"], page_key, s["project_settings"], tuple(s["references"])), refs)
+            refs, eff_note = tuple(self.db.safe_path(r["frozen_rel_path"]) for r in s["references"]), s.get("note", "")
+            if s.get("refine_prompt") and s.get("source_rel_path"):
+                eff_note = self._refine_revision_note(jid, work_id, page_key, s, self.db.safe_path(s["source_rel_path"]), [], eff_note, "clean_redraw")
+            p = prompts.full_page_draw_prompt(s["spec"], page_key, s["project_settings"], tuple(s["references"]), user_note=eff_note)
+            self._draw_and_check_one(jid, work_id, page_key, s, p, refs)
             return ""
 
-        return self._submit_job(work, sb_rev, spec, sb_sha, "redraw", req_id, worker, sync=sync, extra={"page_keys": [page_key]})
+        return self._submit_job(work, sb_rev, spec, sb_sha, "redraw", req_id, worker, sync=sync, source_copy=source_copy,
+                                extra={"page_keys": [page_key], "note": clean_note, "refine_prompt": bool(refine_prompt), "source_candidate_id": src_cid})
 
     def check_candidate(self, work_id: str, candidate_id: str, deep_review: bool = False, request_id: str = "", sync: bool = False) -> dict[str, Any]:
         existing, work, sb_rev, spec, sb_sha, req_id = self._prepare(work_id, request_id)

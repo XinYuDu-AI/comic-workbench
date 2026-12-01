@@ -22,7 +22,7 @@ const LINE_CAPS = {
   'js/sidebar.js': 280,
   'js/chat.js': 295,
   'js/storyboard.js': 380,
-  'js/gallery.js': 390,
+  'js/gallery.js': 430,
   'js/publication.js': 240,
   'js/settings.js': 220,
   'js/app.js': 360,
@@ -2831,4 +2831,192 @@ test('chat.js tracks multi-page parallel progress in activeJobBanner and clears 
     chat.render(baseDetail('w2', { id: 'job-3', kind: 'draw' }));
     assert.ok(!els.activeJobBanner.textContent.includes('p1'));
   });
+});
+
+test('gallery.js supports AI refine toggle, guided clean redraw payload, empty-note guard, failure retry, and work-switch reset', async () => {
+  class El {
+    constructor(nodeType, tagOrText) {
+      this.nodeType = nodeType;
+      this.tag = nodeType === 1 ? tagOrText.toLowerCase() : null;
+      this.data = nodeType === 3 ? String(tagOrText) : null;
+      this.className = '';
+      this.dataset = {};
+      this.attrs = {};
+      this.childNodes = [];
+      this.listeners = {};
+      this.value = '';
+      this.checked = false;
+      this.disabled = false;
+      this.hidden = false;
+      this.open = false;
+    }
+    get firstChild() { return this.childNodes[0] || null; }
+    append(...nodes) {
+      for (const n of nodes) this.childNodes.push(typeof n === 'string' ? new El(3, n) : n);
+    }
+    appendChild(child) { this.childNodes.push(child); return child; }
+    removeChild(child) {
+      const idx = this.childNodes.indexOf(child);
+      if (idx !== -1) this.childNodes.splice(idx, 1);
+      return child;
+    }
+    setAttribute(k, v) { this.attrs[k] = String(v); }
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+    addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
+    async trigger(type, ev = {}) {
+      for (const fn of this.listeners[type] || []) await fn({ target: this, ...ev });
+    }
+    get textContent() {
+      return this.nodeType === 3 ? this.data : this.childNodes.map((c) => c.textContent).join('');
+    }
+    set textContent(v) {
+      this.childNodes = v === '' ? [] : [new El(3, String(v))];
+    }
+  }
+
+  const paneGallery = new El(1, 'div');
+  const prevDoc = globalThis.document;
+  const prevFetch = globalThis.fetch;
+  const postCalls = [];
+  let jobSeq = 0;
+
+  globalThis.document = {
+    getElementById: (id) => (id === 'paneGallery' ? paneGallery : null),
+    createElement: (tag) => new El(1, tag),
+    createTextNode: (text) => new El(3, text),
+  };
+  globalThis.fetch = async (url, opts = {}) => {
+    if (opts.method === 'POST') {
+      jobSeq += 1;
+      const body = opts.body ? JSON.parse(opts.body) : null;
+      postCalls.push({ url, body });
+      const kind = url.endsWith('/redraw') ? 'redraw' : 'revise';
+      return {
+        ok: true, status: 200,
+        headers: { get: () => 'application/json' },
+        json: async () => ({ id: `job-${jobSeq}`, kind, status: 'running' }),
+      };
+    }
+    return { ok: false, status: 404, headers: { get: () => '' }, blob: async () => ({}) };
+  };
+
+  try {
+    const { createGallery } = await loadGalleryModule();
+    const notices = [];
+    const makeWork = (wid, cid) => ({
+      work: { id: wid, project_id: null },
+      active_job: null,
+      pages: [{
+        page_key: 'p1',
+        display_mark: '1/1',
+        role: 'main',
+        image_attempts: 1,
+        adopted_candidate_id: null,
+        candidates: [{
+          id: cid,
+          text_check: {
+            decision: 'differ',
+            summary: '发现 1 处差异。',
+            issues: [
+              { id: 'iss-1', kind: 'difference', severity: 'major', location: '第 1 格 · 对白 1', observed: '错字', expected: '正字', instruction: '改为正字' },
+            ],
+          },
+          review: null,
+        }],
+      }],
+    });
+    const w1 = makeWork('w1', 'cand-1');
+    const gallery = createGallery({
+      onNotify: (msg, kind) => notices.push({ msg, kind }),
+      onRefreshWork: async () => gallery.render({ ...w1, active_job: { id: `job-${jobSeq}` } }),
+      onOpenLightbox: () => {},
+    });
+    gallery.render(w1);
+
+    const findByClass = (root, cls) => findElements(root).filter((n) => n.className.split(/\s+/).includes(cls));
+    const findButton = (root, text) => findElements(root, 'button').find((b) => b.textContent === text);
+    const findNoteInput = (root) => findElements(root, 'input').find((i) => i.attrs.type === 'text');
+    const findIssueChecks = (root) => findByClass(root, 'issue-item').map((lbl) => findElements(lbl, 'input')[0]);
+    const findRefineCheck = (root) => findElements(root, 'label')
+      .find((lbl) => lbl.textContent.includes('先由 AI 看图润色定位指令'))
+      ?.childNodes.find((n) => n.tag === 'input');
+
+    // Default refine checkbox is unchecked
+    const refineChk0 = findRefineCheck(paneGallery);
+    assert.ok(refineChk0, 'AI refine checkbox must render');
+    assert.equal(refineChk0.checked, false);
+
+    // 1. Clicking 带说明重画此页 with empty note & no checked issues shows friendly reminder without POST
+    await findButton(paneGallery, '带说明重画此页').trigger('click');
+    assert.equal(postCalls.length, 0);
+    assert.ok(notices.some((n) => n.msg.includes('请先填写补充说明或勾选问题') && n.msg.includes('重画此页')));
+
+    // 2. Check issue + fill note + enable AI refine -> click 带说明重画此页 sends guided redraw payload
+    const chk = findIssueChecks(paneGallery)[0];
+    chk.checked = true;
+    await chk.trigger('change');
+    const noteEl = findNoteInput(paneGallery);
+    noteEl.value = '第1格笔记本顶盖背面不要显示文字';
+    await noteEl.trigger('input');
+    refineChk0.checked = true;
+    await refineChk0.trigger('change');
+
+    await findButton(paneGallery, '带说明重画此页').trigger('click');
+    assert.equal(postCalls.length, 1);
+    assert.equal(postCalls[0].url, '/api/works/w1/pages/p1/redraw');
+    assert.equal(postCalls[0].body.refine_prompt, true);
+    assert.equal(postCalls[0].body.source_candidate_id, 'cand-1');
+    assert.ok(postCalls[0].body.note.includes('第1格笔记本顶盖背面不要显示文字'));
+    assert.ok(postCalls[0].body.note.includes('第 1 格 · 对白 1'));
+    assert.ok(postCalls[0].body.note.includes('改为正字'));
+    assert.equal(findRefineCheck(paneGallery).checked, true);
+
+    // 3. Guided redraw failure preserves note, checked issue, refine checkbox and shows 重试本次重画
+    gallery.onJobFinished({
+      work_id: 'w1',
+      job: {
+        id: 'job-1', kind: 'redraw', status: 'failed', error: '临时绘图超时。',
+        snapshot: { page_keys: ['p1'], note: postCalls[0].body.note, source_candidate_id: 'cand-1' },
+      },
+      error_detail: '错误类型：timeout',
+    });
+    assert.equal(findNoteInput(paneGallery).value, '第1格笔记本顶盖背面不要显示文字');
+    assert.equal(findIssueChecks(paneGallery)[0].checked, true);
+    assert.equal(findRefineCheck(paneGallery).checked, true);
+    const errBox = findByClass(paneGallery, 'page-error-box')[0];
+    assert.ok(errBox);
+    assert.ok(errBox.textContent.includes('你填写的修改意见和勾选已保留'));
+    const retryRedrawBtn = findButton(errBox, '重试本次重画');
+    assert.ok(retryRedrawBtn && !retryRedrawBtn.disabled);
+
+    // 4. Clicking 重试本次重画 resends guided redraw with fresh request_id and refine_prompt=true
+    await retryRedrawBtn.trigger('click');
+    assert.equal(postCalls.length, 2);
+    assert.equal(postCalls[1].url, '/api/works/w1/pages/p1/redraw');
+    assert.equal(postCalls[1].body.refine_prompt, true);
+    assert.equal(postCalls[1].body.source_candidate_id, 'cand-1');
+    assert.notEqual(postCalls[1].body.request_id, postCalls[0].body.request_id);
+
+    // 5. Completing guided redraw clears note and error box
+    gallery.onJobFinished({
+      work_id: 'w1',
+      job: { id: 'job-2', kind: 'redraw', status: 'completed', error: '', snapshot: { page_keys: ['p1'], note: postCalls[1].body.note } },
+      error_detail: '',
+    });
+    assert.equal(findNoteInput(paneGallery).value, '');
+    assert.equal(findByClass(paneGallery, 'page-error-box').length, 0);
+
+    // 6. Revise also forwards refine_prompt=true when checked
+    await findButton(paneGallery, '按勾选问题修此页').trigger('click');
+    assert.equal(postCalls.length, 3);
+    assert.equal(postCalls[2].url, '/api/works/w1/pages/p1/revise');
+    assert.equal(postCalls[2].body.refine_prompt, true);
+
+    // 7. Switching work resets refineByPage to unchecked
+    gallery.render(makeWork('w2', 'cand-2'));
+    assert.equal(findRefineCheck(paneGallery).checked, false);
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.fetch = prevFetch;
+  }
 });

@@ -620,12 +620,82 @@ class PromptsAndSchemaTests(unittest.TestCase):
         for dim in text_check.REVIEW_CRITERIA:
             self.assertIn(dim, vr_p)
         self.assertIn('1/4', vr_p)
+        self.assertIn('物理结构与常识错误', vr_p)
+        self.assertNotIn('本轮未附外部参考图', vr_p)
+        vr_no_ref = prompts.visual_review_prompt(spec, 'p1', has_references=False)
+        self.assertIn('本轮未附外部参考图', vr_no_ref)
+        self.assertIn('不要因缺少参考图而标为 uncertain', vr_no_ref)
 
         pub_p = prompts.publication_prompt(spec, '偏工程师语气', {'titles': 4, 'bodies': 2, 'hashtags': 5})
         self.assertIn('titles 恰好 4 条', pub_p)
         self.assertIn('bodies 恰好 2 条', pub_p)
         self.assertIn('hashtags 恰好 5 组', pub_p)
         self.assertIn('不要按分格逐格复述', pub_p)
+
+    def test_three_layer_physical_common_sense_and_revision_refine_contract(self):
+        spec = _sample_storyboard()
+        # Layer 1: storyboard & page rewrite physical rules
+        sb_p = prompts.storyboard_prompt('素材', [], '保持真实器物结构')
+        rw_p = prompts.page_rewrite_prompt(spec, 'p1', '修正第1格笔记本机位')
+        for text in (sb_p, rw_p):
+            self.assertIn('物理常识与镜头可画性规范', text)
+            self.assertIn('瞬时定格', text)
+            self.assertIn('顶盖背面空白无显示', text)
+            self.assertIn('机身侧面而非掌托前缘', text)
+            self.assertIn('深夜在家不背通勤双肩包', text)
+            self.assertIn('先说话者位于更左侧或更上方', text)
+
+        # Layer 2: full_page_draw_prompt (with & without user_note) and targeted_revision_prompt
+        draw_plain = prompts.full_page_draw_prompt(spec, 'p1')
+        self.assertIn('翻盖笔记本仅内侧有单面屏幕', draw_plain)
+        self.assertIn('机身侧边而非掌托前缘', draw_plain)
+        self.assertNotIn('作者本次干净重画说明', draw_plain)
+
+        draw_guided = prompts.full_page_draw_prompt(spec, 'p1', user_note='第1格改为侧后方视角，顶盖背面空白，电源线插在左侧机身。')
+        self.assertIn('作者本次干净重画说明', draw_guided)
+        self.assertIn('第1格改为侧后方视角，顶盖背面空白，电源线插在左侧机身。', draw_guided)
+
+        rev_p = prompts.targeted_revision_prompt(spec, 'p1', [], user_note='去掉反面屏幕并把线挪到机身侧面')
+        self.assertIn('正向空间与机位关系彻底重绘该局部结构', rev_p)
+        self.assertIn('双屏/顶盖反面显示', rev_p)
+        self.assertIn('从左到右、从上到下的发言阅读顺序', rev_p)
+
+        # Layer 3: review dimensions & criteria cover physical common sense + no-reference rule
+        for mapping in (prompts._REVIEW_DIMENSIONS, text_check.REVIEW_CRITERIA):
+            self.assertIn('双屏/顶盖反面显示', mapping['meaning'])
+            self.assertIn('接口错插掌托前缘', mapping['meaning'])
+            self.assertIn('未附参考图时仅对照分镜角色与场景设定', mapping['reference'])
+            self.assertIn('uncertain', mapping['reference'])
+
+        # Vision-assisted revision_refine_prompt & REVISION_REFINE_SCHEMA
+        valid_refine = {
+            'diagnosis': '第1格笔记本顶盖背面出现多余屏幕且电源线插在掌托前缘。',
+            'recommended_mode': 'clean_redraw',
+            'positive_instruction': '第1格采用角色右后方 3/4 视角，翻盖笔记本仅内侧屏幕面向阿明，外侧顶盖纯灰空白，充电线接入机身左侧接口。',
+        }
+        parsed = validate_json_output(json.dumps(valid_refine, ensure_ascii=False), prompts.REVISION_REFINE_SCHEMA)
+        self.assertEqual(parsed['recommended_mode'], 'clean_redraw')
+        for bad_refine in (
+            {**valid_refine, 'recommended_mode': 'invalid_mode'},
+            {**valid_refine, 'diagnosis': ''},
+            {**valid_refine, 'positive_instruction': ''},
+            {**valid_refine, 'extra': 1},
+        ):
+            with self.assertRaises(ExecutionError):
+                validate_json_output(json.dumps(bad_refine, ensure_ascii=False), prompts.REVISION_REFINE_SCHEMA)
+
+        ref_revise = prompts.revision_refine_prompt(
+            spec, 'p1',
+            [{'id': 'm1', 'location': '第1格', 'observed': '双面屏', 'expected': '单面屏', 'instruction': '重画笔记本'}],
+            user_note='不要双屏，充电线别插前面', target_mode='revise',
+        )
+        self.assertIn('基于当前画稿定向修订（revise）', ref_revise)
+        self.assertIn('不要双屏，充电线别插前面', ref_revise)
+        self.assertIn('绝对不要篡改本页原稿文案', ref_revise)
+
+        ref_redraw = prompts.revision_refine_prompt(spec, 'p1', [], user_note='深夜在家别背双肩包', target_mode='clean_redraw')
+        self.assertIn('全新干净重画（clean_redraw，不沿用旧图）', ref_redraw)
+        self.assertIn('深夜在家别背双肩包', ref_redraw)
 
     def test_module_import_boundaries_are_pure(self):
         forbidden = {'os', 'pathlib', 'sqlite3', 'subprocess', 'urllib', 'http', 'creative', 'assessment', 'production', 'execution', 'contracts', 'store'}
