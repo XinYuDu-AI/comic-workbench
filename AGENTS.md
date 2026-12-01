@@ -34,6 +34,18 @@
 
 日常只保留一个正式版本，更新沿用原入口；验收包与测试库用完清理，涉及真实作品的回退快照单独保管。
 
+## 多 Agent 协作开发工作流
+
+除纯问答或单行文案勘误外，仓库内所有代码、配置与文档改动默认执行多 Agent 分阶段闭环，无需用户每次重复说明。详细执行手册、契约模板与验收清单见 `.agents/skills/staged-delivery/SKILL.md`。
+
+- **标准闭环**：`Main Agent（统筹拆解与集成）→ Subagent A（子任务执行）→ Subagent B（独立测试与验收）→ Main Agent（全量集成测试、终验与原子 commit）→ 推进下一阶段`。
+- **角色边界**：
+  - **Main Agent**：拆解阶段目标、允许改动范围与明确验收标准，分派任务并审阅 A/B 汇报，执行全量集成测试与最终验收，通过后做本地原子 `git commit`；未经用户明确要求不 `git push`、不替换 `dist/漫画工作台.app`。
+  - **Subagent A（执行者）**：严格按子任务边界实现代码与对应单测并完成自测，不执行 `git commit` 或 `git push`。
+  - **Subagent B（独立验收者）**：只读验收、不修改仓库文件；必须直接审阅 `git diff`、核对验收标准与 `AGENTS.md`/`CONTRIBUTING.md` 红线、独立运行测试与静态检查，输出明确的 `VERDICT: PASS` 或 `VERDICT: REJECT` 与逐项证据（反确认偏差，不盲信 A 自述）。
+- **返工熔断**：若 Subagent B 给出 `REJECT`，由 Main Agent 整理缺陷回传 Subagent A 修复并交由 B 复验；单个子任务最多返工 **2 轮**，超限则由 Main Agent 介入诊断或升级向用户说明。
+- **并行边界**：前后强依赖任务顺序推进；同一阶段内修改文件互不重叠的独立子任务，允许 Main Agent 派发隔离工作区并行执行并分别配独立 Subagent B 验收，最后由 Main Agent 统一合并与集成验收。
+
 ## 推进与报告
 
 范围内的实现选择由当前执行者决定，完成一小步即继续推进；遇到阻塞如实记录并继续不受影响的部分。修改代码后跑相关回归（`PYTHONDONTWRITEBYTECODE=1 python -B scripts/test_all.py` 与 `ruff check comic_workbench scripts tests`）。
