@@ -14,8 +14,9 @@ export function createChat(cb) {
   const jobBanner = $('activeJobBanner'), interBox = $('interactionsBox');
 
   let workId = null, sending = false, streamText = '', streamNode = null, streamRaf = null, draftTimer = null;
-  let lastSavedDraft = '', lastSavedMaterials = '', progressLine = '', activeJob = null;
+  let lastSavedDraft = '', lastSavedMaterials = '', progressLine = '', activeJob = null, activeJobId = null;
   let draftDirty = false, matDirty = false, pendingUserText = '', lastMsgCount = 0;
+  const pageProgress = new Map();
 
   const clearDraftTimer = () => { if (draftTimer) { clearTimeout(draftTimer); draftTimer = null; } };
   const cancelStreamFrame = () => { if (streamRaf !== null) { (typeof cancelAnimationFrame === 'function' ? cancelAnimationFrame : clearTimeout)(streamRaf); streamRaf = null; } };
@@ -55,13 +56,21 @@ export function createChat(cb) {
   }
   const clearStream = () => { cancelStreamFrame(); streamText = ''; streamNode = null; };
 
+  const formatProgress = () => {
+    if (pageProgress.size > 1) return [...pageProgress.entries()].map(([pk, msg]) => `${pk}：${msg}`).join(' ｜ ');
+    if (pageProgress.size === 1) { const [[pk, msg]] = pageProgress.entries(); return `${pk} · ${msg}`; }
+    return progressLine;
+  };
+
   function renderJob(job) {
-    activeJob = job || null; clear(jobBanner);
-    if (!activeJob) { jobBanner.hidden = true; progressLine = ''; return; }
+    const nextJobId = job?.id || null;
+    if (!job || nextJobId !== activeJobId) { pageProgress.clear(); progressLine = ''; }
+    activeJob = job || null; activeJobId = nextJobId; clear(jobBanner);
+    if (!activeJob) { jobBanner.hidden = true; return; }
     jobBanner.hidden = false; jobBanner.className = 'job-banner';
-    const label = KIND_LABELS[activeJob.kind] || '正在处理任务';
+    const label = KIND_LABELS[activeJob.kind] || '正在处理任务', summary = formatProgress();
     jobBanner.append(
-      el('div', { className: 'job-banner-info' }, el('span', { className: 'pulse-dot', 'aria-hidden': 'true' }), el('span', { text: progressLine ? `${label}：${progressLine}` : `${label}…` })),
+      el('div', { className: 'job-banner-info' }, el('span', { className: 'pulse-dot', 'aria-hidden': 'true' }), el('span', { text: summary ? `${label}：${summary}` : `${label}…` })),
       el('button', { type: 'button', className: 'sm danger', text: '停止', onClick: async () => {
         try { await api('POST', `/api/jobs/${encodeURIComponent(activeJob.id)}/cancel`, {}); } catch (err) { cb.onNotify(err.message, 'error'); }
       } }),
@@ -108,7 +117,9 @@ export function createChat(cb) {
 
   function updateProgress(payload) {
     if (!activeJob || payload.job_id !== activeJob.id) return;
-    progressLine = [payload.page_key, payload.message, payload.detail].filter(Boolean).join(' · ');
+    const msg = [payload.message, payload.detail].filter(Boolean).join(' · ');
+    if (payload.page_key) { if (msg) pageProgress.set(payload.page_key, msg); }
+    else if (msg) progressLine = msg;
     renderJob(activeJob);
   }
 
@@ -122,7 +133,7 @@ export function createChat(cb) {
 
   function render(detail) {
     const nextId = detail?.work?.id || null, switched = nextId !== workId;
-    if (switched) { clearDraftTimer(); clearStream(); pendingUserText = ''; lastMsgCount = 0; if (refFile) refFile.value = ''; }
+    if (switched) { clearDraftTimer(); clearStream(); pendingUserText = ''; lastMsgCount = 0; pageProgress.clear(); progressLine = ''; activeJobId = null; if (refFile) refFile.value = ''; }
     workId = nextId;
     projectBadge.hidden = !detail?.project;
     if (detail?.project) projectBadge.textContent = `项目 · ${detail.project.name}`;

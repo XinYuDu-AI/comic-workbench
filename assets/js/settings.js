@@ -5,11 +5,15 @@ export function createSettings(cb) {
   let currentSettings = null, draft = null, currentConn = null, currentRuntime = null;
   let models = [], probing = false, saving = false, errMsg = '';
 
-  const toDraft = (s = {}) => ({
-    model: s.model || '', system_prompt: s.system_prompt || '', personal_prompt: s.personal_prompt || '',
-    enable_visual_review: Boolean(s.enable_visual_review), enable_auto_repair: Boolean(s.enable_auto_repair),
-    codex_path: s.codex_path || '',
-  });
+  const toDraft = (s = {}) => {
+    const rawConc = Number(s.draw_concurrency);
+    return {
+      model: s.model || '', system_prompt: s.system_prompt || '', personal_prompt: s.personal_prompt || '',
+      enable_visual_review: Boolean(s.enable_visual_review), enable_auto_repair: Boolean(s.enable_auto_repair),
+      draw_concurrency: Number.isInteger(rawConc) && rawConc >= 1 && rawConc <= 4 ? rawConc : 3,
+      codex_path: s.codex_path || '',
+    };
+  };
 
   function renderModelSelect(selectedModel) {
     const sel = el('select', {
@@ -50,6 +54,16 @@ export function createSettings(cb) {
       id: 'settingsAutoRepair', type: 'checkbox', checked: s.enable_auto_repair,
       onChange: (e) => { if (draft) draft.enable_auto_repair = e.target.checked; },
     });
+    const concSel = el('select', {
+      id: 'settingsDrawConcurrency', className: 'field', 'aria-label': '多页并行绘制数量',
+      onChange: (e) => { if (draft) draft.draw_concurrency = Number(e.target.value) || 3; },
+    },
+      el('option', { value: '1', text: '1 页（串行逐页）' }),
+      el('option', { value: '2', text: '2 页并行' }),
+      el('option', { value: '3', text: '3 页并行（推荐）' }),
+      el('option', { value: '4', text: '4 页并行' }),
+    );
+    concSel.value = String(s.draw_concurrency || 3);
     const pathInput = el('input', {
       id: 'settingsCodexPath', type: 'text', className: 'field', value: s.codex_path, placeholder: '留空自动查找本机 codex',
       onInput: (e) => { if (draft) draft.codex_path = e.target.value; },
@@ -73,6 +87,7 @@ export function createSettings(cb) {
           revision: currentSettings?.revision,
           model: modelSel.value, system_prompt: sysInput.value, personal_prompt: perInput.value,
           enable_visual_review: reviewChk.checked, enable_auto_repair: repairChk.checked,
+          draw_concurrency: Number(concSel.value) || 3,
           codex_path: pathInput.value.trim(),
         };
         draft = { ...payload };
@@ -116,9 +131,11 @@ export function createSettings(cb) {
       ),
 
       el('fieldset', null,
-        el('legend', { text: '核验与修订开关（可选）' }),
+        el('legend', { text: '绘制与核验开关（可选）' }),
+        el('label', { for: 'settingsDrawConcurrency', text: '多页并行绘制数量' }),
+        concSel,
         el('label', { className: 'check-row' }, reviewChk, '绘图后同时执行 5 维视觉深度复核（默认仅轻量盲读核验文字）'),
-        el('label', { className: 'check-row' }, repairChk, '发现明确差异时自动发起一次定向修复'),
+        el('label', { className: 'check-row' }, repairChk, '发现明确文字差异时自动发起一次定向修复（视觉复核建议留待人工审阅）'),
       ),
 
       el('fieldset', null,
@@ -165,6 +182,7 @@ export function createSettings(cb) {
 
   async function open() {
     errMsg = ''; saving = false; probing = false;
+    draft = currentSettings ? toDraft(currentSettings) : null;
     dlg.showModal();
     draw();
     try {

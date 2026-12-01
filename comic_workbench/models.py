@@ -21,6 +21,7 @@ DEFAULT_SYSTEM_PROMPT = (
 DEFAULT_SETTINGS: dict[str, Any] = {
     "codex_path": "", "model": "", "system_prompt": DEFAULT_SYSTEM_PROMPT,
     "personal_prompt": "", "enable_visual_review": False, "enable_auto_repair": False,
+    "draw_concurrency": 3,
 }
 
 DEFAULT_PROJECT_SETTINGS: dict[str, Any] = {

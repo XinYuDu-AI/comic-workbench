@@ -103,6 +103,7 @@ class TestModels(unittest.TestCase):
         self.assertEqual(DEFAULT_SETTINGS["system_prompt"], DEFAULT_SYSTEM_PROMPT)
         self.assertFalse(DEFAULT_SETTINGS["enable_visual_review"])
         self.assertFalse(DEFAULT_SETTINGS["enable_auto_repair"])
+        self.assertEqual(DEFAULT_SETTINGS["draw_concurrency"], 3)
         self.assertEqual(
             DEFAULT_PROJECT_SETTINGS["publication_counts"],
             {"titles": 3, "bodies": 3, "hashtags": 3},
@@ -566,6 +567,31 @@ class TestDatabase(unittest.TestCase):
             reset = db.update_settings({"reset_system": True}, expected_revision=2)
             self.assertEqual(reset["revision"], 3)
             self.assertEqual(reset["system_prompt"], DEFAULT_SYSTEM_PROMPT)
+
+            # draw_concurrency defaults to 3, accepts 1..4, rejects invalid values
+            self.assertEqual(reset["draw_concurrency"], 3)
+            rev = reset["revision"]
+            for valid_conc in (1, 2, 3, 4):
+                res = db.update_settings({"draw_concurrency": valid_conc}, expected_revision=rev)
+                rev = res["revision"]
+                self.assertEqual(res["draw_concurrency"], valid_conc)
+                self.assertEqual(db.get_settings()["draw_concurrency"], valid_conc)
+
+            for bad_conc in (0, 5, -1, True, False, "3", 2.5, None):
+                with self.assertRaises(ValueError, msg=f"should reject {bad_conc!r}") as cm:
+                    db.update_settings({"draw_concurrency": bad_conc}, expected_revision=rev)
+                self.assertIn("并行绘制页数必须是 1 到 4 之间的整数", str(cm.exception))
+            self.assertEqual(db.get_settings()["revision"], rev)
+            self.assertEqual(db.get_settings()["draw_concurrency"], 4)
+
+            # Legacy DB row missing draw_concurrency backfills default 3 on get_settings()
+            legacy_val = {k: v for k, v in DEFAULT_SETTINGS.items() if k != "draw_concurrency"}
+            with db.transaction():
+                db.execute(
+                    "UPDATE settings SET value_json = ? WHERE key = 'app'",
+                    (json.dumps(legacy_val, ensure_ascii=False),),
+                )
+            self.assertEqual(db.get_settings()["draw_concurrency"], 3)
         finally:
             db.close()
 

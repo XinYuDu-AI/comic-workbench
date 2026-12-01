@@ -730,11 +730,17 @@ class TestFullRESTFlowAndSSE(unittest.TestCase):
         st, settings = self.h.json_req("GET", "/api/settings")
         self.assertEqual(st, 200)
         self.assertEqual(settings["revision"], 1)
+        self.assertEqual(settings["draw_concurrency"], 3)
         st, updated_settings = self.h.json_req(
-            "PUT", "/api/settings", {"revision": 1, "personal_prompt": "偏好紧凑镜头"}
+            "PUT", "/api/settings", {"revision": 1, "personal_prompt": "偏好紧凑镜头", "draw_concurrency": 2}
         )
         self.assertEqual(st, 200)
         self.assertEqual(updated_settings["revision"], 2)
+        self.assertEqual(updated_settings["draw_concurrency"], 2)
+        for bad_conc in (0, 5, True, "3"):
+            st, bad_body = self.h.json_req("PUT", "/api/settings", {"revision": 2, "draw_concurrency": bad_conc})
+            self.assertEqual(st, 422, f"should reject draw_concurrency={bad_conc!r}")
+            self.assertIn("并行绘制页数", bad_body["error"])
         st, _ = self.h.json_req(
             "PUT", "/api/settings", {"revision": 1, "personal_prompt": "过期修改"}
         )
@@ -835,6 +841,11 @@ class TestFullRESTFlowAndSSE(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertEqual(rw["revision"], 3)
 
+        # Before draw, page has_current_candidate is False
+        st, pre_detail = self.h.json_req("GET", f"/api/works/{wid}")
+        self.assertEqual(st, 200)
+        self.assertFalse(pre_detail["pages"][0]["has_current_candidate"])
+
         # Draw page (async job) -> candidate.created + candidate.checked
         st, _job = self.h.json_req(
             "POST", f"/api/works/{wid}/draw", {"request_id": "draw-req-1"}
@@ -843,6 +854,7 @@ class TestFullRESTFlowAndSSE(unittest.TestCase):
         self.assertTrue(self.h.app.pipeline.wait_active(timeout=5.0))
         st, detail = self.h.json_req("GET", f"/api/works/{wid}")
         self.assertEqual(st, 200)
+        self.assertTrue(detail["pages"][0]["has_current_candidate"])
         cands = detail["pages"][0]["candidates"]
         self.assertEqual(len(cands), 1)
         cid1 = cands[0]["id"]

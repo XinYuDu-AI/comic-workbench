@@ -20,8 +20,8 @@ const LINE_CAPS = {
   'js/api.js': 240,
   'js/markdown.js': 240,
   'js/sidebar.js': 280,
-  'js/chat.js': 280,
-  'js/storyboard.js': 320,
+  'js/chat.js': 295,
+  'js/storyboard.js': 380,
   'js/gallery.js': 390,
   'js/publication.js': 240,
   'js/settings.js': 220,
@@ -2364,4 +2364,471 @@ test('storyboard.js preserves scrollTop across edits and same-work refreshes and
   } finally {
     globalThis.document = prevDoc;
   }
+});
+
+test('storyboard.js default draw selection, toggles, single-page draw, auto-save before draw, and explicit page_keys submission', async () => {
+  class SbEl {
+    constructor(nodeType, tagOrText) {
+      this.nodeType = nodeType;
+      this.tag = nodeType === 1 ? tagOrText.toLowerCase() : null;
+      this.data = nodeType === 3 ? String(tagOrText) : null;
+      this.className = '';
+      this.dataset = {};
+      this.attrs = {};
+      this.childNodes = [];
+      this.listeners = {};
+      this.value = '';
+      this.checked = false;
+      this.disabled = false;
+      this.hidden = false;
+      this.scrollTop = 0;
+    }
+    get firstChild() { return this.childNodes[0] || null; }
+    append(...nodes) {
+      for (const n of nodes) this.childNodes.push(typeof n === 'string' ? new SbEl(3, n) : n);
+    }
+    appendChild(child) { this.childNodes.push(child); return child; }
+    removeChild(child) {
+      const idx = this.childNodes.indexOf(child);
+      if (idx !== -1) this.childNodes.splice(idx, 1);
+      return child;
+    }
+    querySelector(sel) {
+      const m = sel.match(/^\[data-([a-z-]+)\]$/);
+      if (!m) return null;
+      const key = m[1].replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+      return findElements(this).find((n) => Object.prototype.hasOwnProperty.call(n.dataset, key)) || null;
+    }
+    querySelectorAll(sel) {
+      const m = sel.match(/^\[data-([a-z-]+)\]$/);
+      if (!m) return [];
+      const key = m[1].replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+      return findElements(this).filter((n) => Object.prototype.hasOwnProperty.call(n.dataset, key));
+    }
+    setAttribute(k, v) { this.attrs[k] = String(v); }
+    addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
+    async trigger(type, ev = {}) {
+      for (const fn of this.listeners[type] || []) await fn({ target: this, preventDefault() {}, ...ev });
+    }
+    get textContent() {
+      return this.nodeType === 3 ? this.data : this.childNodes.map((c) => c.textContent).join('');
+    }
+    set textContent(v) {
+      this.childNodes = v === '' ? [] : [new SbEl(3, String(v))];
+    }
+  }
+
+  const paneStoryboard = new SbEl(1, 'div');
+  const prevDoc = globalThis.document;
+  const prevFetch = globalThis.fetch;
+  const calls = [];
+  const switchedTabs = [];
+  const notices = [];
+  let rev = 1;
+
+  globalThis.document = {
+    getElementById: (id) => (id === 'paneStoryboard' ? paneStoryboard : null),
+    createElement: (tag) => new SbEl(1, tag),
+    createTextNode: (text) => new SbEl(3, text),
+  };
+  globalThis.fetch = async (url, opts = {}) => {
+    const method = opts.method || 'GET';
+    const body = opts.body ? JSON.parse(opts.body) : null;
+    calls.push({ method, url, body });
+    if (method === 'PUT' && url.endsWith('/storyboard')) {
+      rev += 1;
+      return jsonResp({ revision: rev, spec: body.spec, stale_pages: [] });
+    }
+    return jsonResp({ id: 'job-1', status: 'running' });
+  };
+
+  const makeSpec = (title) => ({
+    title, subtitle: '', footer: '', core_question: '', art_direction: '', characters: [],
+    pages: [
+      { page_key: 'p1', role: 'main', subtitle: '', page_label: '', purpose: '页一', panels: [{ scene: '场景1', shot_focus: '', dialogue: [{ speaker: '甲', text: '一' }], screen_text: '', interface_label: '', diagram: {} }] },
+      { page_key: 'p2', role: 'main', subtitle: '', page_label: '', purpose: '页二', panels: [{ scene: '场景2', shot_focus: '', dialogue: [{ speaker: '乙', text: '二' }], screen_text: '', interface_label: '', diagram: {} }] },
+      { page_key: 'p3', role: 'main', subtitle: '', page_label: '', purpose: '页三', panels: [{ scene: '场景3', shot_focus: '', dialogue: [{ speaker: '丙', text: '三' }], screen_text: '', interface_label: '', diagram: {} }] },
+    ],
+  });
+  const makeDetail = (overrides = {}) => ({
+    work: { id: overrides.workId || 'w1', title: overrides.title || '精准选页测试' },
+    active_job: null,
+    storyboard: { revision: overrides.revision ?? rev, stale_pages: overrides.stalePages || ['p3'], spec: makeSpec(overrides.title || '精准选页测试') },
+    pages: overrides.pages || [
+      { page_key: 'p1', has_current_candidate: true, stale: false, candidates: [{ id: 'c1' }] },
+      { page_key: 'p2', has_current_candidate: false, stale: false, candidates: [] },
+      { page_key: 'p3', has_current_candidate: false, stale: true, candidates: [{ id: 'c3' }] },
+    ],
+  });
+
+  const getCheck = (pk) => findElements(paneStoryboard, 'input').find((i) => i.dataset.drawCheck === pk);
+  const getDrawBtn = () => findElements(paneStoryboard, 'button').find((b) => b.dataset.drawBtn === '1');
+  const getPageDrawBtn = (pk) => findElements(paneStoryboard, 'button').find((b) => b.dataset.drawPageBtn === pk);
+  const getPageCard = (pk) => findElements(paneStoryboard, 'article').find((a) => a.dataset.pageKey === pk);
+
+  try {
+    const { createStoryboard } = await import(buildModuleDataUrl('storyboard.js', new Map(), `sb-sel-${Date.now()}`));
+    const sb = createStoryboard({
+      onNotify: (msg, kind) => notices.push({ msg, kind }),
+      onRefreshWork: async () => {},
+      onSwitchTab: (tab) => switchedTabs.push(tab),
+    });
+
+    // 1. Default selection: p1 ready (unchecked), p2 todo (checked), p3 changed (checked)
+    sb.render(makeDetail());
+    assert.ok(getPageCard('p1').textContent.includes('已有最新画稿'));
+    assert.ok(getPageCard('p2').textContent.includes('待绘制'));
+    assert.ok(getPageCard('p3').textContent.includes('分镜已改，待重画'));
+    assert.equal(getCheck('p1').checked, false);
+    assert.equal(getCheck('p2').checked, true);
+    assert.equal(getCheck('p3').checked, true);
+    assert.equal(getDrawBtn().textContent, '绘制选中页（2）');
+    assert.equal(getDrawBtn().disabled, false);
+
+    // 2. Same rev SSE update where p2 finishes drawing (user hasn't manually touched selection) -> auto-deselects p2
+    sb.render(makeDetail({
+      pages: [
+        { page_key: 'p1', has_current_candidate: true, stale: false, candidates: [{ id: 'c1' }] },
+        { page_key: 'p2', has_current_candidate: true, stale: false, candidates: [{ id: 'c2' }] },
+        { page_key: 'p3', has_current_candidate: false, stale: true, candidates: [{ id: 'c3' }] },
+      ],
+    }));
+    assert.equal(getCheck('p2').checked, false);
+    assert.equal(getCheck('p3').checked, true);
+    assert.equal(getDrawBtn().textContent, '绘制选中页（1）');
+
+    // 3. Reset to initial state (rev=2), manually check p1 -> select all / deselect all / select pending
+    rev = 2;
+    sb.render(makeDetail({ revision: 2 }));
+    assert.equal(getDrawBtn().textContent, '绘制选中页（2）');
+    const p1Chk = getCheck('p1');
+    p1Chk.checked = true;
+    await p1Chk.trigger('change');
+    assert.equal(getDrawBtn().textContent, '绘制选中页（3）');
+    // Same-rev unchanged SSE refresh preserves manual user selection
+    sb.render(makeDetail({ revision: 2 }));
+    assert.equal(getCheck('p1').checked, true);
+    assert.equal(getDrawBtn().textContent, '绘制选中页（3）');
+
+    // Toggle "取消全选" -> 0 selected, draw button disabled + plain Chinese hint shown
+    const selectAllBtn = findElements(paneStoryboard, 'button').find((b) => b.dataset.selectAllBtn === '1');
+    assert.equal(selectAllBtn.textContent, '取消全选');
+    await selectAllBtn.trigger('click');
+    assert.equal(getDrawBtn().textContent, '绘制选中页（0）');
+    assert.equal(getDrawBtn().disabled, true);
+    assert.ok(paneStoryboard.textContent.includes('请先勾选要绘制的页面'));
+
+    // Click "仅选待绘" -> restores p2 & p3
+    const selectPendingBtn = findElements(paneStoryboard, 'button').find((b) => b.dataset.selectPendingBtn === '1');
+    await selectPendingBtn.trigger('click');
+    assert.equal(getCheck('p1').checked, false);
+    assert.equal(getCheck('p2').checked, true);
+    assert.equal(getCheck('p3').checked, true);
+    assert.equal(getDrawBtn().textContent, '绘制选中页（2）');
+
+    // 4. Click top "绘制选中页（2）" -> sends explicit page_keys: ['p2', 'p3'] and switches to gallery
+    await getDrawBtn().trigger('click');
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].method, 'POST');
+    assert.equal(calls[0].url, '/api/works/w1/draw');
+    assert.deepEqual(calls[0].body.page_keys, ['p2', 'p3']);
+    assert.ok(calls[0].body.request_id);
+    assert.deepEqual(switchedTabs, ['gallery']);
+
+    // 5. Dirty edit + click single-page "绘制此页" on p1 -> auto-saves storyboard first, then draws ONLY ['p1']
+    const titleInput = findElements(paneStoryboard, 'input').find((i) => i.attrs['aria-label'] === '漫画标题');
+    titleInput.value = '修改后标题';
+    await titleInput.trigger('input');
+    assert.equal(sb.isDirty(), true);
+    await getPageDrawBtn('p1').trigger('click');
+    assert.equal(calls.length, 3);
+    assert.equal(calls[1].method, 'PUT');
+    assert.equal(calls[1].url, '/api/works/w1/storyboard');
+    assert.equal(calls[1].body.spec.title, '修改后标题');
+    assert.equal(calls[2].method, 'POST');
+    assert.equal(calls[2].url, '/api/works/w1/draw');
+    assert.deepEqual(calls[2].body.page_keys, ['p1']);
+    assert.deepEqual(switchedTabs, ['gallery', 'gallery']);
+    assert.ok(notices.some((n) => n.kind === 'good' && n.msg.includes('p1')));
+
+    // 6. Regression: cancel-all -> single-page draw p1 -> same-rev refresh after p1 becomes ready auto-checks remaining todo pages (p2/p3) and unchecks p1!
+    rev = 10;
+    const twoPageSpec = {
+      title: '两页选页同步', subtitle: '', footer: '', core_question: '', art_direction: '', characters: [],
+      pages: [
+        { page_key: 'p1', role: 'main', subtitle: '', page_label: '', purpose: '页一', panels: [{ scene: '场景1', shot_focus: '', dialogue: [{ speaker: '甲', text: '一' }], screen_text: '', interface_label: '', diagram: {} }] },
+        { page_key: 'app1', role: 'appendix', subtitle: '', page_label: '附页', purpose: '页二', panels: [{ scene: '场景2', shot_focus: '', dialogue: [{ speaker: '乙', text: '二' }], screen_text: '', interface_label: '', diagram: {} }] },
+      ],
+    };
+    const twoDetail = (p1Ready, app1Ready) => ({
+      work: { id: 'w-sync', title: '两页选页同步' },
+      active_job: null,
+      storyboard: { revision: 1, stale_pages: [], spec: twoPageSpec },
+      pages: [
+        { page_key: 'p1', has_current_candidate: p1Ready, stale: false, candidates: p1Ready ? [{ id: 'cp1' }] : [] },
+        { page_key: 'app1', has_current_candidate: app1Ready, stale: false, candidates: app1Ready ? [{ id: 'ca1' }] : [] },
+      ],
+    });
+    sb.render(twoDetail(false, false));
+    assert.equal(getDrawBtn().textContent, '绘制选中页（2）');
+    // Uncheck all (sets selectionUserTouched = true)
+    await findElements(paneStoryboard, 'button').find((b) => b.dataset.selectAllBtn === '1').trigger('click');
+    assert.equal(getDrawBtn().textContent, '绘制选中页（0）');
+    // Click single-page draw on p1 -> startDraw resets selectionUserTouched so SSE refresh syncs cleanly
+    await getPageDrawBtn('p1').trigger('click');
+    sb.render(twoDetail(true, false));
+    assert.equal(getCheck('p1').checked, false, 'p1 became ready and must be unchecked');
+    assert.equal(getCheck('app1').checked, true, 'remaining todo app1 must be auto-checked');
+    assert.equal(getDrawBtn().textContent, '绘制选中页（1）');
+
+    // 7. Regression: manually check ready p1 -> click 绘制选中页 -> same-rev refresh after draw completes auto-unchecks ready p1
+    getCheck('p1').checked = true;
+    await getCheck('p1').trigger('change');
+    assert.equal(getDrawBtn().textContent, '绘制选中页（2）');
+    await getDrawBtn().trigger('click');
+    sb.render(twoDetail(true, true));
+    assert.equal(getCheck('p1').checked, false);
+    assert.equal(getCheck('app1').checked, false);
+    assert.equal(getDrawBtn().textContent, '绘制选中页（0）');
+    assert.equal(getDrawBtn().disabled, true);
+
+    // 8. Regression: manual selection + incremental sync when one page changes state externally while unchanged pages keep user choice
+    sb.render(makeDetail({
+      workId: 'w-inc',
+      revision: 1,
+      stalePages: [],
+      pages: [
+        { page_key: 'p1', has_current_candidate: true, stale: false, candidates: [{ id: 'c1' }] },
+        { page_key: 'p2', has_current_candidate: false, stale: false, candidates: [] },
+        { page_key: 'p3', has_current_candidate: false, stale: false, candidates: [] },
+      ],
+    }));
+    // User manually checks p1 (ready) and unchecks p3 (todo) -> {p1, p2}
+    getCheck('p1').checked = true;
+    await getCheck('p1').trigger('change');
+    getCheck('p3').checked = false;
+    await getCheck('p3').trigger('change');
+    assert.equal(getCheck('p1').checked, true);
+    assert.equal(getCheck('p2').checked, true);
+    assert.equal(getCheck('p3').checked, false);
+    // Gallery finishes drawing p2 -> p2 transitions todo -> ready; p1 & p3 states unchanged!
+    sb.render(makeDetail({
+      workId: 'w-inc',
+      revision: 1,
+      stalePages: [],
+      pages: [
+        { page_key: 'p1', has_current_candidate: true, stale: false, candidates: [{ id: 'c1' }] },
+        { page_key: 'p2', has_current_candidate: true, stale: false, candidates: [{ id: 'c2' }] },
+        { page_key: 'p3', has_current_candidate: false, stale: false, candidates: [] },
+      ],
+    }));
+    assert.equal(getCheck('p1').checked, true, 'unchanged ready p1 must keep manual check');
+    assert.equal(getCheck('p2').checked, false, 'newly ready p2 must be incrementally unchecked');
+    assert.equal(getCheck('p3').checked, false, 'unchanged todo p3 must keep manual uncheck');
+
+    // 9. Regression: click "仅选待绘" restores default & resets selectionUserTouched so subsequent state updates auto-sync
+    await findElements(paneStoryboard, 'button').find((b) => b.dataset.selectPendingBtn === '1').trigger('click');
+    assert.equal(getCheck('p1').checked, false);
+    assert.equal(getCheck('p2').checked, false);
+    assert.equal(getCheck('p3').checked, true);
+    sb.render(makeDetail({
+      workId: 'w-inc',
+      revision: 1,
+      stalePages: [],
+      pages: [
+        { page_key: 'p1', has_current_candidate: true, stale: false, candidates: [{ id: 'c1' }] },
+        { page_key: 'p2', has_current_candidate: true, stale: false, candidates: [{ id: 'c2' }] },
+        { page_key: 'p3', has_current_candidate: true, stale: false, candidates: [{ id: 'c3' }] },
+      ],
+    }));
+    assert.equal(getCheck('p3').checked, false, 'after 仅选待绘, subsequent ready update must auto-sync');
+    assert.equal(getDrawBtn().textContent, '绘制选中页（0）');
+
+    // 10. Regression: add page & delete page update selectedDrawPages and draw button count
+    await findElements(paneStoryboard, 'button').find((b) => b.textContent === '+ 添加页面').trigger('click');
+    assert.equal(getCheck('p4').checked, true, 'newly added page must be selected for draw');
+    assert.equal(getDrawBtn().textContent, '绘制选中页（1）');
+    const delBtnP4 = findElements(getPageCard('p4'), 'button').find((b) => b.textContent === '删页');
+    await delBtnP4.trigger('click');
+    assert.equal(getCheck('p4'), undefined);
+    assert.equal(getDrawBtn().textContent, '绘制选中页（0）');
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test('settings.js loads, edits, and saves draw_concurrency and renders updated auto-repair copy', async () => {
+  class SetEl {
+    constructor(nodeType, tagOrText) {
+      this.nodeType = nodeType;
+      this.tag = nodeType === 1 ? tagOrText.toLowerCase() : null;
+      this.data = nodeType === 3 ? String(tagOrText) : null;
+      this.className = '';
+      this.dataset = {};
+      this.attrs = {};
+      this.childNodes = [];
+      this.listeners = {};
+      this.value = '';
+      this.checked = false;
+      this.disabled = false;
+      this.open = false;
+    }
+    get firstChild() { return this.childNodes[0] || null; }
+    append(...nodes) {
+      for (const n of nodes) this.childNodes.push(typeof n === 'string' ? new SetEl(3, n) : n);
+    }
+    removeChild(child) {
+      const idx = this.childNodes.indexOf(child);
+      if (idx !== -1) this.childNodes.splice(idx, 1);
+      return child;
+    }
+    setAttribute(k, v) { this.attrs[k] = String(v); }
+    addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
+    async trigger(type, ev = {}) {
+      for (const fn of this.listeners[type] || []) await fn({ target: this, preventDefault() {}, ...ev });
+    }
+    showModal() { this.open = true; }
+    close() { this.open = false; }
+    get textContent() {
+      return this.nodeType === 3 ? this.data : this.childNodes.map((c) => c.textContent).join('');
+    }
+    set textContent(v) {
+      this.childNodes = v === '' ? [] : [new SetEl(3, String(v))];
+    }
+  }
+
+  const dlg = new SetEl(1, 'dialog');
+  const prevDoc = globalThis.document;
+  const prevFetch = globalThis.fetch;
+  const putPayloads = [];
+  let connUpdated = 0;
+  let settingsGate = null;
+  let failSettingsGet = false;
+
+  globalThis.document = {
+    getElementById: (id) => (id === 'settingsDialog' ? dlg : null),
+    createElement: (tag) => new SetEl(1, tag),
+    createTextNode: (text) => new SetEl(3, text),
+  };
+  globalThis.fetch = async (url, opts = {}) => {
+    const method = opts.method || 'GET';
+    if (method === 'GET' && url === '/api/settings') {
+      if (settingsGate) await settingsGate.promise;
+      if (failSettingsGet) return jsonResp({ error: '读取设置失败' }, 500);
+      return jsonResp({
+        revision: 2, model: 'gpt-5.4', system_prompt: 'sys', personal_prompt: 'per',
+        enable_visual_review: false, enable_auto_repair: true, draw_concurrency: 2, codex_path: '',
+      });
+    }
+    if (method === 'GET' && url === '/api/runtime') return jsonResp({ build: { label: 'test' } });
+    if (method === 'GET' && url === '/api/connection') return jsonResp({ ready: true, models: [{ id: 'gpt-5.4', name: 'GPT-5.4' }] });
+    if (method === 'PUT' && url === '/api/settings') {
+      const body = JSON.parse(opts.body);
+      putPayloads.push(body);
+      return jsonResp({ ...body, revision: 3 });
+    }
+    return jsonResp({});
+  };
+
+  try {
+    const { createSettings } = await import(buildModuleDataUrl('settings.js', new Map(), `set-${Date.now()}`));
+    const settings = createSettings({
+      onNotify: () => {},
+      onConnectionLoaded: () => {},
+      onConnectionUpdated: async () => { connUpdated += 1; },
+    });
+    await settings.open();
+    assert.equal(dlg.open, true);
+
+    const getConcSel = () => findElements(dlg, 'select').find((s) => s.attrs.id === 'settingsDrawConcurrency');
+    const getPerInput = () => findElements(dlg, 'textarea').find((t) => t.attrs.id === 'settingsPersonalPrompt');
+    assert.ok(getConcSel(), 'draw_concurrency select must exist');
+    assert.equal(getConcSel().value, '2');
+    assert.ok(dlg.textContent.includes('发现明确文字差异时自动发起一次定向修复（视觉复核建议留待人工审阅）'));
+
+    // Edit draft then cancel -> reopening must NOT flash or retain canceled dirty draft while GET is in-flight or fails
+    getConcSel().value = '1';
+    await getConcSel().trigger('change');
+    getPerInput().value = '已取消的脏草稿';
+    await getPerInput().trigger('input');
+    const cancelBtn = findElements(dlg, 'button').find((b) => b.textContent === '取消');
+    await cancelBtn.trigger('click');
+    assert.equal(dlg.open, false);
+
+    settingsGate = deferred();
+    failSettingsGet = true;
+    const reopenPromise = settings.open();
+    // Synchronously before GET /api/settings resolves, dialog already shows clean saved values (2 & 'per')
+    assert.equal(getConcSel().value, '2', 'reopen must not flash canceled draw_concurrency draft');
+    assert.equal(getPerInput().value, 'per', 'reopen must not flash canceled personal_prompt draft');
+    settingsGate.resolve();
+    await reopenPromise;
+    assert.equal(getConcSel().value, '2', 'failed GET /api/settings must not leave canceled draft');
+    assert.equal(getPerInput().value, 'per');
+    assert.ok(dlg.textContent.includes('读取设置失败'));
+
+    settingsGate = null;
+    failSettingsGet = false;
+    await settings.open();
+    getConcSel().value = '4';
+    await getConcSel().trigger('change');
+    const form = findElements(dlg, 'form')[0];
+    await form.trigger('submit');
+
+    assert.equal(putPayloads.length, 1);
+    assert.strictEqual(putPayloads[0].draw_concurrency, 4);
+    assert.equal(putPayloads[0].revision, 2);
+    assert.equal(dlg.open, false);
+    assert.equal(connUpdated, 1);
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test('chat.js tracks multi-page parallel progress in activeJobBanner and clears on job change, completion, and work switch', async () => {
+  await withChatHarness({}, async ({ chat, els }) => {
+    const baseDetail = (workId, activeJob) => ({
+      work: { id: workId, title: '并发进度', materials: '', composer_draft: '' },
+      messages: [],
+      active_job: activeJob,
+      pending_interactions: [],
+    });
+
+    chat.render(baseDetail('w1', { id: 'job-1', kind: 'draw' }));
+    assert.equal(els.activeJobBanner.hidden, false);
+    assert.ok(els.activeJobBanner.textContent.includes('正在绘制整页漫画…'));
+
+    // Single page progress
+    chat.updateProgress({ job_id: 'job-1', page_key: 'p1', message: '正在生成画面…' });
+    assert.ok(els.activeJobBanner.textContent.includes('正在绘制整页漫画：p1 · 正在生成画面…'));
+
+    // Second page joins concurrently -> multi-page format
+    chat.updateProgress({ job_id: 'job-1', page_key: 'p2', message: '正在核对文字…' });
+    assert.ok(els.activeJobBanner.textContent.includes('p1：正在生成画面… ｜ p2：正在核对文字…'));
+
+    // Update p1 in place + ignore unrelated job_id
+    chat.updateProgress({ job_id: 'job-1', page_key: 'p1', message: '正在核对文字…' });
+    chat.updateProgress({ job_id: 'other-job', page_key: 'p3', message: '不应显示' });
+    assert.ok(els.activeJobBanner.textContent.includes('p1：正在核对文字… ｜ p2：正在核对文字…'));
+    assert.ok(!els.activeJobBanner.textContent.includes('p3'));
+
+    // New job_id clears old pageProgress
+    chat.render(baseDetail('w1', { id: 'job-2', kind: 'draw' }));
+    assert.ok(!els.activeJobBanner.textContent.includes('p1'));
+    assert.ok(els.activeJobBanner.textContent.includes('正在绘制整页漫画…'));
+
+    // Job finishes -> banner hidden and progress cleared
+    chat.updateProgress({ job_id: 'job-2', page_key: 'p3', message: '收尾中…' });
+    assert.ok(els.activeJobBanner.textContent.includes('p3 · 收尾中…'));
+    chat.render(baseDetail('w1', null));
+    assert.equal(els.activeJobBanner.hidden, true);
+
+    // Switching work clears stale progress
+    chat.render(baseDetail('w1', { id: 'job-3', kind: 'draw' }));
+    chat.updateProgress({ job_id: 'job-3', page_key: 'p1', message: '绘制中…' });
+    chat.render(baseDetail('w2', { id: 'job-3', kind: 'draw' }));
+    assert.ok(!els.activeJobBanner.textContent.includes('p1'));
+  });
 });

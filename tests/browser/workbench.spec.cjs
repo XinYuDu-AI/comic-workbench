@@ -242,6 +242,9 @@ test('desktop projects, trash restore, and settings persistence', async ({ page 
   await expect(dlg).toBeVisible();
   await dlg.getByRole('button', { name: '检查可用模型' }).click();
   await dlg.getByLabel('Codex 模型').selectOption('fixture-b');
+  await expect(dlg.getByLabel('多页并行绘制数量')).toHaveValue('3');
+  await dlg.getByLabel('多页并行绘制数量').selectOption('2');
+  await expect(dlg).toContainText('发现明确文字差异时自动发起一次定向修复（视觉复核建议留待人工审阅）');
   await dlg.getByText('运行详情', { exact: true }).click();
   await expect(dlg.locator('#runtimeInfo')).toContainText(root);
   await dlg.getByRole('button', { name: '保存设置' }).click();
@@ -249,6 +252,14 @@ test('desktop projects, trash restore, and settings persistence', async ({ page 
 
   const saved = await (await page.request.get(`${session.base}/api/settings`, { headers })).json();
   expect(saved.model).toBe('fixture-b');
+  expect(saved.draw_concurrency).toBe(2);
+  if (writable) {
+    const restoreRes = await page.request.put(`${session.base}/api/settings`, {
+      headers,
+      data: { revision: saved.revision, draw_concurrency: 3 },
+    });
+    expect(restoreRes.ok()).toBeTruthy();
+  }
   expect(errors).toEqual([]);
 });
 
@@ -645,6 +656,108 @@ test('desktop multi-page gallery preserves scroll anchor on candidate switch, ad
     await selectFixtureWork(page);
     await expect(pane.locator('article')).toHaveCount(2);
     await expect.poll(() => pane.evaluate((el) => el.scrollTop)).toBe(0);
+    expect(errors).toEqual([]);
+  } finally {
+    await page.request.delete(`${session.base}/api/works/${encodeURIComponent(workId)}`, { headers });
+    await page.request.post(`${session.base}/api/trash/empty`, { headers, data: { kind: 'work', id: workId } });
+  }
+});
+
+test('desktop storyboard selective draw checkboxes, single-page draw, and selected-pages batch draw', async ({ page }) => {
+  test.skip(!writable, 'Only mutate isolated fixture library');
+  const createdRes = await page.request.post(`${session.base}/api/works`, { headers, data: { title: '分镜精准选页回归', project_id: null } });
+  expect(createdRes.ok()).toBeTruthy();
+  const createdWork = await createdRes.json();
+  const workId = createdWork.id;
+
+  const waitWorkIdle = async (predicate) => {
+    let detail = null;
+    await expect.poll(async () => {
+      detail = await apiGet(page.request, `/api/works/${encodeURIComponent(workId)}`);
+      return !detail.active_job && predicate(detail);
+    }, { timeout: 20000 }).toBeTruthy();
+    return detail;
+  };
+
+  try {
+    const spec = {
+      title: '分镜精准选页回归',
+      subtitle: '单页直画与勾选批绘测试',
+      footer: '知识漫画工坊',
+      core_question: '如何精准只画需要的页面？',
+      art_direction: '暖白纸面手绘线稿',
+      characters: [{ name: '馆长', appearance: '蓝色围巾的图书管理员' }],
+      pages: [
+        {
+          page_key: 'p1', role: 'main', subtitle: '', page_label: '', purpose: '目录卡片对比',
+          panels: [{ scene: '馆长展示索引目录柜', shot_focus: '中景', dialogue: [{ speaker: '馆长', text: '目录卡片帮你快速定位书架' }], interface_label: '索引目录柜', screen_text: 'SELECT * FROM catalog', diagram: {} }],
+        },
+        {
+          page_key: 'app1', role: 'appendix', subtitle: '一页总结', page_label: '总结附页', purpose: '回顾核心要点',
+          panels: [{ scene: '馆长在白板前总结两步查书流程', shot_focus: '全景', dialogue: [{ speaker: '馆长', text: '先查索引再取书' }], interface_label: '要点回顾', screen_text: 'O(log N)', diagram: {} }],
+        },
+      ],
+    };
+    expect((await page.request.put(`${session.base}/api/works/${encodeURIComponent(workId)}/storyboard`, { headers, data: { spec } })).ok()).toBeTruthy();
+
+    const errors = await openWorkbench(page);
+    const workBtn = page.locator(`#libraryNav button[data-work-id="${workId}"]`);
+    await expect(workBtn).toBeVisible();
+    await workBtn.click();
+    await page.getByRole('tab', { name: '分镜与文案' }).click();
+
+    const sbPane = page.locator('#paneStoryboard');
+    const p1Card = sbPane.locator('article[data-page-key="p1"]');
+    const app1Card = sbPane.locator('article[data-page-key="app1"]');
+    const p1Chk = p1Card.locator('input[data-draw-check="p1"]');
+    const app1Chk = app1Card.locator('input[data-draw-check="app1"]');
+    const drawSelectedBtn = sbPane.locator('button[data-draw-btn="1"]');
+
+    await expect(p1Card).toContainText('待绘制');
+    await expect(app1Card).toContainText('待绘制');
+    await expect(p1Chk).toBeChecked();
+    await expect(app1Chk).toBeChecked();
+    await expect(drawSelectedBtn).toHaveText('绘制选中页（2）');
+    await expect(drawSelectedBtn).toBeEnabled();
+
+    // Uncheck all -> button disabled with plain-Chinese hint
+    await sbPane.locator('button[data-select-all-btn="1"]').click();
+    await expect(p1Chk).not.toBeChecked();
+    await expect(app1Chk).not.toBeChecked();
+    await expect(drawSelectedBtn).toHaveText('绘制选中页（0）');
+    await expect(drawSelectedBtn).toBeDisabled();
+    await expect(sbPane).toContainText('请先勾选要绘制的页面');
+
+    // Single-page quick draw on p1 -> switches to gallery and draws ONLY p1
+    await p1Card.locator('button[data-draw-page-btn="p1"]').click();
+    await expect(page.getByRole('tab', { name: '画稿与审阅' })).toHaveAttribute('aria-selected', 'true');
+    const afterP1 = await waitWorkIdle((d) => (d.pages.find((p) => p.page_key === 'p1')?.candidates.length || 0) >= 1);
+    expect(afterP1.pages.find((p) => p.page_key === 'p1').has_current_candidate).toBe(true);
+    expect(afterP1.pages.find((p) => p.page_key === 'app1').candidates).toHaveLength(0);
+
+    // Back to storyboard: p1 shows 已有最新画稿 (unchecked), app1 shows 待绘制 (checked)
+    await page.getByRole('tab', { name: '分镜与文案' }).click();
+    await expect(p1Card).toContainText('已有最新画稿');
+    await expect(app1Card).toContainText('待绘制');
+    await expect(p1Chk).not.toBeChecked();
+    await expect(app1Chk).toBeChecked();
+    await expect(drawSelectedBtn).toHaveText('绘制选中页（1）');
+
+    // Click 绘制选中页（1） -> draws ONLY app1 without redrawing p1
+    await drawSelectedBtn.click();
+    await expect(page.getByRole('tab', { name: '画稿与审阅' })).toHaveAttribute('aria-selected', 'true');
+    const afterApp1 = await waitWorkIdle((d) => (d.pages.find((p) => p.page_key === 'app1')?.candidates.length || 0) >= 1);
+    expect(afterApp1.pages.find((p) => p.page_key === 'p1').candidates).toHaveLength(1);
+    expect(afterApp1.pages.find((p) => p.page_key === 'app1').has_current_candidate).toBe(true);
+
+    // Back to storyboard: both pages have latest candidate -> both unchecked, button disabled
+    await page.getByRole('tab', { name: '分镜与文案' }).click();
+    await expect(p1Card).toContainText('已有最新画稿');
+    await expect(app1Card).toContainText('已有最新画稿');
+    await expect(p1Chk).not.toBeChecked();
+    await expect(app1Chk).not.toBeChecked();
+    await expect(drawSelectedBtn).toHaveText('绘制选中页（0）');
+    await expect(drawSelectedBtn).toBeDisabled();
     expect(errors).toEqual([]);
   } finally {
     await page.request.delete(`${session.base}/api/works/${encodeURIComponent(workId)}`, { headers });

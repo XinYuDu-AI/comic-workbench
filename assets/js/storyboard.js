@@ -35,7 +35,20 @@ function blankSpec(title) {
 export function createStoryboard(cb) {
   const root = document.getElementById('paneStoryboard');
   let workId = null, workTitle = '', serverRev = 0, serverSpec = null, draftSpec = null;
-  let stalePages = new Set(), dirty = false, busy = false, hasActiveJob = false;
+  let stalePages = new Set(), pageInfoByKey = new Map(), selectedDrawPages = new Set(), prevPageStates = new Map();
+  let dirty = false, busy = false, hasActiveJob = false, selectionUserTouched = false, lastStateSig = '';
+
+  const pageDrawState = (pk) => {
+    const info = pageInfoByKey.get(pk);
+    if (!info || !info.hasCandidates) return { key: 'todo', label: '待绘制', pill: '', defaultSelected: true };
+    if (info.stale || stalePages.has(pk) || !info.hasCurrent) return { key: 'changed', label: '分镜已改，待重画', pill: 'warn', defaultSelected: true };
+    return { key: 'ready', label: '已有最新画稿', pill: 'good', defaultSelected: false };
+  };
+  const getOrderedSelected = () => (draftSpec?.pages || []).map((p) => p.page_key).filter((k) => selectedDrawPages.has(k));
+  const syncDefaultSelection = () => {
+    selectedDrawPages = new Set((draftSpec?.pages || []).map((p) => p.page_key).filter((k) => pageDrawState(k).defaultSelected));
+    selectionUserTouched = false;
+  };
 
   const markDirty = () => {
     if (!dirty) {
@@ -66,6 +79,7 @@ export function createStoryboard(cb) {
       serverRev = saved.revision;
       stalePages = new Set(saved.stale_pages || []);
       dirty = false;
+      selectionUserTouched = false; lastStateSig = ''; prevPageStates.clear();
       cb.onNotify(`分镜已保存（第 ${saved.revision} 版）。`, 'good');
       await cb.onRefreshWork();
       return true;
@@ -75,13 +89,22 @@ export function createStoryboard(cb) {
     } finally { busy = false; drawUI(); }
   }
 
-  async function startDraw() {
+  async function startDraw(explicitKeys = null) {
     if (!workId || !draftSpec || busy || hasActiveJob) return;
+    const requested = Array.isArray(explicitKeys) ? [...explicitKeys] : getOrderedSelected();
+    if (!requested.length) { cb.onNotify('请先勾选要绘制的页面。', 'info'); return; }
     if (dirty && !(await saveStoryboard())) return;
+    const valid = new Set((draftSpec?.pages || []).map((p) => p.page_key));
+    const targets = requested.filter((k) => valid.has(k));
+    if (!targets.length) { cb.onNotify('请先勾选要绘制的页面。', 'info'); return; }
     busy = true; drawUI();
     try {
-      await api('POST', `/api/works/${encodeURIComponent(workId)}/draw`, { request_id: reqId() });
-      cb.onNotify('已开始逐页原生绘制，可在「画稿与审阅」实时查看进展。', 'good');
+      await api('POST', `/api/works/${encodeURIComponent(workId)}/draw`, { page_keys: targets, request_id: reqId() });
+      selectionUserTouched = false; lastStateSig = ''; prevPageStates.clear();
+      const msg = targets.length === 1
+        ? `已开始绘制页面 ${targets[0]}，可在「画稿与审阅」实时查看进展。`
+        : `已开始绘制选中的 ${targets.length} 页，可在「画稿与审阅」实时查看进展。`;
+      cb.onNotify(msg, 'good');
       cb.onSwitchTab('gallery');
       await cb.onRefreshWork();
     } catch (err) { cb.onNotify(err.message, 'error'); }
@@ -100,6 +123,7 @@ export function createStoryboard(cb) {
       serverRev = res.revision;
       stalePages = new Set(res.stale_pages || []);
       dirty = false;
+      selectionUserTouched = false; lastStateSig = ''; prevPageStates.clear();
       cb.onNotify(res.summary ? `页面已改写：${res.summary}` : '页面分镜已改写。', 'good');
       await cb.onRefreshWork();
     } catch (err) { cb.onNotify(err.message, 'error'); }
@@ -161,20 +185,37 @@ export function createStoryboard(cb) {
       markDirty(); drawUI();
     };
 
+    const st = pageDrawState(page.page_key);
+    const drawChk = el('input', {
+      type: 'checkbox', checked: selectedDrawPages.has(page.page_key),
+      'aria-label': `参与绘制 ${page.page_key}`, dataset: { drawCheck: page.page_key },
+      onChange: (e) => {
+        selectionUserTouched = true;
+        if (e.target.checked) selectedDrawPages.add(page.page_key);
+        else selectedDrawPages.delete(page.page_key);
+        drawUI();
+      },
+    });
+
     return el('article', { className: 'card', dataset: { pageKey: page.page_key } },
       el('div', { className: 'card-header' },
         el('div', { className: 'row-wrap' },
           el('strong', { text: `第 ${idx + 1} 页 · ${page.page_key}` }),
           el('span', { className: 'pill accent', text: marks[page.page_key] || '' }),
-          stalePages.has(page.page_key) ? el('span', { className: 'pill warn', text: '已采纳画稿已过期' }) : null,
+          el('span', { className: `pill${st.pill ? ` ${st.pill}` : ''}`, text: st.label, dataset: { drawStatus: st.key } }),
         ),
         el('div', { className: 'page-toolbar' },
+          el('label', { className: 'check-inline page-draw-check' }, drawChk, '参与绘制'),
+          el('button', {
+            type: 'button', className: 'sm', text: '绘制此页', disabled: busy || hasActiveJob,
+            dataset: { drawPageBtn: page.page_key }, onClick: () => startDraw([page.page_key]),
+          }),
           roleSel,
           el('button', { type: 'button', className: 'sm', text: '上移', disabled: idx === 0, onClick: () => move(-1) }),
           el('button', { type: 'button', className: 'sm', text: '下移', disabled: idx === draftSpec.pages.length - 1, onClick: () => move(1) }),
           draftSpec.pages.length > 1 ? el('button', {
             type: 'button', className: 'sm danger', text: '删页',
-            onClick: () => { draftSpec.pages.splice(idx, 1); markDirty(); drawUI(); },
+            onClick: () => { selectedDrawPages.delete(page.page_key); draftSpec.pages.splice(idx, 1); markDirty(); drawUI(); },
           }) : null,
         ),
       ),
@@ -205,24 +246,38 @@ export function createStoryboard(cb) {
     if (!draftSpec) {
       root.append(el('div', { className: 'card-empty' },
         el('p', { text: '当前还没有分镜与文案。可在左侧点击「生成分镜」，或手动创建空白分镜开始编辑。' }),
-        el('button', { type: 'button', className: 'primary', text: '+ 手动新建分镜', onClick: () => { draftSpec = blankSpec(workTitle); dirty = true; drawUI(true); } }),
+        el('button', { type: 'button', className: 'primary', text: '+ 手动新建分镜', onClick: () => { draftSpec = blankSpec(workTitle); dirty = true; syncDefaultSelection(); drawUI(true); } }),
       ));
       root.scrollTop = 0;
       return;
     }
     const marks = computeMarks(draftSpec.pages);
+    const orderedSel = getOrderedSelected(), selCount = orderedSel.length, allSelected = draftSpec.pages.length > 0 && selCount === draftSpec.pages.length;
     root.append(el('div', { className: 'sticky-bar' },
       el('div', { className: 'row-wrap' },
         el('span', { className: 'pill', text: serverRev ? `分镜第 ${serverRev} 版` : '新建分镜' }),
         el('span', { className: 'pill warn', text: '有未保存修改', hidden: !dirty, dataset: { dirtyPill: '1' } }),
+        el('button', {
+          type: 'button', className: 'sm', text: '仅选待绘', dataset: { selectPendingBtn: '1' },
+          onClick: () => { syncDefaultSelection(); drawUI(); },
+        }),
+        el('button', {
+          type: 'button', className: 'sm', text: allSelected ? '取消全选' : '全选', dataset: { selectAllBtn: '1' },
+          onClick: () => { selectedDrawPages = allSelected ? new Set() : new Set(draftSpec.pages.map((p) => p.page_key)); selectionUserTouched = true; drawUI(); },
+        }),
+        selCount === 0 ? el('span', { className: 'hint', text: '请先勾选要绘制的页面', dataset: { drawHint: '1' } }) : null,
       ),
       el('div', { className: 'row-wrap' },
         el('button', {
           type: 'button', className: 'sm', text: '放弃修改', hidden: !dirty || !serverSpec, dataset: { discardBtn: '1' },
-          onClick: () => { draftSpec = clone(serverSpec); dirty = false; drawUI(); },
+          onClick: () => { draftSpec = clone(serverSpec); dirty = false; syncDefaultSelection(); drawUI(); },
         }),
         el('button', { type: 'button', className: 'sm', text: '保存分镜', disabled: busy, dataset: { saveBtn: '1' }, onClick: saveStoryboard }),
-        el('button', { type: 'button', className: 'sm primary', text: '开始绘制', disabled: busy || hasActiveJob, dataset: { drawBtn: '1' }, onClick: startDraw }),
+        el('button', {
+          type: 'button', className: 'sm primary', text: `绘制选中页（${selCount}）`,
+          title: selCount === 0 ? '请先勾选要绘制的页面' : `绘制选中的 ${selCount} 页`,
+          disabled: busy || hasActiveJob || selCount === 0, dataset: { drawBtn: '1' }, onClick: () => startDraw(),
+        }),
       ),
     ));
 
@@ -261,10 +316,12 @@ export function createStoryboard(cb) {
       root.append(el('button', {
         type: 'button', className: 'field', text: '+ 添加页面',
         onClick: () => {
+          const nk = nextPageKey(draftSpec.pages);
           draftSpec.pages.push({
-            page_key: nextPageKey(draftSpec.pages), role: 'main', subtitle: '', page_label: '', purpose: '',
+            page_key: nk, role: 'main', subtitle: '', page_label: '', purpose: '',
             panels: [{ scene: '补充画面场景描述', shot_focus: '', dialogue: [], screen_text: '', interface_label: '', diagram: {} }],
           });
+          selectedDrawPages.add(nk);
           markDirty(); drawUI();
         },
       }));
@@ -276,20 +333,45 @@ export function createStoryboard(cb) {
     const nextId = detail?.work?.id || null;
     const switched = nextId !== workId;
     const force = Boolean(opts?.force);
+    const prevRev = serverRev;
     workId = nextId;
     workTitle = detail?.work?.title || '';
     hasActiveJob = Boolean(detail?.active_job);
     const sb = detail?.storyboard || null;
     stalePages = new Set(sb?.stale_pages || []);
+    pageInfoByKey = new Map((detail?.pages || []).map((p) => [p.page_key, {
+      hasCurrent: Boolean(p.has_current_candidate),
+      stale: Boolean(p.stale),
+      hasCandidates: Boolean(p.candidates?.length),
+    }]));
     if (!switched && !force && dirty) {
       const drawBtn = root.querySelector('[data-draw-btn]');
-      if (drawBtn) drawBtn.disabled = busy || hasActiveJob;
+      if (drawBtn) drawBtn.disabled = busy || hasActiveJob || getOrderedSelected().length === 0;
+      root.querySelectorAll?.('[data-draw-page-btn]')?.forEach((b) => { b.disabled = busy || hasActiveJob; });
       return;
     }
     serverRev = sb?.revision || 0;
     serverSpec = sb?.spec ? clone(sb.spec) : null;
     draftSpec = sb?.spec ? clone(sb.spec) : null;
     dirty = false;
+    const nextStates = new Map((draftSpec?.pages || []).map((p) => [p.page_key, pageDrawState(p.page_key).key]));
+    const nextSig = [...nextStates.entries()].map(([k, v]) => `${k}:${v}`).join(',');
+    if (switched || serverRev !== prevRev || (nextSig !== lastStateSig && !selectionUserTouched)) {
+      syncDefaultSelection();
+    } else {
+      const valid = new Set(nextStates.keys());
+      for (const k of [...selectedDrawPages]) if (!valid.has(k)) selectedDrawPages.delete(k);
+      if (nextSig !== lastStateSig) {
+        for (const [k, st] of nextStates) {
+          if (prevPageStates.get(k) !== st) {
+            if (st === 'ready') selectedDrawPages.delete(k);
+            else selectedDrawPages.add(k);
+          }
+        }
+      }
+    }
+    prevPageStates = nextStates;
+    lastStateSig = nextSig;
     drawUI(switched);
   }
 

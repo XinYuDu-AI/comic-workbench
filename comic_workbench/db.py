@@ -357,6 +357,11 @@ class Database:
                     if not isinstance(val, bool):
                         _bad(f"设置项 {key} 必须是开关布尔值。")
                     data[key] = val
+            if "draw_concurrency" in patch:
+                val = patch["draw_concurrency"]
+                if type(val) is not int or not (1 <= val <= 4):
+                    _bad("并行绘制页数必须是 1 到 4 之间的整数。")
+                data["draw_concurrency"] = val
             if "reset_system" in patch:
                 if not isinstance(patch["reset_system"], bool):
                     _bad("reset_system 必须是布尔值。")

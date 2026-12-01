@@ -9,6 +9,7 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
+from . import models
 from .backend import ExecutionBackend
 from .chat import ChatService
 from .codex import default_registry, find_codex
@@ -100,6 +101,7 @@ class WorkbenchApp:
             (work_id,),
         )
         storyboard = self.chat.get_storyboard(work_id)
+        spec = storyboard["spec"] if storyboard else None
         marks = storyboard["page_marks"] if storyboard else {}
         stale_pages = set(storyboard["stale_pages"]) if storyboard else set()
         cand_rows = self.db.query_all(
@@ -118,6 +120,11 @@ class WorkbenchApp:
         pages = []
         for prow in page_rows:
             pk = prow["page_key"]
+            page_cands = cands_by_page.get(pk, [])
+            cur_sha = models.page_manuscript_sha256(spec, pk) if (spec and pk in marks) else ""
+            has_cur = bool(cur_sha) and any(
+                c["status"] == "ready" and c["manuscript_sha256"] == cur_sha for c in page_cands
+            )
             stats = call_stats.get(pk, {"image_attempts": 0, "has_uncertain": False})
             pages.append({
                 "page_key": pk,
@@ -126,7 +133,8 @@ class WorkbenchApp:
                 "adopted_candidate_id": prow["adopted_candidate_id"],
                 "adopted_at": prow["adopted_at"],
                 "stale": bool(prow["adopted_candidate_id"] and pk in stale_pages),
-                "candidates": cands_by_page.get(pk, []),
+                "has_current_candidate": has_cur,
+                "candidates": page_cands,
                 "image_attempts": stats["image_attempts"],
                 "has_uncertain": stats["has_uncertain"],
             })

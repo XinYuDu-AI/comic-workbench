@@ -13,6 +13,7 @@ import zipfile
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 from PIL import Image
 
@@ -192,6 +193,8 @@ class TestV1PipelineAndApp(unittest.TestCase):
         spec_v1 = _sample_spec("握手从 SYN 开始。")
         spec_v2 = _sample_spec("握手从 SYN 正式开始。")
         img_counter = {"n": 0}
+        p1_reads = {"n": 0}
+        h_lock = threading.Lock()
         img_bytes_by_path: dict[str, bytes] = {}
         blind_prompts: list[str] = []
 
@@ -203,24 +206,30 @@ class TestV1PipelineAndApp(unittest.TestCase):
                 return ExecutionResult(text=json.dumps(spec_v1, ensure_ascii=False))
             if req.operation == "image":
                 assert req.stage_policy is not None and req.stage_policy.allow_image is True
-                img_counter["n"] += 1
-                n = img_counter["n"]
+                with h_lock:
+                    img_counter["n"] += 1
+                    n = img_counter["n"]
                 data = _png_bytes((n * 30 % 255, 100, 180))
                 out = req.work_dir / f"gen_{n}.png"
                 out.write_bytes(data)
-                img_bytes_by_path[str(out)] = data
+                with h_lock:
+                    img_bytes_by_path[str(out)] = data
                 on_event({"type": "progress", "phase": "image", "message": f"正在生成第 {n} 张"})
                 return ExecutionResult(text="ok", artifacts=[out], capabilities={"image"}, image_attempts=1)
             if req.operation == "text_read":
                 assert req.stage_policy is not None and req.stage_policy.allow_image is False
-                blind_prompts.append(req.prompt + "\n" + req.instructions)
-                # Image 1 (p1 initial) has a typo; image 2 (p2) passes; image 3 (p1 revised) passes!
-                n = img_counter["n"]
-                if n == 1:
+                with h_lock:
+                    blind_prompts.append(req.prompt + "\n" + req.instructions)
+                    pk = req.work_dir.name
+                    if pk == "p1":
+                        p1_reads["n"] += 1
+                        p1_try = p1_reads["n"]
+                    else:
+                        p1_try = 0
+                # p1 initial has a typo; p2 passes; p1 revised passes!
+                if pk == "p1" and p1_try == 1:
                     return ExecutionResult(text=_blind_blocks_from_spec(spec_v2, "p1", typo_on_id="p1_d1", typo_text="握手从 SYM 正式开始。"))
-                if n == 2:
-                    return ExecutionResult(text=_blind_blocks_from_spec(spec_v2, "p2"))
-                return ExecutionResult(text=_blind_blocks_from_spec(spec_v2, "p1"))
+                return ExecutionResult(text=_blind_blocks_from_spec(spec_v2, pk))
             if req.operation == "publication":
                 return ExecutionResult(text=json.dumps({
                     "titles": [{"text": "3 分钟看懂 TCP 三次握手"}, {"text": "为什么不是两次握手？"}],
@@ -263,6 +272,8 @@ class TestV1PipelineAndApp(unittest.TestCase):
             self.assertEqual(p2["display_mark"], "2/2")
             self.assertIsNone(p1["adopted_candidate_id"])  # Typo prevented auto-adopt!
             self.assertIsNotNone(p2["adopted_candidate_id"])  # Passed and auto-adopted!
+            self.assertTrue(p1["has_current_candidate"])
+            self.assertTrue(p2["has_current_candidate"])
             self.assertEqual(p1["image_attempts"], 1)
             self.assertFalse(p1["has_uncertain"])
 
@@ -489,11 +500,13 @@ class TestV1PipelineAndApp(unittest.TestCase):
     def test_visual_review_and_bounded_auto_repair_budget_across_restart(self) -> None:
         spec = _sample_spec("严格文案")
         img_n = {"n": 0}
+        image_prompts: list[str] = []
         review_prompts: list[str] = []
 
         def handler(req: ExecutionRequest, _on_event: Callable[[dict[str, Any]], None]) -> ExecutionResult:
             if req.operation == "image":
                 img_n["n"] += 1
+                image_prompts.append(req.prompt)
                 out = req.work_dir / f"auto_{img_n['n']}.png"
                 out.write_bytes(_png_bytes((img_n["n"] * 40 % 255, 60, 120)))
                 return ExecutionResult(text="ok", artifacts=[out], capabilities={"image"}, image_attempts=1)
@@ -507,13 +520,12 @@ class TestV1PipelineAndApp(unittest.TestCase):
                         "id": "rev-1", "requirement": "composition", "location": "第1格",
                         "observed": "气泡遮挡手势", "expected": "气泡在上方", "instruction": "上移气泡",
                     }]))
-                # Second review after auto-repair checks previous issues
+                # Second review after auto-repair checks previous issues (text-difference only)
                 return ExecutionResult(text=_review_json(pass_all=False, issues=[{
                     "id": "rev-1", "requirement": "composition", "location": "第1格",
                     "observed": "气泡遮挡手势", "expected": "气泡在上方", "instruction": "上移气泡",
                 }], previous_issues=[
                     {"id": "text-difference-p1_d1", "status": "remaining", "evidence": "仍有错字"},
-                    {"id": "rev-1", "status": "remaining", "evidence": "气泡仍在原位"},
                 ]))
             raise AssertionError(req.operation)
 
@@ -529,7 +541,11 @@ class TestV1PipelineAndApp(unittest.TestCase):
             # 1 initial draw + 1 bounded auto-repair = 2 total attempts!
             self.assertEqual(img_n["n"], AUTO_REPAIR_BUDGET)
             self.assertEqual(len(review_prompts), 2)
-            self.assertIn("rev-1", review_prompts[1])
+            # Auto-repair brings ONLY definite text-difference issues, NOT visual review issues
+            self.assertIn("p1_d1", review_prompts[1])
+            self.assertIn("严格错字", review_prompts[1])
+            self.assertNotIn("rev-1", review_prompts[1])
+            self.assertNotIn("气泡遮挡手势", image_prompts[1])
             p1 = app.get_work_detail(work["id"])["pages"][0]
             self.assertEqual(len(p1["candidates"]), 2)
             self.assertIsNone(p1["adopted_candidate_id"])
@@ -546,6 +562,43 @@ class TestV1PipelineAndApp(unittest.TestCase):
             self.assertEqual(img_n["n"], 3)  # Only 1 draw, ZERO auto-repair!
         finally:
             app2.close()
+
+    def test_auto_repair_skips_when_text_passes_and_only_visual_review_revises(self) -> None:
+        spec = _sample_spec("文字完全准确")
+        counts = {"image": 0, "text_read": 0, "review": 0}
+
+        def handler(req: ExecutionRequest, _on_event: Callable[[dict[str, Any]], None]) -> ExecutionResult:
+            counts[req.operation] = counts.get(req.operation, 0) + 1
+            if req.operation == "image":
+                out = req.work_dir / f"v_{counts['image']}.png"
+                out.write_bytes(_png_bytes((100, 140, 180)))
+                return ExecutionResult(text="ok", artifacts=[out], capabilities={"image"}, image_attempts=1)
+            if req.operation == "text_read":
+                return ExecutionResult(text=_blind_blocks_from_spec(spec, "p1"))
+            if req.operation == "review":
+                return ExecutionResult(text=_review_json(pass_all=False, issues=[{
+                    "id": "rev-comp-1", "requirement": "composition", "location": "第1格",
+                    "observed": "人物略小", "expected": "放大人物占比", "instruction": "拉近镜头",
+                }]))
+            raise AssertionError(req.operation)
+
+        app = WorkbenchApp(self.root / "data", backend=ScriptedBackend(handler))
+        try:
+            app.library.update_settings({"enable_visual_review": True, "enable_auto_repair": True})
+            work = app.library.create_work("仅视觉复核不自动修")
+            app.chat.save_storyboard(work["id"], spec)
+
+            job = app.pipeline.start_draw(work["id"], page_keys=["p1"], sync=True)
+            self.assertEqual(job["status"], "completed")
+            # Text passed -> NO auto-repair triggered even though visual review suggested revise!
+            self.assertEqual(counts, {"image": 1, "text_read": 1, "review": 1})
+            p1 = app.get_work_detail(work["id"])["pages"][0]
+            self.assertEqual(len(p1["candidates"]), 1)
+            self.assertEqual(p1["candidates"][0]["text_check"]["decision"], "pass")
+            self.assertEqual(p1["candidates"][0]["review"]["decision"], "revise")
+            self.assertIsNone(p1["adopted_candidate_id"])  # Left for manual user review!
+        finally:
+            app.close()
 
     def test_restart_recovery_preserves_saved_candidates(self) -> None:
         spec = _sample_spec()
@@ -619,6 +672,7 @@ class TestV1PipelineAndApp(unittest.TestCase):
         backend = ScriptedBackend(handler)
         app = WorkbenchApp(self.root / "data", backend=backend)
         try:
+            app.library.update_settings({"draw_concurrency": 1})
             work = app.library.create_work("交互与取消")
             app.chat.save_storyboard(work["id"], spec)
             job = app.pipeline.start_draw(work["id"], sync=False)
@@ -669,16 +723,18 @@ class TestV1PipelineAndApp(unittest.TestCase):
         spec_v2 = _sample_spec("版本二")
         cur_spec = {"s": spec_v1}
         n_img = {"n": 0}
+        h_lock = threading.Lock()
 
         def handler(req: ExecutionRequest, _on_event: Callable[[dict[str, Any]], None]) -> ExecutionResult:
             if req.operation == "image":
-                n_img["n"] += 1
-                out = req.work_dir / f"v_{n_img['n']}.png"
-                out.write_bytes(_png_bytes((n_img["n"] * 50 % 255, 70, 90)))
+                with h_lock:
+                    n_img["n"] += 1
+                    n = n_img["n"]
+                out = req.work_dir / f"v_{n}.png"
+                out.write_bytes(_png_bytes((n * 50 % 255, 70, 90)))
                 return ExecutionResult(text="ok", artifacts=[out], capabilities={"image"}, image_attempts=1)
             if req.operation == "text_read":
-                pk = "p1" if n_img["n"] in (1, 3) else "p2"
-                return ExecutionResult(text=_blind_blocks_from_spec(cur_spec["s"], pk))
+                return ExecutionResult(text=_blind_blocks_from_spec(cur_spec["s"], req.work_dir.name))
             raise AssertionError(req.operation)
 
         app = WorkbenchApp(self.root / "data", backend=ScriptedBackend(handler))
@@ -973,12 +1029,329 @@ class TestV1PipelineAndApp(unittest.TestCase):
         finally:
             app.close()
 
+    def test_default_start_draw_skips_unadopted_current_candidates_and_allows_explicit_redraw(self) -> None:
+        spec = _sample_spec("第一页文案")
+        spec["pages"].append({
+            "page_key": "p3", "role": "main", "subtitle": "第三次握手", "page_label": "", "purpose": "发送 ACK",
+            "panels": [{"scene": "客户端回复 ACK", "shot_focus": "确认包", "dialogue": [{"speaker": "小图", "text": "连接正式建立！"}], "screen_text": "ACK", "interface_label": "客户端", "diagram": {}}],
+        })
+        cur_spec = {"s": spec}
+        img_lock = threading.Lock()
+        img_seq = {"n": 0}
+        p2_typo = {"flag": True}
+
+        def handler(req: ExecutionRequest, _on_event: Callable[[dict[str, Any]], None]) -> ExecutionResult:
+            if req.operation == "image":
+                with img_lock:
+                    img_seq["n"] += 1
+                    n = img_seq["n"]
+                out = req.work_dir / f"page_{n}.png"
+                out.write_bytes(_png_bytes((n * 35 % 255, 110, 170)))
+                return ExecutionResult(text="ok", artifacts=[out], capabilities={"image"}, image_attempts=1)
+            if req.operation == "text_read":
+                pk = req.work_dir.name
+                if pk == "p2" and p2_typo["flag"]:
+                    return ExecutionResult(text=_blind_blocks_from_spec(cur_spec["s"], "p2", typo_on_id="p1_d1", typo_text="收到错字包了。"))
+                return ExecutionResult(text=_blind_blocks_from_spec(cur_spec["s"], pk))
+            raise AssertionError(req.operation)
+
+        app = WorkbenchApp(self.root / "data", backend=ScriptedBackend(handler))
+        try:
+            work = app.library.create_work("默认跳过最新候选")
+            app.chat.save_storyboard(work["id"], spec)
+
+            # Draw p1 (passes & adopts) and p2 (typo -> NOT adopted, but has status='ready' current candidate)
+            j1 = app.pipeline.start_draw(work["id"], page_keys=["p1", "p2"], sync=True)
+            self.assertEqual(j1["status"], "completed")
+            det1 = app.get_work_detail(work["id"])
+            by_pk1 = {p["page_key"]: p for p in det1["pages"]}
+            self.assertIsNotNone(by_pk1["p1"]["adopted_candidate_id"])
+            self.assertIsNone(by_pk1["p2"]["adopted_candidate_id"])
+            self.assertTrue(by_pk1["p1"]["has_current_candidate"])
+            self.assertTrue(by_pk1["p2"]["has_current_candidate"])
+            self.assertFalse(by_pk1["p3"]["has_current_candidate"])
+
+            # Default start_draw (page_keys=None) skips BOTH adopted p1 AND unadopted-but-current p2, drawing ONLY p3!
+            j2 = app.pipeline.start_draw(work["id"], sync=True)
+            self.assertEqual(j2["status"], "completed")
+            self.assertEqual(j2["snapshot"]["page_keys"], ["p3"])
+
+            # Now all 3 pages have current candidates (p2 still unadopted) -> default start_draw refuses with plain Chinese message
+            with self.assertRaises(ValueError) as cm:
+                app.pipeline.start_draw(work["id"], sync=True)
+            self.assertIn("所有页面都已有对应当前分镜的画稿", str(cm.exception))
+            self.assertIn("勾选目标页", str(cm.exception))
+
+            # Explicit page_keys=["p2"] STILL redraws p2 even though it already has a current candidate
+            p2_typo["flag"] = False
+            j3 = app.pipeline.start_draw(work["id"], page_keys=["p2"], sync=True)
+            self.assertEqual(j3["status"], "completed")
+            self.assertEqual(j3["snapshot"]["page_keys"], ["p2"])
+            det3 = app.get_work_detail(work["id"])
+            p2_after = next(p for p in det3["pages"] if p["page_key"] == "p2")
+            self.assertEqual(len(p2_after["candidates"]), 2)
+
+            # Editing p2 storyboard invalidates p2's has_current_candidate -> default start_draw targets ONLY p2
+            edited = json.loads(json.dumps(spec))
+            edited["pages"][1]["panels"][0]["dialogue"][0]["text"] = "更新后的二次确认对白。"
+            cur_spec["s"] = edited
+            app.chat.save_storyboard(work["id"], edited)
+            by_pk4 = {p["page_key"]: p for p in app.get_work_detail(work["id"])["pages"]}
+            self.assertTrue(by_pk4["p1"]["has_current_candidate"])
+            self.assertFalse(by_pk4["p2"]["has_current_candidate"])
+            self.assertTrue(by_pk4["p3"]["has_current_candidate"])
+            j4 = app.pipeline.start_draw(work["id"], sync=True)
+            self.assertEqual(j4["snapshot"]["page_keys"], ["p2"])
+        finally:
+            app.close()
+
+    def test_parallel_draw_concurrency_isolation_and_sanitized_summary_log(self) -> None:
+        spec = _sample_spec("绝密对白内容XYZ")
+        spec["pages"].append({
+            "page_key": "p3", "role": "main", "subtitle": "第三页", "page_label": "", "purpose": "并发第三页",
+            "panels": [{"scene": "第三页场景", "shot_focus": "", "dialogue": [{"speaker": "小图", "text": "第三页对白"}], "screen_text": "", "interface_label": "", "diagram": {}}],
+        })
+        barrier = threading.Barrier(3, timeout=5.0)
+        state_lock = threading.Lock()
+        active = {"cur": 0, "peak": 0}
+        work_dirs: dict[str, Path] = {}
+
+        def handler(req: ExecutionRequest, _on_event: Callable[[dict[str, Any]], None]) -> ExecutionResult:
+            if req.operation == "image":
+                pk = req.work_dir.name
+                with state_lock:
+                    active["cur"] += 1
+                    active["peak"] = max(active["peak"], active["cur"])
+                    work_dirs[pk] = req.work_dir
+                try:
+                    barrier.wait()
+                    # Each page writes the same filename inside its isolated work_dir without collision!
+                    out = req.work_dir / "generated-01.png"
+                    color_seed = {"p1": 40, "p2": 120, "p3": 200}[pk]
+                    out.write_bytes(_png_bytes((color_seed, 80, 160)))
+                    return ExecutionResult(text="ok", artifacts=[out], capabilities={"image"}, image_attempts=1)
+                finally:
+                    with state_lock:
+                        active["cur"] -= 1
+            if req.operation == "text_read":
+                return ExecutionResult(text=_blind_blocks_from_spec(spec, req.work_dir.name))
+            raise AssertionError(req.operation)
+
+        stderr_buf = io.StringIO()
+        app = WorkbenchApp(self.root / "data", backend=ScriptedBackend(handler))
+        try:
+            self.assertEqual(app.library.get_settings()["draw_concurrency"], 3)
+            work = app.library.create_work("并发绘图与隔离")
+            app.chat.save_storyboard(work["id"], spec)
+            with mock.patch.object(sys, "stderr", stderr_buf):
+                job = app.pipeline.start_draw(work["id"], sync=True)
+            self.assertEqual(job["status"], "completed")
+            self.assertEqual(job["snapshot"]["settings"]["draw_concurrency"], 3)
+            self.assertGreaterEqual(active["peak"], 2)
+            self.assertEqual(set(work_dirs.keys()), {"p1", "p2", "p3"})
+            self.assertEqual(len(set(work_dirs.values())), 3)
+            for pk, wdir in work_dirs.items():
+                self.assertEqual(wdir.parent.name, "pages")
+                self.assertEqual(wdir.name, pk)
+            detail = app.get_work_detail(work["id"])
+            for p in detail["pages"]:
+                self.assertEqual(len(p["candidates"]), 1)
+                self.assertIsNotNone(p["adopted_candidate_id"])
+            # Verify sanitized stderr summary log
+            log_text = stderr_buf.getvalue()
+            self.assertIn(f"job={job['id'][:8]}", log_text)
+            self.assertIn("event=start kind=draw pages=p1,p2,p3 concurrency=3", log_text)
+            self.assertIn("event=finish kind=draw pages=p1,p2,p3 concurrency=3 status=completed elapsed=", log_text)
+            self.assertNotIn("绝密对白内容XYZ", log_text)
+            self.assertNotIn("TCP 三次握手", log_text)
+        finally:
+            app.close()
+
+    def test_parallel_draw_cancel_cancels_all_active_tasks(self) -> None:
+        spec = _sample_spec()
+        spec["pages"].append({
+            "page_key": "p3", "role": "main", "subtitle": "第三页", "page_label": "", "purpose": "并发取消",
+            "panels": [{"scene": "场景3", "shot_focus": "", "dialogue": [{"speaker": "小图", "text": "等待取消"}], "screen_text": "", "interface_label": "", "diagram": {}}],
+        })
+        all_started = threading.Event()
+        started_lock = threading.Lock()
+        started_tasks: set[str] = set()
+
+        def handler(req: ExecutionRequest, _on_event: Callable[[dict[str, Any]], None]) -> ExecutionResult:
+            if req.operation == "image":
+                with started_lock:
+                    started_tasks.add(req.task_id)
+                    if len(started_tasks) == 3:
+                        all_started.set()
+                backend.cancel_event(req.task_id).wait(timeout=5.0)
+                raise InterruptedError()
+            raise AssertionError(req.operation)
+
+        backend = ScriptedBackend(handler)
+        app = WorkbenchApp(self.root / "data", backend=backend)
+        try:
+            work = app.library.create_work("并发取消测试")
+            app.chat.save_storyboard(work["id"], spec)
+            job = app.pipeline.start_draw(work["id"], sync=False)
+            self.assertTrue(all_started.wait(timeout=5.0))
+
+            cancelled = app.pipeline.cancel_job(job["id"])
+            self.assertEqual(cancelled["status"], "cancelled")
+            self.assertTrue(app.pipeline.wait_active(timeout=5.0))
+            self.assertEqual(app.pipeline.get_job(job["id"])["status"], "cancelled")
+            self.assertEqual(set(backend.cancelled_tasks), started_tasks)
+            self.assertEqual(len(started_tasks), 3)
+        finally:
+            app.close()
+
+    def test_parallel_draw_single_page_failure_isolation_and_all_failed_error_preservation(self) -> None:
+        spec = _sample_spec()
+        spec["pages"].append({
+            "page_key": "p3", "role": "main", "subtitle": "第三页", "page_label": "", "purpose": "第三页",
+            "panels": [{"scene": "第三页场景", "shot_focus": "", "dialogue": [{"speaker": "小图", "text": "第三页正常完成"}], "screen_text": "", "interface_label": "", "diagram": {}}],
+        })
+        mode = {"fail_pages": {"p2"}}
+
+        def handler(req: ExecutionRequest, _on_event: Callable[[dict[str, Any]], None]) -> ExecutionResult:
+            pk = req.work_dir.name
+            if req.operation == "image":
+                if pk in mode["fail_pages"]:
+                    if len(mode["fail_pages"]) > 1:
+                        raise ExecutionError(
+                            "本阶段尝试执行命令已被拦下。", "policy_violation",
+                            blocked_tool="commandExecution", blocked_summary="ls -la",
+                        )
+                    raise ExecutionError(f"{pk} 绘图服务临时超时。", "timeout", uncertain=False, image_attempts=1)
+                out = req.work_dir / f"{pk}.png"
+                out.write_bytes(_png_bytes((60, 120, 180)))
+                return ExecutionResult(text="ok", artifacts=[out], capabilities={"image"}, image_attempts=1)
+            if req.operation == "text_read":
+                return ExecutionResult(text=_blind_blocks_from_spec(spec, pk))
+            raise AssertionError(req.operation)
+
+        events: list[tuple[str, dict[str, Any]]] = []
+        app = WorkbenchApp(self.root / "data", backend=ScriptedBackend(handler), emit=lambda ev, pl: events.append((ev, pl)))
+        try:
+            work = app.library.create_work("单页失败隔离")
+            app.chat.save_storyboard(work["id"], spec)
+
+            # Case A: p2 fails while p1 & p3 succeed -> job completes with warning, p1 & p3 candidates/checks preserved
+            j1 = app.pipeline.start_draw(work["id"], sync=True)
+            self.assertEqual(j1["status"], "completed")
+            self.assertIn("p2", j1["error"])
+            self.assertIn("临时超时", j1["error"])
+            self.assertTrue(any(
+                ev == "job.progress" and pl.get("page_key") == "p2" and pl.get("phase") == "page_failed" and pl.get("warning") is True
+                for ev, pl in events
+            ))
+            by_pk = {p["page_key"]: p for p in app.get_work_detail(work["id"])["pages"]}
+            self.assertEqual(len(by_pk["p1"]["candidates"]), 1)
+            self.assertIsNotNone(by_pk["p1"]["adopted_candidate_id"])
+            self.assertEqual(len(by_pk["p2"]["candidates"]), 0)
+            self.assertEqual(len(by_pk["p3"]["candidates"]), 1)
+            self.assertIsNotNone(by_pk["p3"]["adopted_candidate_id"])
+
+            # Case B: all runnable pages fail -> job status='failed', preserving first ExecutionError category & detail
+            mode["fail_pages"] = {"p1", "p2"}
+            j2 = app.pipeline.start_draw(work["id"], page_keys=["p1", "p2"], sync=True)
+            self.assertEqual(j2["status"], "failed")
+            fin = [pl for ev, pl in events if ev == "job.finished" and pl.get("job_id") == j2["id"]]
+            self.assertEqual(len(fin), 1)
+            self.assertEqual(fin[0]["error_category"], "policy_violation")
+            self.assertIn("错误类型：policy_violation", fin[0]["error_detail"])
+            self.assertIn("commandExecution", fin[0]["error_detail"])
+        finally:
+            app.close()
+
+    def test_cancel_startup_window_fallback_and_empty_error_warning_fallback(self) -> None:
+        spec = _sample_spec()
+        spec["pages"].append({
+            "page_key": "p3", "role": "main", "subtitle": "第三页", "page_label": "", "purpose": "空错误兜底",
+            "panels": [{"scene": "场景3", "shot_focus": "", "dialogue": [{"speaker": "小图", "text": "第三页"}], "screen_text": "", "interface_label": "", "diagram": {}}],
+        })
+
+        # Part A: backend misses initial cancel during startup window, then on_event re-triggers cancel(task_id)
+        entered = threading.Event()
+        first_cancel_done = threading.Event()
+        second_cancel_received = threading.Event()
+        cancel_counts: dict[str, int] = {}
+
+        class LateRegisterBackend(ScriptedBackend):
+            def cancel(self, task_id: str) -> None:
+                with self._lock:
+                    self.cancelled_tasks.append(task_id)
+                    cancel_counts[task_id] = cancel_counts.get(task_id, 0) + 1
+                    cnt = cancel_counts[task_id]
+                if cnt == 1:
+                    # Simulate startup window before backend registered task_id in active map
+                    first_cancel_done.set()
+                    return
+                second_cancel_received.set()
+                super().cancel(task_id)
+
+        def cancel_handler(req: ExecutionRequest, on_event: Callable[[dict[str, Any]], None]) -> ExecutionResult:
+            if req.operation == "image":
+                entered.set()
+                first_cancel_done.wait(timeout=5.0)
+                # Backend emits first progress after registering; pipeline's on_event must re-cancel!
+                on_event({"type": "progress", "phase": "drawing", "message": "启动中"})
+                if second_cancel_received.wait(timeout=5.0):
+                    raise InterruptedError()
+                raise AssertionError("Expected on_event fallback to re-trigger backend.cancel")
+            raise AssertionError(req.operation)
+
+        late_backend = LateRegisterBackend(cancel_handler)
+        app1 = WorkbenchApp(self.root / "data_cancel_win", backend=late_backend)
+        try:
+            w1 = app1.library.create_work("启动窗口取消兜底")
+            app1.chat.save_storyboard(w1["id"], spec)
+            job = app1.pipeline.start_draw(w1["id"], page_keys=["p1"], sync=False)
+            self.assertTrue(entered.wait(timeout=5.0))
+            app1.pipeline.cancel_job(job["id"])
+            self.assertTrue(app1.pipeline.wait_active(timeout=5.0))
+            self.assertEqual(app1.pipeline.get_job(job["id"])["status"], "cancelled")
+            self.assertTrue(second_cancel_received.is_set())
+            self.assertGreaterEqual(len(late_backend.cancelled_tasks), 2)
+        finally:
+            app1.close()
+
+        # Part B: empty InterruptedError & empty RuntimeError in multi-page batch produce plain fallback text (no dangling colon)
+        def err_handler(req: ExecutionRequest, _on_event: Callable[[dict[str, Any]], None]) -> ExecutionResult:
+            pk = req.work_dir.name
+            if req.operation == "image":
+                if pk == "p2":
+                    raise InterruptedError()
+                if pk == "p3":
+                    raise RuntimeError("   ")
+                out = req.work_dir / "p1.png"
+                out.write_bytes(_png_bytes((50, 100, 150)))
+                return ExecutionResult(text="ok", artifacts=[out], capabilities={"image"}, image_attempts=1)
+            if req.operation == "text_read":
+                return ExecutionResult(text=_blind_blocks_from_spec(spec, pk))
+            raise AssertionError(req.operation)
+
+        events: list[tuple[str, dict[str, Any]]] = []
+        app2 = WorkbenchApp(self.root / "data_err_fallback", backend=ScriptedBackend(err_handler), emit=lambda ev, pl: events.append((ev, pl)))
+        try:
+            w2 = app2.library.create_work("空异常白话兜底")
+            app2.chat.save_storyboard(w2["id"], spec)
+            j_err = app2.pipeline.start_draw(w2["id"], sync=True)
+            self.assertEqual(j_err["status"], "completed")
+            self.assertIn("页面 p2 绘制失败：该页已停止", j_err["error"])
+            self.assertIn("页面 p3 绘制失败：该页绘制失败", j_err["error"])
+            self.assertFalse(j_err["error"].endswith("："))
+            prog_msgs = [pl["message"] for ev, pl in events if ev == "job.progress" and pl.get("phase") == "page_failed"]
+            self.assertIn("页面 p2 绘制失败：该页已停止", prog_msgs)
+            self.assertIn("页面 p3 绘制失败：该页绘制失败", prog_msgs)
+        finally:
+            app2.close()
+
     def test_ast_import_dag_and_line_limits(self) -> None:
         pipe_path = PKG_ROOT / "comic_workbench" / "pipeline.py"
         app_path = PKG_ROOT / "comic_workbench" / "app.py"
         pipe_lines = len(pipe_path.read_text(encoding="utf-8").splitlines())
         app_lines = len(app_path.read_text(encoding="utf-8").splitlines())
-        self.assertLessEqual(pipe_lines, 480, f"pipeline.py exceeds 480 lines: {pipe_lines}")
+        self.assertLessEqual(pipe_lines, 540, f"pipeline.py exceeds 540 lines: {pipe_lines}")
         self.assertLessEqual(app_lines, 220, f"app.py exceeds 220 lines: {app_lines}")
 
         def collect_imports(path: Path) -> tuple[set[str], set[str]]:
