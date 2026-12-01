@@ -7,8 +7,8 @@ import json
 import sys
 import threading
 import time
-from collections.abc import Callable
-from contextlib import suppress
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -58,16 +58,21 @@ class ProductionPipeline:
 
     def __init__(self, db: dbm.Database, backend: bk.ExecutionBackend, emit: Callable[[str, dict[str, Any]], None] | None = None) -> None:
         self.db, self.backend, self._lock = db, backend, threading.RLock()
+        self._slot_cond, self._running_page_slots = threading.Condition(self._lock), 0
         self._emit: Callable[[str, dict[str, Any]], None] = emit or (lambda _ev, _pl: None)
-        self._active_job_id: str | None = None
+        self._active_jobs: dict[str, dict[str, Any]] = {}
+        self._busy_pages: dict[tuple[str, str], str] = {}
         self._active_tasks: dict[str, set[str]] = {}
-        self._active_thread: threading.Thread | None = None
         self._cancel_requested: set[str] = set()
         self._pending: dict[str, dict[str, dict[str, Any]]] = {}
         self.recover_interrupted()
 
     def set_emitter(self, emit: Callable[[str, dict[str, Any]], None] | None) -> None:
         self._emit = emit or (lambda _ev, _pl: None)
+
+    def _current_concurrency(self, settings: dict[str, Any] | None = None) -> int:
+        raw = (settings if settings is not None else self.db.get_settings()).get("draw_concurrency", 3)
+        return max(1, min(4, raw)) if type(raw) is int else 3
 
     def recover_interrupted(self) -> dict[str, int]:
         ts = dbm.now_iso()
@@ -79,17 +84,26 @@ class ProductionPipeline:
 
     def is_busy(self) -> bool:
         with self._lock:
-            return self._active_job_id is not None
+            return bool(self._active_jobs)
 
     def pending_interactions(self, job_id: str) -> list[dict[str, Any]]:
         with self._lock:
             return [{"request_id": rid, "interaction": e["interaction"]} for rid, e in self._pending.get(job_id, {}).items()]
 
-    def active_job(self) -> dict[str, Any] | None:
+    def active_jobs(self, work_id: str | None = None) -> list[dict[str, Any]]:
         with self._lock:
-            jid = self._active_job_id
-        row = self.db.query_one("SELECT * FROM jobs WHERE id=?", (jid,)) if jid else None
-        return _job(row, self.pending_interactions(jid)) if (row and jid) else None
+            jids = [jid for jid, info in self._active_jobs.items() if work_id is None or info["work_id"] == work_id]
+        if not jids:
+            return []
+        rows = self.db.query_all(f"SELECT * FROM jobs WHERE id IN ({','.join('?' * len(jids))}) ORDER BY created_at ASC, rowid ASC", tuple(jids))
+        return [_job(r, self.pending_interactions(r["id"])) for r in rows]
+
+    def active_job(self, work_id: str | None = None) -> dict[str, Any] | None:
+        return jobs[0] if (jobs := self.active_jobs(work_id)) else None
+
+    def busy_pages(self, work_id: str) -> dict[str, dict[str, Any]]:
+        with self._lock:
+            return {pk: {"job_id": jid, "kind": info["kind"], "status": info["status"]} for (wid, pk), jid in self._busy_pages.items() if wid == work_id and (info := self._active_jobs.get(jid)) is not None}
 
     def get_job(self, job_id: str) -> dict[str, Any]:
         if (row := self.db.query_one("SELECT * FROM jobs WHERE id=?", (job_id,))) is None:
@@ -97,11 +111,19 @@ class ProductionPipeline:
         return _job(row, self.pending_interactions(job_id))
 
     def wait_active(self, timeout: float = 10.0) -> bool:
-        with self._lock:
-            t = self._active_thread
-        if t is not None and t.is_alive():
-            t.join(timeout=timeout)
-        return t is None or not t.is_alive()
+        deadline = time.monotonic() + timeout
+        while True:
+            with self._slot_cond:
+                if not self._active_jobs:
+                    return True
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return False
+                threads = [t for info in self._active_jobs.values() if (t := info.get("thread")) is not None and t.is_alive()]
+                if not threads:
+                    self._slot_cond.wait(timeout=min(0.05, rem))
+                    continue
+            threads[0].join(timeout=max(0.0, deadline - time.monotonic()))
 
     def page_call_stats(self, work_id: str) -> dict[str, dict[str, Any]]:
         rows = self.db.query_all("SELECT page_key, COALESCE(SUM(image_attempts),0) AS a, MAX(uncertain) AS u FROM calls WHERE work_id=? AND stage='image' GROUP BY page_key", (work_id,))
@@ -158,11 +180,9 @@ class ProductionPipeline:
                 rel = f"works/{work['id']}/jobs/{job_id}/references/{idx:02d}_{ref['id']}.png"
                 dbm.atomic_write_bytes(self.db.safe_path(rel), raw)
                 frozen_refs.append({**{k: ref[k] for k in ("id", "name", "use_mode", "sha256")}, "frozen_rel_path": rel})
-        raw_conc = app_s.get("draw_concurrency", 3)
-        draw_conc = max(1, min(4, raw_conc)) if type(raw_conc) is int else 3
         return {
             "storyboard_rev": sb_rev, "storyboard_sha256": sb_sha, "spec": spec, "project_settings": ps, "references": frozen_refs,
-            "settings": {k: app_s[k] for k in ("model", "system_prompt", "personal_prompt")} | {"enable_visual_review": bool(app_s["enable_visual_review"]), "enable_auto_repair": bool(app_s["enable_auto_repair"]), "draw_concurrency": draw_conc},
+            "settings": {k: app_s[k] for k in ("model", "system_prompt", "personal_prompt")} | {"enable_visual_review": bool(app_s["enable_visual_review"]), "enable_auto_repair": bool(app_s["enable_auto_repair"]), "draw_concurrency": self._current_concurrency(app_s)},
             **merged_extra,
         }
 
@@ -170,21 +190,64 @@ class ProductionPipeline:
         with self._lock:
             return job_id in self._cancel_requested
 
+    @contextmanager
+    def _page_slot(self, job_id: str, work_id: str, page_key: str) -> Iterator[None]:
+        waited = False
+        while True:
+            emit_ev = db_to = None
+            with self._slot_cond:
+                if job_id in self._cancel_requested:
+                    raise InterruptedError()
+                info = self._active_jobs.get(job_id)
+                if acquired := (self._running_page_slots < self._current_concurrency()):
+                    self._running_page_slots += 1
+                    was_q = waited or (info is not None and info.get("status") == "queued")
+                    if info is not None:
+                        info["running_slots"], info["status"] = int(info.get("running_slots", 0)) + 1, "running"
+                    if was_q:
+                        db_to, emit_ev = ("running", "queued"), ("running", "已获得并发空位，开始处理…")
+                elif not waited:
+                    waited = True
+                    if info is not None and int(info.get("running_slots", 0)) == 0:
+                        info["status"], db_to = "queued", ("queued", "running")
+                    emit_ev = ("queued", "排队等待并行空位…")
+                elif self._running_page_slots >= self._current_concurrency():
+                    self._slot_cond.wait(timeout=0.25)
+            if db_to:
+                with self.db.transaction():
+                    self.db.execute("UPDATE jobs SET status=?, updated_at=? WHERE id=? AND status=?", (db_to[0], dbm.now_iso(), job_id, db_to[1]))
+            if emit_ev:
+                self._emit("job.progress", {"job_id": job_id, "work_id": work_id, "page_key": page_key, "stage": "queue", "phase": emit_ev[0], "message": emit_ev[1]})
+            if acquired:
+                break
+        try:
+            yield
+        finally:
+            with self._slot_cond:
+                self._running_page_slots = max(0, self._running_page_slots - 1)
+                if (info := self._active_jobs.get(job_id)) is not None:
+                    info["running_slots"] = max(0, int(info.get("running_slots", 0)) - 1)
+                self._slot_cond.notify_all()
+
     def _submit_job(self, work: dict[str, Any], sb_rev: int, spec: dict[str, Any], sb_sha: str, kind: str, req_id: str,
                     worker: Callable[[str, dict[str, Any]], str], *, sync: bool, copy_refs: bool = True,
                     source_copy: tuple[str, Path] | None = None, extra: dict[str, Any] | None = None) -> dict[str, Any]:
         work_id, jid, ts = work["id"], dbm.new_id(), dbm.now_iso()
-        with self._lock:
+        target_pages = list((extra or {}).get("page_keys") or ())
+        with self._slot_cond:
             if existing := self._find_idem(work_id, req_id):
                 return existing
-            if self._active_job_id is not None:
-                raise dbm.ConflictError("当前已有绘制任务正在进行，请等待完成或先停止。")
+            if conflicts := [pk for pk in target_pages if (work_id, pk) in self._busy_pages]:
+                raise dbm.ConflictError(f"页面 {'、'.join(conflicts)} 当前已有任务正在进行，请等待完成或先停止该页。")
             snap = self._freeze_snapshot(jid, work, sb_rev, spec, sb_sha, copy_refs=copy_refs, source_copy=source_copy, extra=extra)
+            init_status = "queued" if (not sync and self._running_page_slots >= self._current_concurrency()) else "running"
             with self.db.transaction():
-                self.db.execute("INSERT INTO jobs(id, work_id, kind, status, request_id, snapshot_json, error, created_at, updated_at) VALUES(?,?,?,'running',?,?,'',?,?)",
-                                (jid, work_id, kind, req_id, json.dumps(snap, ensure_ascii=False), ts, ts))
-            self._active_job_id = jid
-        self._emit("job.started", {"job_id": jid, "work_id": work_id, "kind": kind})
+                self.db.execute("INSERT INTO jobs(id, work_id, kind, status, request_id, snapshot_json, error, created_at, updated_at) VALUES(?,?,?,?,?,?,'',?,?)",
+                                (jid, work_id, kind, init_status, req_id, json.dumps(snap, ensure_ascii=False), ts, ts))
+            self._active_jobs[jid] = {"work_id": work_id, "page_keys": tuple(target_pages), "kind": kind, "status": init_status, "thread": None, "running_slots": 0}
+            for pk in target_pages:
+                self._busy_pages[(work_id, pk)] = jid
+        self._emit("job.started", {"job_id": jid, "work_id": work_id, "kind": kind, "page_keys": target_pages, "status": init_status})
 
         def runner() -> None:
             t0 = time.monotonic()
@@ -208,12 +271,15 @@ class ProductionPipeline:
             finally:
                 with self.db.transaction():
                     self.db.execute("UPDATE jobs SET status=?, error=?, updated_at=? WHERE id=?", (status, err, dbm.now_iso(), jid))
-                with self._lock:
-                    if self._active_job_id == jid:
-                        self._active_job_id = self._active_thread = None
+                with self._slot_cond:
+                    self._active_jobs.pop(jid, None)
+                    for pk in target_pages:
+                        if self._busy_pages.get((work_id, pk)) == jid:
+                            self._busy_pages.pop((work_id, pk), None)
                     self._active_tasks.pop(jid, None)
                     self._cancel_requested.discard(jid)
                     self._pending.pop(jid, None)
+                    self._slot_cond.notify_all()
                 with suppress(OSError):
                     print(f"[{dbm.now_iso()}] job={jid[:8]} event=finish kind={kind} pages={pks} concurrency={conc} status={status} elapsed={time.monotonic() - t0:.2f}s", file=sys.stderr, flush=True)
                 self._emit("job.finished", {"job_id": jid, "work_id": work_id, "job": self.get_job(jid), "error_detail": err_detail, "error_category": err_category})
@@ -222,8 +288,9 @@ class ProductionPipeline:
             runner()
             return self.get_job(jid)
         t = threading.Thread(target=runner, name=f"job-{jid[:8]}", daemon=True)
-        with self._lock:
-            self._active_thread = t
+        with self._slot_cond:
+            if jid in self._active_jobs:
+                self._active_jobs[jid]["thread"] = t
         t.start()
         return self.get_job(jid)
 
@@ -328,10 +395,8 @@ class ProductionPipeline:
         self._emit("candidate.checked", {"work_id": work_id, "job_id": job_id, "page_key": pk, "candidate_id": cand["id"], "kind": "text_check", "text_check": result})
         return result
 
-    def _run_visual_review(
-        self, job_id: str, work_id: str, cand: dict[str, Any], spec: dict[str, Any], settings: dict[str, Any],
-        ps: dict[str, Any] | None, ref_paths: tuple[Path, ...], job_dir: Path, rev_ctx: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
+    def _run_visual_review(self, job_id: str, work_id: str, cand: dict[str, Any], spec: dict[str, Any], settings: dict[str, Any],
+                           ps: dict[str, Any] | None, ref_paths: tuple[Path, ...], job_dir: Path, rev_ctx: dict[str, Any] | None = None) -> dict[str, Any]:
         pk, binding = cand["page_key"], text_check.text_check_binding(cand["page_key"], cand["image_sha256"], models.page_manuscript_sha256(spec, cand["page_key"]), settings["model"])
         res = self._run_call(job_id, work_id, pk, "review", prompts.visual_review_prompt(spec, pk, revision_context=rev_ctx, project_settings=ps, has_references=bool(ref_paths)),
                              prompts.compose_instructions(settings["system_prompt"], settings["personal_prompt"], ps), work_dir=job_dir,
@@ -345,10 +410,8 @@ class ProductionPipeline:
         self._emit("candidate.checked", {"work_id": work_id, "job_id": job_id, "page_key": pk, "candidate_id": cand["id"], "kind": "review", "review": review})
         return review
 
-    def _refine_revision_note(
-        self, job_id: str, work_id: str, page_key: str, snap: dict[str, Any],
-        source_path: Path, selected_issues: list[dict[str, Any]], user_note: str, target_mode: str,
-    ) -> str:
+    def _refine_revision_note(self, job_id: str, work_id: str, page_key: str, snap: dict[str, Any], source_path: Path,
+                              selected_issues: list[dict[str, Any]], user_note: str, target_mode: str) -> str:
         spec, settings, ps = snap["spec"], snap["settings"], snap["project_settings"]
         (page_dir := self.db.safe_path(f"works/{work_id}/jobs/{job_id}/pages/{page_key}")).mkdir(parents=True, exist_ok=True)
         self._emit("job.progress", {"job_id": job_id, "work_id": work_id, "page_key": page_key, "stage": "review", "phase": "refining", "message": "正在结合当前画稿润色正向定位指令…"})
@@ -362,23 +425,18 @@ class ProductionPipeline:
                 raise ValueError("empty")
         except InterruptedError:
             raise
-        except bk.ExecutionError as exc:
-            if exc.category == "policy_violation" or self._is_cancelled(job_id):
-                raise InterruptedError() if self._is_cancelled(job_id) else exc
-            self._emit("job.progress", {"job_id": job_id, "work_id": work_id, "page_key": page_key, "stage": "review", "phase": "refine_fallback", "message": "看图润色未返回有效结构，已沿用原说明继续绘制…"})
-            return user_note
-        except Exception:  # noqa: BLE001
+        except Exception as exc:
             if self._is_cancelled(job_id):
-                raise InterruptedError()
+                raise InterruptedError() from exc
+            if isinstance(exc, bk.ExecutionError) and exc.category == "policy_violation":
+                raise
             self._emit("job.progress", {"job_id": job_id, "work_id": work_id, "page_key": page_key, "stage": "review", "phase": "refine_fallback", "message": "看图润色未返回有效结构，已沿用原说明继续绘制…"})
             return user_note
         self._emit("job.progress", {"job_id": job_id, "work_id": work_id, "page_key": page_key, "stage": "review", "phase": "refined", "message": "已根据当前画稿润色正向定位指令，准备重绘…"})
         return f"{user_note}\n\n【AI 看图正向定位指令】\n{refined}" if user_note else refined
 
-    def _draw_and_check_one(
-        self, job_id: str, work_id: str, page_key: str, snap: dict[str, Any], prompt: str, images: tuple[Path, ...],
-        *, rev_ctx: dict[str, Any] | None = None, auto_repair: bool = False, auto_adopt: bool = False,
-    ) -> None:
+    def _draw_and_check_one(self, job_id: str, work_id: str, page_key: str, snap: dict[str, Any], prompt: str, images: tuple[Path, ...],
+                            *, rev_ctx: dict[str, Any] | None = None, auto_repair: bool = False, auto_adopt: bool = False) -> None:
         spec, sb_rev, settings, ps = snap["spec"], int(snap["storyboard_rev"]), snap["settings"], snap["project_settings"]
         msha = models.page_manuscript_sha256(spec, page_key)
         (page_dir := self.db.safe_path(f"works/{work_id}/jobs/{job_id}/pages/{page_key}")).mkdir(parents=True, exist_ok=True)
@@ -439,7 +497,8 @@ class ProductionPipeline:
             if not runnable:
                 return "；".join(warnings)
             def draw_one(pk: str) -> None:
-                self._draw_and_check_one(jid, work_id, pk, s, prompts.full_page_draw_prompt(s["spec"], pk, s["project_settings"], tuple(s["references"])), refs, auto_repair=True, auto_adopt=True)
+                with self._page_slot(jid, work_id, pk):
+                    self._draw_and_check_one(jid, work_id, pk, s, prompts.full_page_draw_prompt(s["spec"], pk, s["project_settings"], tuple(s["references"])), refs, auto_repair=True, auto_adopt=True)
 
             if len(runnable) == 1:
                 draw_one(runnable[0])
@@ -455,12 +514,8 @@ class ProductionPipeline:
                         return pk, InterruptedError()
                     self._emit("job.progress", {"job_id": jid, "work_id": work_id, "page_key": pk, "stage": "image", "phase": "page_failed", "warning": True, "message": _page_err_msg(pk, exc)})
                     return pk, exc
-            workers = max(1, min(int(s["settings"].get("draw_concurrency", 3)), len(runnable)))
-            if workers <= 1:
-                results = [run_page(pk) for pk in runnable if not self._is_cancelled(jid)]
-            else:
-                with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-                    results = [f.result() for f in [pool.submit(run_page, pk) for pk in runnable]]
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(runnable), 4)) as pool:
+                results = [f.result() for f in [pool.submit(run_page, pk) for pk in runnable]]
             if self._is_cancelled(jid):
                 raise InterruptedError()
             failed = [(pk, exc) for pk, exc in results if exc is not None]
@@ -471,11 +526,8 @@ class ProductionPipeline:
 
         return self._submit_job(work, sb_rev, spec, sb_sha, "draw", req_id, worker, sync=sync, extra={"page_keys": targets})
 
-    def revise_page(
-        self, work_id: str, page_key: str, candidate_id: str,
-        selected_issue_ids: list[str] | tuple[str, ...] = (), note: str = "", request_id: str = "", sync: bool = False,
-        refine_prompt: bool = False,
-    ) -> dict[str, Any]:
+    def revise_page(self, work_id: str, page_key: str, candidate_id: str, selected_issue_ids: list[str] | tuple[str, ...] = (),
+                    note: str = "", request_id: str = "", sync: bool = False, refine_prompt: bool = False) -> dict[str, Any]:
         existing, work, sb_rev, spec, sb_sha, req_id = self._prepare(work_id, request_id, page_key)
         if existing:
             return existing
@@ -491,19 +543,18 @@ class ProductionPipeline:
             _bad("请至少勾选一个待修问题，或填写补充修订说明。")
 
         def worker(jid: str, s: dict[str, Any]) -> str:
-            refs, src_path = tuple(self.db.safe_path(r["frozen_rel_path"]) for r in s["references"]), self.db.safe_path(s["source_rel_path"])
-            eff_note = self._refine_revision_note(jid, work_id, page_key, s, src_path, s["selected_issues"], s["note"], "revise") if s.get("refine_prompt") else s["note"]
-            p = prompts.targeted_revision_prompt(s["spec"], page_key, s["selected_issues"], user_note=eff_note, project_settings=s["project_settings"], references_meta=tuple(s["references"]))
-            self._draw_and_check_one(jid, work_id, page_key, s, p, (src_path, *refs), rev_ctx={"prior_candidate_id": candidate_id, "issues": s["selected_issues"], "user_note": eff_note})
+            with self._page_slot(jid, work_id, page_key):
+                refs, src_path = tuple(self.db.safe_path(r["frozen_rel_path"]) for r in s["references"]), self.db.safe_path(s["source_rel_path"])
+                eff_note = self._refine_revision_note(jid, work_id, page_key, s, src_path, s["selected_issues"], s["note"], "revise") if s.get("refine_prompt") else s["note"]
+                p = prompts.targeted_revision_prompt(s["spec"], page_key, s["selected_issues"], user_note=eff_note, project_settings=s["project_settings"], references_meta=tuple(s["references"]))
+                self._draw_and_check_one(jid, work_id, page_key, s, p, (src_path, *refs), rev_ctx={"prior_candidate_id": candidate_id, "issues": s["selected_issues"], "user_note": eff_note})
             return ""
 
         return self._submit_job(work, sb_rev, spec, sb_sha, "revise", req_id, worker, sync=sync, source_copy=(candidate_id, cand_path),
                                 extra={"page_keys": [page_key], "source_candidate_id": candidate_id, "selected_issues": selected, "note": clean_note, "refine_prompt": bool(refine_prompt)})
 
-    def redraw_page(
-        self, work_id: str, page_key: str, request_id: str = "", sync: bool = False,
-        *, note: str = "", refine_prompt: bool = False, source_candidate_id: str = "",
-    ) -> dict[str, Any]:
+    def redraw_page(self, work_id: str, page_key: str, request_id: str = "", sync: bool = False, *,
+                    note: str = "", refine_prompt: bool = False, source_candidate_id: str = "") -> dict[str, Any]:
         existing, work, sb_rev, spec, sb_sha, req_id = self._prepare(work_id, request_id, page_key)
         if existing:
             return existing
@@ -516,11 +567,12 @@ class ProductionPipeline:
         source_copy = (src_cid, self._require_cand(work_id, src_cid, page_key)[1]) if src_cid else None
 
         def worker(jid: str, s: dict[str, Any]) -> str:
-            refs, eff_note = tuple(self.db.safe_path(r["frozen_rel_path"]) for r in s["references"]), s.get("note", "")
-            if s.get("refine_prompt") and s.get("source_rel_path"):
-                eff_note = self._refine_revision_note(jid, work_id, page_key, s, self.db.safe_path(s["source_rel_path"]), [], eff_note, "clean_redraw")
-            p = prompts.full_page_draw_prompt(s["spec"], page_key, s["project_settings"], tuple(s["references"]), user_note=eff_note)
-            self._draw_and_check_one(jid, work_id, page_key, s, p, refs)
+            with self._page_slot(jid, work_id, page_key):
+                refs, eff_note = tuple(self.db.safe_path(r["frozen_rel_path"]) for r in s["references"]), s.get("note", "")
+                if s.get("refine_prompt") and s.get("source_rel_path"):
+                    eff_note = self._refine_revision_note(jid, work_id, page_key, s, self.db.safe_path(s["source_rel_path"]), [], eff_note, "clean_redraw")
+                p = prompts.full_page_draw_prompt(s["spec"], page_key, s["project_settings"], tuple(s["references"]), user_note=eff_note)
+                self._draw_and_check_one(jid, work_id, page_key, s, p, refs)
             return ""
 
         return self._submit_job(work, sb_rev, spec, sb_sha, "redraw", req_id, worker, sync=sync, source_copy=source_copy,
@@ -535,10 +587,11 @@ class ProductionPipeline:
             _bad(f"分镜中找不到页面「{cand['page_key']}」。")
 
         def worker(jid: str, s: dict[str, Any]) -> str:
-            (jdir := self.db.safe_path(f"works/{work_id}/jobs/{jid}")).mkdir(parents=True, exist_ok=True)
-            self._run_text_check(jid, work_id, cand, s["spec"], s["settings"]["model"], jdir, reuse=True)
-            if s["deep_review"]:
-                self._run_visual_review(jid, work_id, cand, s["spec"], s["settings"], s["project_settings"], tuple(self.db.safe_path(r["frozen_rel_path"]) for r in s["references"]), jdir)
+            with self._page_slot(jid, work_id, cand["page_key"]):
+                (jdir := self.db.safe_path(f"works/{work_id}/jobs/{jid}")).mkdir(parents=True, exist_ok=True)
+                self._run_text_check(jid, work_id, cand, s["spec"], s["settings"]["model"], jdir, reuse=True)
+                if s["deep_review"]:
+                    self._run_visual_review(jid, work_id, cand, s["spec"], s["settings"], s["project_settings"], tuple(self.db.safe_path(r["frozen_rel_path"]) for r in s["references"]), jdir)
             return ""
 
         return self._submit_job(work, sb_rev, spec, sb_sha, "check", req_id, worker, sync=sync, copy_refs=bool(deep_review),
@@ -564,10 +617,11 @@ class ProductionPipeline:
     def cancel_job(self, job_id: str) -> dict[str, Any]:
         if self.db.query_one("SELECT id FROM jobs WHERE id=?", (job_id,)) is None:
             raise dbm.NotFoundError(f"找不到任务：{job_id}")
-        with self._lock:
+        with self._slot_cond:
             self._cancel_requested.add(job_id)
             task_ids = list(self._active_tasks.get(job_id, ()))
             self._pending.pop(job_id, None)
+            self._slot_cond.notify_all()
         for task_id in task_ids:
             with suppress(Exception):
                 self.backend.cancel(task_id)

@@ -36,7 +36,8 @@ export function createStoryboard(cb) {
   const root = document.getElementById('paneStoryboard');
   let workId = null, workTitle = '', serverRev = 0, serverSpec = null, draftSpec = null;
   let stalePages = new Set(), pageInfoByKey = new Map(), selectedDrawPages = new Set(), prevPageStates = new Map();
-  let dirty = false, busy = false, hasActiveJob = false, selectionUserTouched = false, lastStateSig = '';
+  let busyPages = new Set(), dirty = false, busy = false, allPagesBusy = false, selectionUserTouched = false, lastStateSig = '';
+  const isPageBusy = (pk) => allPagesBusy || busyPages.has(pk);
 
   const pageDrawState = (pk) => {
     const info = pageInfoByKey.get(pk);
@@ -90,13 +91,15 @@ export function createStoryboard(cb) {
   }
 
   async function startDraw(explicitKeys = null) {
-    if (!workId || !draftSpec || busy || hasActiveJob) return;
+    if (!workId || !draftSpec || busy) return;
     const requested = Array.isArray(explicitKeys) ? [...explicitKeys] : getOrderedSelected();
     if (!requested.length) { cb.onNotify('请先勾选要绘制的页面。', 'info'); return; }
+    if (requested.some(isPageBusy)) { cb.onNotify('所选页面中有正在处理中的页面，请等待完成或取消勾选该页。', 'info'); return; }
     if (dirty && !(await saveStoryboard())) return;
     const valid = new Set((draftSpec?.pages || []).map((p) => p.page_key));
     const targets = requested.filter((k) => valid.has(k));
     if (!targets.length) { cb.onNotify('请先勾选要绘制的页面。', 'info'); return; }
+    if (targets.some(isPageBusy)) { cb.onNotify('所选页面中有正在处理中的页面，请等待完成或取消勾选该页。', 'info'); return; }
     busy = true; drawUI();
     try {
       await api('POST', `/api/works/${encodeURIComponent(workId)}/draw`, { page_keys: targets, request_id: reqId() });
@@ -185,7 +188,7 @@ export function createStoryboard(cb) {
       markDirty(); drawUI();
     };
 
-    const st = pageDrawState(page.page_key);
+    const st = pageDrawState(page.page_key), pkBusy = isPageBusy(page.page_key);
     const drawChk = el('input', {
       type: 'checkbox', checked: selectedDrawPages.has(page.page_key),
       'aria-label': `参与绘制 ${page.page_key}`, dataset: { drawCheck: page.page_key },
@@ -207,7 +210,7 @@ export function createStoryboard(cb) {
         el('div', { className: 'page-toolbar' },
           el('label', { className: 'check-inline page-draw-check' }, drawChk, '参与绘制'),
           el('button', {
-            type: 'button', className: 'sm', text: '绘制此页', disabled: busy || hasActiveJob,
+            type: 'button', className: 'sm', text: pkBusy ? '绘制中…' : '绘制此页', disabled: busy || pkBusy,
             dataset: { drawPageBtn: page.page_key }, onClick: () => startDraw([page.page_key]),
           }),
           roleSel,
@@ -252,7 +255,8 @@ export function createStoryboard(cb) {
       return;
     }
     const marks = computeMarks(draftSpec.pages);
-    const orderedSel = getOrderedSelected(), selCount = orderedSel.length, allSelected = draftSpec.pages.length > 0 && selCount === draftSpec.pages.length;
+    const orderedSel = getOrderedSelected(), selCount = orderedSel.length, selHasBusy = orderedSel.some(isPageBusy);
+    const allSelected = draftSpec.pages.length > 0 && selCount === draftSpec.pages.length;
     root.append(el('div', { className: 'sticky-bar' },
       el('div', { className: 'row-wrap' },
         el('span', { className: 'pill', text: serverRev ? `分镜第 ${serverRev} 版` : '新建分镜' }),
@@ -275,8 +279,8 @@ export function createStoryboard(cb) {
         el('button', { type: 'button', className: 'sm', text: '保存分镜', disabled: busy, dataset: { saveBtn: '1' }, onClick: saveStoryboard }),
         el('button', {
           type: 'button', className: 'sm primary', text: `绘制选中页（${selCount}）`,
-          title: selCount === 0 ? '请先勾选要绘制的页面' : `绘制选中的 ${selCount} 页`,
-          disabled: busy || hasActiveJob || selCount === 0, dataset: { drawBtn: '1' }, onClick: () => startDraw(),
+          title: selCount === 0 ? '请先勾选要绘制的页面' : (selHasBusy ? '选中页面中有正在处理中的页面，请等待完成或取消勾选该页' : `绘制选中的 ${selCount} 页`),
+          disabled: busy || selCount === 0 || selHasBusy, dataset: { drawBtn: '1' }, onClick: () => startDraw(),
         }),
       ),
     ));
@@ -336,7 +340,17 @@ export function createStoryboard(cb) {
     const prevRev = serverRev;
     workId = nextId;
     workTitle = detail?.work?.title || '';
-    hasActiveJob = Boolean(detail?.active_job);
+    busyPages = new Set(); allPagesBusy = false;
+    if (detail?.busy_pages && typeof detail.busy_pages === 'object') {
+      for (const pk of Object.keys(detail.busy_pages)) busyPages.add(pk);
+    } else {
+      const jobs = Array.isArray(detail?.active_jobs) ? detail.active_jobs : (detail?.active_job ? [detail.active_job] : []);
+      for (const j of jobs) {
+        const keys = Array.isArray(j?.snapshot?.page_keys) ? j.snapshot.page_keys : [];
+        if (keys.length) for (const pk of keys) busyPages.add(pk);
+        else allPagesBusy = true;
+      }
+    }
     const sb = detail?.storyboard || null;
     stalePages = new Set(sb?.stale_pages || []);
     pageInfoByKey = new Map((detail?.pages || []).map((p) => [p.page_key, {
@@ -345,9 +359,16 @@ export function createStoryboard(cb) {
       hasCandidates: Boolean(p.candidates?.length),
     }]));
     if (!switched && !force && dirty) {
+      const orderedSel = getOrderedSelected(), selHasBusy = orderedSel.some(isPageBusy);
       const drawBtn = root.querySelector('[data-draw-btn]');
-      if (drawBtn) drawBtn.disabled = busy || hasActiveJob || getOrderedSelected().length === 0;
-      root.querySelectorAll?.('[data-draw-page-btn]')?.forEach((b) => { b.disabled = busy || hasActiveJob; });
+      if (drawBtn) {
+        drawBtn.disabled = busy || orderedSel.length === 0 || selHasBusy;
+        drawBtn.setAttribute('title', orderedSel.length === 0 ? '请先勾选要绘制的页面' : (selHasBusy ? '选中页面中有正在处理中的页面，请等待完成或取消勾选该页' : `绘制选中的 ${orderedSel.length} 页`));
+      }
+      root.querySelectorAll?.('[data-draw-page-btn]')?.forEach((b) => {
+        const pkBusy = isPageBusy(b.dataset?.drawPageBtn || '');
+        b.disabled = busy || pkBusy; b.textContent = pkBusy ? '绘制中…' : '绘制此页';
+      });
       return;
     }
     serverRev = sb?.revision || 0;

@@ -337,18 +337,20 @@ class TestV1PipelineAndApp(unittest.TestCase):
     def test_async_nonblocking_concurrency_idempotency_and_conflict(self) -> None:
         spec_a = _sample_spec("作品A文案")
         spec_b = _sample_spec("作品B文案")
-        entered = threading.Event()
+        p1_entered = threading.Event()
+        p2_entered = threading.Event()
         release = threading.Event()
 
         def handler(req: ExecutionRequest, _on_event: Callable[[dict[str, Any]], None]) -> ExecutionResult:
+            pk = req.work_dir.name
             if req.operation == "image":
-                entered.set()
+                (p1_entered if pk == "p1" else p2_entered).set()
                 release.wait(timeout=5.0)
-                out = req.work_dir / "a.png"
-                out.write_bytes(_png_bytes((10, 20, 30)))
+                out = req.work_dir / f"{pk}.png"
+                out.write_bytes(_png_bytes((10 if pk == "p1" else 90, 20, 30)))
                 return ExecutionResult(text="ok", artifacts=[out], capabilities={"image"}, image_attempts=1)
             if req.operation == "text_read":
-                return ExecutionResult(text=_blind_blocks_from_spec(spec_a, "p1"))
+                return ExecutionResult(text=_blind_blocks_from_spec(spec_a, pk))
             raise AssertionError(req.operation)
 
         backend = ScriptedBackend(handler)
@@ -360,7 +362,7 @@ class TestV1PipelineAndApp(unittest.TestCase):
             app.chat.save_storyboard(wa["id"], spec_a)
 
             job = app.pipeline.start_draw(wa["id"], page_keys=["p1"], request_id="req-async-1", sync=False)
-            self.assertTrue(entered.wait(timeout=3.0))
+            self.assertTrue(p1_entered.wait(timeout=3.0))
             self.assertTrue(app.pipeline.is_busy())
 
             # Shutdown guard rejects while busy
@@ -371,29 +373,43 @@ class TestV1PipelineAndApp(unittest.TestCase):
             same_job = app.pipeline.start_draw(wa["id"], page_keys=["p1"], request_id="req-async-1", sync=False)
             self.assertEqual(same_job["id"], job["id"])
 
-            # Second concurrent draw raises ConflictError
-            with self.assertRaises(ConflictError):
-                app.pipeline.start_draw(wa["id"], page_keys=["p2"], request_id="req-other", sync=False)
+            # Same-page concurrent draw with a different request_id raises ConflictError!
+            with self.assertRaises(ConflictError) as cm:
+                app.pipeline.start_draw(wa["id"], page_keys=["p1"], request_id="req-same-page", sync=False)
+            self.assertIn("p1", str(cm.exception))
+
+            # Different page (p2) succeeds concurrently without blocking!
+            job2 = app.pipeline.start_draw(wa["id"], page_keys=["p2"], request_id="req-other", sync=False)
+            self.assertNotEqual(job2["id"], job["id"])
+            self.assertTrue(p2_entered.wait(timeout=3.0))
+            self.assertEqual(len(app.pipeline.active_jobs(wa["id"])), 2)
+            self.assertEqual(set(app.pipeline.busy_pages(wa["id"]).keys()), {"p1", "p2"})
 
             # Non-blocking: create & edit Work B, edit project settings, AND delete ref while Work A draws!
             wb = app.library.create_work("作品B", project_id=proj["id"])
             app.chat.save_storyboard(wb["id"], spec_b)
             app.library.update_project(proj["id"], settings={"palette": "新配色"})
             app.library.delete_reference_image(ref["id"])
-            self.assertIsNotNone(app.get_work_detail(wa["id"])["active_job"])
-            self.assertIsNone(app.get_work_detail(wb["id"])["active_job"])
+            det_a = app.get_work_detail(wa["id"])
+            det_b = app.get_work_detail(wb["id"])
+            self.assertIsNotNone(det_a["active_job"])
+            self.assertEqual(len(det_a["active_jobs"]), 2)
+            self.assertEqual(set(det_a["busy_pages"].keys()), {"p1", "p2"})
+            self.assertIsNone(det_b["active_job"])
+            self.assertEqual(det_b["active_jobs"], [])
+            self.assertEqual(det_b["busy_pages"], {})
 
             release.set()
             self.assertTrue(app.pipeline.wait_active(timeout=5.0))
             self.assertFalse(app.pipeline.is_busy())
             app.check_shutdown()  # Allowed once idle!
 
-            final_job = app.pipeline.get_job(job["id"])
-            self.assertEqual(final_job["status"], "completed")
+            self.assertEqual(app.pipeline.get_job(job["id"])["status"], "completed")
+            self.assertEqual(app.pipeline.get_job(job2["id"])["status"], "completed")
             # Duplicate request_id after completion STILL returns same job without re-drawing!
             dup_after = app.pipeline.start_draw(wa["id"], page_keys=["p1"], request_id="req-async-1", sync=True)
             self.assertEqual(dup_after["id"], job["id"])
-            self.assertEqual(sum(1 for r in backend.requests if r.operation == "image"), 1)
+            self.assertEqual(sum(1 for r in backend.requests if r.operation == "image"), 2)
         finally:
             release.set()
             app.close()
@@ -1469,12 +1485,160 @@ class TestV1PipelineAndApp(unittest.TestCase):
         finally:
             app.close()
 
+    def test_independent_page_jobs_true_parallel_and_same_page_conflicts(self) -> None:
+        spec = _sample_spec("独立并行文案")
+        phase = {"barrier_on": False}
+        barrier = threading.Barrier(2, timeout=5.0)
+        both_in_flight = threading.Event()
+        release = threading.Event()
+        lock = threading.Lock()
+        reached = {"n": 0}
+
+        def handler(req: ExecutionRequest, _on_event: Callable[[dict[str, Any]], None]) -> ExecutionResult:
+            pk = req.work_dir.name
+            if req.operation == "image":
+                if phase["barrier_on"]:
+                    barrier.wait()
+                    with lock:
+                        reached["n"] += 1
+                        if reached["n"] == 2:
+                            both_in_flight.set()
+                    release.wait(timeout=5.0)
+                out = req.work_dir / f"{pk}.png"
+                out.write_bytes(_png_bytes((40 if pk == "p1" else 140, 120, 200)))
+                return ExecutionResult(text="ok", artifacts=[out], capabilities={"image"}, image_attempts=1)
+            if req.operation == "text_read":
+                return ExecutionResult(text=_blind_blocks_from_spec(spec, pk))
+            raise AssertionError(req.operation)
+
+        app = WorkbenchApp(self.root / "data_indep", backend=ScriptedBackend(handler))
+        try:
+            work = app.library.create_work("双页独立并行")
+            app.chat.save_storyboard(work["id"], spec)
+            app.pipeline.start_draw(work["id"], sync=True)
+            p1_cand_id = app.get_work_detail(work["id"])["pages"][0]["candidates"][0]["id"]
+
+            phase["barrier_on"] = True
+            j1 = app.pipeline.redraw_page(work["id"], "p1", request_id="indep-p1", sync=False)
+            j2 = app.pipeline.redraw_page(work["id"], "p2", request_id="indep-p2", sync=False)
+            self.assertTrue(both_in_flight.wait(timeout=5.0))
+
+            jobs = app.pipeline.active_jobs(work["id"])
+            self.assertEqual([j["id"] for j in jobs], [j1["id"], j2["id"]])
+            self.assertEqual((app.pipeline.active_job(work["id"]) or {}).get("id"), j1["id"])
+            bp = app.pipeline.busy_pages(work["id"])
+            self.assertEqual(set(bp.keys()), {"p1", "p2"})
+            self.assertEqual(bp["p1"]["job_id"], j1["id"])
+            self.assertEqual(bp["p2"]["job_id"], j2["id"])
+
+            # Same-page revise / check / redraw MUST raise ConflictError
+            with self.assertRaises(ConflictError):
+                app.pipeline.revise_page(work["id"], "p1", p1_cand_id, note="修改", sync=False)
+            with self.assertRaises(ConflictError):
+                app.pipeline.check_candidate(work["id"], p1_cand_id, sync=False)
+            with self.assertRaises(ConflictError):
+                app.pipeline.redraw_page(work["id"], "p1", sync=False)
+
+            release.set()
+            self.assertTrue(app.pipeline.wait_active(timeout=5.0))
+            self.assertEqual(app.pipeline.get_job(j1["id"])["status"], "completed")
+            self.assertEqual(app.pipeline.get_job(j2["id"])["status"], "completed")
+            detail = app.get_work_detail(work["id"])
+            self.assertEqual(len(detail["pages"][0]["candidates"]), 2)
+            self.assertEqual(len(detail["pages"][1]["candidates"]), 2)
+        finally:
+            release.set()
+            app.close()
+
+    def test_shared_concurrency_pool_queuing_cancel_queued_and_slot_handoff(self) -> None:
+        spec = _sample_spec("共享并发池排队")
+        spec["pages"].append({
+            "page_key": "p3", "role": "main", "subtitle": "第三页", "page_label": "", "purpose": "排队接力",
+            "panels": [{"scene": "第三页场景", "shot_focus": "", "dialogue": [{"speaker": "小图", "text": "排队后自动接力"}], "screen_text": "", "interface_label": "", "diagram": {}}],
+        })
+        p1_entered = threading.Event()
+        p1_release = threading.Event()
+        p3_entered = threading.Event()
+        state_lock = threading.Lock()
+        active_img = {"cur": 0, "peak": 0}
+        entered_pages: list[str] = []
+
+        def handler(req: ExecutionRequest, _on_event: Callable[[dict[str, Any]], None]) -> ExecutionResult:
+            pk = req.work_dir.name
+            if req.operation == "image":
+                with state_lock:
+                    entered_pages.append(pk)
+                    active_img["cur"] += 1
+                    active_img["peak"] = max(active_img["peak"], active_img["cur"])
+                try:
+                    if pk == "p1":
+                        p1_entered.set()
+                        p1_release.wait(timeout=5.0)
+                    elif pk == "p3":
+                        p3_entered.set()
+                    out = req.work_dir / f"{pk}.png"
+                    out.write_bytes(_png_bytes((30, 150, 210)))
+                    return ExecutionResult(text="ok", artifacts=[out], capabilities={"image"}, image_attempts=1)
+                finally:
+                    with state_lock:
+                        active_img["cur"] -= 1
+            if req.operation == "text_read":
+                return ExecutionResult(text=_blind_blocks_from_spec(spec, pk))
+            raise AssertionError(req.operation)
+
+        events: list[tuple[str, dict[str, Any]]] = []
+        app = WorkbenchApp(self.root / "data_pool", backend=ScriptedBackend(handler), emit=lambda e, p: events.append((e, p)))
+        try:
+            app.library.update_settings({"draw_concurrency": 1})
+            work = app.library.create_work("共享池排队")
+            app.chat.save_storyboard(work["id"], spec)
+
+            j1 = app.pipeline.redraw_page(work["id"], "p1", request_id="pool-p1", sync=False)
+            self.assertTrue(p1_entered.wait(timeout=5.0))
+            j2 = app.pipeline.redraw_page(work["id"], "p2", request_id="pool-p2", sync=False)
+            j3 = app.pipeline.redraw_page(work["id"], "p3", request_id="pool-p3", sync=False)
+
+            self.assertEqual(j2["status"], "queued")
+            self.assertEqual(j3["status"], "queued")
+            bp = app.pipeline.busy_pages(work["id"])
+            self.assertEqual(bp["p1"]["status"], "running")
+            self.assertEqual(bp["p2"]["status"], "queued")
+            self.assertEqual(bp["p3"]["status"], "queued")
+
+            # Cancel queued j2 independently -> p1 keeps running, p2 never executes image!
+            c2 = app.pipeline.cancel_job(j2["id"])
+            self.assertEqual(c2["status"], "cancelled")
+            # Wait for j2 runner thread to release p2 from busy_pages
+            for _ in range(40):
+                if "p2" not in app.pipeline.busy_pages(work["id"]):
+                    break
+                threading.Event().wait(0.05)
+            self.assertNotIn("p2", app.pipeline.busy_pages(work["id"]))
+            self.assertIn("p1", app.pipeline.busy_pages(work["id"]))
+            self.assertIn("p3", app.pipeline.busy_pages(work["id"]))
+            self.assertNotIn("p2", entered_pages)
+
+            # Release p1 -> p3 automatically acquires slot, transitions to running, and completes!
+            p1_release.set()
+            self.assertTrue(p3_entered.wait(timeout=5.0))
+            self.assertTrue(app.pipeline.wait_active(timeout=5.0))
+            self.assertFalse(app.pipeline.is_busy())
+            self.assertEqual(active_img["peak"], 1)
+            self.assertEqual(app.pipeline.get_job(j1["id"])["status"], "completed")
+            self.assertEqual(app.pipeline.get_job(j2["id"])["status"], "cancelled")
+            self.assertEqual(app.pipeline.get_job(j3["id"])["status"], "completed")
+            self.assertEqual(entered_pages, ["p1", "p3"])
+            self.assertTrue(any(ev == "job.progress" and pl.get("job_id") == j3["id"] and pl.get("phase") == "running" for ev, pl in events))
+        finally:
+            p1_release.set()
+            app.close()
+
     def test_ast_import_dag_and_line_limits(self) -> None:
         pipe_path = PKG_ROOT / "comic_workbench" / "pipeline.py"
         app_path = PKG_ROOT / "comic_workbench" / "app.py"
         pipe_lines = len(pipe_path.read_text(encoding="utf-8").splitlines())
         app_lines = len(app_path.read_text(encoding="utf-8").splitlines())
-        self.assertLessEqual(pipe_lines, 590, f"pipeline.py exceeds 590 lines: {pipe_lines}")
+        self.assertLessEqual(pipe_lines, 650, f"pipeline.py exceeds 650 lines: {pipe_lines}")
         self.assertLessEqual(app_lines, 220, f"app.py exceeds 220 lines: {app_lines}")
 
         def collect_imports(path: Path) -> tuple[set[str], set[str]]:

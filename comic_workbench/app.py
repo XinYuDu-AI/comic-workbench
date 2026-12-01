@@ -148,9 +148,14 @@ class WorkbenchApp:
                 "image_attempts": stats["image_attempts"],
                 "has_uncertain": stats["has_uncertain"],
             })
-        aj = self.pipeline.active_job()
-        active_job = aj if (aj and aj["work_id"] == work_id) else None
-        pending = active_job.get("pending_interactions", []) if active_job else []
+        active_jobs = self.pipeline.active_jobs(work_id)
+        active_job = active_jobs[0] if active_jobs else None
+        busy_pages = self.pipeline.busy_pages(work_id)
+        pending = [
+            {**item, "job_id": j["id"]}
+            for j in active_jobs
+            for item in j.get("pending_interactions", [])
+        ]
         return {
             "work": work,
             "project": project,
@@ -161,6 +166,8 @@ class WorkbenchApp:
             "publication": self.chat.get_publication(work_id),
             "export_fingerprint": self.export.export_fingerprint(work_id),
             "active_job": active_job,
+            "active_jobs": active_jobs,
+            "busy_pages": busy_pages,
             "pending_interactions": pending,
         }
 

@@ -928,6 +928,79 @@ test('desktop gallery discuss-with-image diagnosis and one-click rewrite-and-red
   }
 });
 
+test('desktop per-page independent concurrency unlocks sibling pages and shows multi-job banner with per-job stop buttons', async ({ page }) => {
+  test.skip(!writable, 'Only mutate isolated fixture library');
+  const createdRes = await page.request.post(`${session.base}/api/works`, { headers, data: { title: '按页独立并发回归', project_id: null } });
+  expect(createdRes.ok()).toBeTruthy();
+  const workId = (await createdRes.json()).id;
+
+  const waitWorkIdle = async (predicate) => {
+    let detail = null;
+    await expect.poll(async () => {
+      detail = await apiGet(page.request, `/api/works/${encodeURIComponent(workId)}`);
+      return !detail.active_job && !(detail.active_jobs || []).length && predicate(detail);
+    }, { timeout: 20000 }).toBeTruthy();
+    return detail;
+  };
+
+  try {
+    const spec = {
+      title: '按页独立并发回归',
+      subtitle: '独立页重画不锁其他页',
+      footer: '知识漫画工坊',
+      core_question: '重画第 1 页时能否同时发起第 2 页重画？',
+      art_direction: '暖白纸面手绘线稿',
+      characters: [{ name: '馆长', appearance: '蓝色围巾的图书管理员' }],
+      pages: [
+        {
+          page_key: 'p1', role: 'main', subtitle: '', page_label: '', purpose: '目录卡片对比',
+          panels: [{ scene: '馆长展示索引目录柜', shot_focus: '中景', dialogue: [{ speaker: '馆长', text: '目录卡片帮你快速定位书架' }], interface_label: '索引目录柜', screen_text: 'SELECT * FROM catalog', diagram: {} }],
+        },
+        {
+          page_key: 'app1', role: 'appendix', subtitle: '一页总结', page_label: '总结附页', purpose: '回顾核心要点',
+          panels: [{ scene: '馆长在白板前总结两步查书流程', shot_focus: '全景', dialogue: [{ speaker: '馆长', text: '先查索引再取书' }], interface_label: '要点回顾', screen_text: 'O(log N)', diagram: {} }],
+        },
+      ],
+    };
+    expect((await page.request.put(`${session.base}/api/works/${encodeURIComponent(workId)}/storyboard`, { headers, data: { spec } })).ok()).toBeTruthy();
+    expect((await page.request.post(`${session.base}/api/works/${encodeURIComponent(workId)}/draw`, { headers, data: { request_id: `conc-init-${workId}` } })).ok()).toBeTruthy();
+    await waitWorkIdle((d) => d.pages.length === 2 && d.pages.every((p) => p.candidates.length === 1));
+
+    const errors = await openWorkbench(page);
+    const workBtn = page.locator(`#libraryNav button[data-work-id="${workId}"]`);
+    await expect(workBtn).toBeVisible();
+    await workBtn.click();
+    await page.getByRole('tab', { name: '画稿与审阅' }).click();
+
+    const p1Card = page.locator('#paneGallery article[data-page-key="p1"]');
+    const app1Card = page.locator('#paneGallery article[data-page-key="app1"]');
+    await p1Card.getByLabel('p1 补充修订说明').fill('慢速并发测试：优化构图');
+    await p1Card.getByRole('button', { name: '带说明重画此页', exact: true }).click();
+
+    // While p1 is running: p1 shows busy pill & disables p1 redraw, while app1 stays completely enabled!
+    await expect(p1Card.locator('[data-page-busy]')).toBeVisible();
+    await expect(p1Card.getByRole('button', { name: '重画此页', exact: true })).toBeDisabled();
+    const app1RedrawBtn = app1Card.getByRole('button', { name: '重画此页', exact: true });
+    await expect(app1RedrawBtn).toBeEnabled();
+
+    // Immediately trigger app1 redraw concurrently -> left banner shows 2 rows with 2 independent stop buttons
+    await app1RedrawBtn.click();
+    const bannerRows = page.locator('#activeJobBanner .job-banner-row');
+    await expect(bannerRows).toHaveCount(2);
+    await expect(page.locator('#activeJobBanner button[data-cancel-job]')).toHaveCount(2);
+
+    // Both pages finish cleanly and each produces 版本 2
+    await expect(p1Card.getByRole('button', { name: '版本 2', exact: true })).toBeVisible({ timeout: 20000 });
+    await expect(app1Card.getByRole('button', { name: '版本 2', exact: true })).toBeVisible({ timeout: 20000 });
+    await waitWorkIdle((d) => d.pages.every((p) => p.candidates.length === 2));
+    await expect(page.locator('#activeJobBanner')).toBeHidden();
+    expect(errors).toEqual([]);
+  } finally {
+    await page.request.delete(`${session.base}/api/works/${encodeURIComponent(workId)}`, { headers });
+    await page.request.post(`${session.base}/api/trash/empty`, { headers, data: { kind: 'work', id: workId } });
+  }
+});
+
 test('exit button cleanly shuts down isolated server', async ({ page }) => {
   test.skip(!writable, 'Only shut down isolated fixture server');
   const errors = await openWorkbench(page);

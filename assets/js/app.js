@@ -290,13 +290,15 @@ function handleSseEvent({ event, data }) {
     if (activeWorkId && data?.work_id === activeWorkId) {
       const job = data?.job;
       const info = gallery.onJobFinished(data || {});
+      const pk = info?.pageKey || job?.snapshot?.page_keys?.[0] || '';
       if (job?.status === 'failed') {
-        const pk = info?.pageKey || job?.snapshot?.page_keys?.[0] || '';
         const targetWorkId = data?.work_id || '';
-        const action = job.kind === 'revise' && pk ? { label: '重试此页修订', onClick: () => gallery.retryRevise(pk, targetWorkId) } : null;
+        const action = pk && job.kind === 'revise'
+          ? { label: '重试此页修订', onClick: () => gallery.retryRevise(pk, targetWorkId) }
+          : (pk && job.kind === 'redraw' && job.snapshot?.note ? { label: '重试此页重画', onClick: () => gallery.retryRedraw(pk, targetWorkId) } : null);
         notify(job.error || '任务未能完成，已保存的候选已保留。', 'error', { detail: data?.error_detail || '', action });
       } else if (job?.status === 'cancelled') {
-        notify(job.error || '任务已停止，已保存的候选已保留。', 'info');
+        notify(pk ? `页面 ${pk} 任务已停止，已保存的候选已保留。` : (job.error || '任务已停止，已保存的候选已保留。'), 'info');
       } else if (job?.error) {
         notify(job.error, 'info');
       }

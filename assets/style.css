@@ -179,14 +179,17 @@ legend { font-weight: 600; padding: 0 6px; font-size: 13px; }
 .ref-card .ref-name { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 
 .job-banner {
-  margin: 10px 14px 0; padding: 10px 12px; border-radius: var(--radius);
+  margin: 10px 14px 0; padding: 8px 12px; border-radius: var(--radius);
   background: var(--accent-soft); border: 1px solid #e4c7be; font-size: 13px;
-  display: flex; align-items: center; justify-content: space-between; gap: 10px;
 }
 .job-banner.error { background: var(--danger-bg); border-color: #e6c3be; color: var(--danger); }
+.job-banner-list { display: flex; flex-direction: column; gap: 6px; min-width: 0; width: 100%; }
+.job-banner-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-width: 0; }
+.job-banner.multi .job-banner-row + .job-banner-row { padding-top: 6px; border-top: 1px dashed #dfbeb3; }
 .job-banner-info { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1; }
 .job-banner-info span:last-child { min-width: 0; overflow-wrap: anywhere; }
 .pulse-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); flex: none; }
+.pulse-dot.queued { background: var(--warn); }
 
 .interactions-box { padding: 8px 14px 0; max-height: 30vh; overflow-y: auto; }
 .interaction-card { background: var(--warn-bg); border: 1px solid #ebd3b0; border-radius: var(--radius); padding: 11px 13px; margin-bottom: 8px; }

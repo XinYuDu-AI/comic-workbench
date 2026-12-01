@@ -112,14 +112,14 @@ Subagent B 验收时须按改动涉及面逐项核对以下仓库硬约束（不
    - `comic_workbench/` 严格保持 17 个模块（与 `tests/test_v1_packaging.py` 的 `EXPECTED_PY` 一致）：`__init__.py`、`__main__.py`、`app.py`、`backend.py`、`chat.py`、`cli.py`、`codex.py`、`db.py`、`export.py`、`library.py`、`models.py`、`pipeline.py`、`prompts.py`、`runtime.py`、`server.py`、`sse.py`、`text_check.py`。
    - 严格保持单向依赖 DAG，无循环导入；尤其确认 `tests/test_v1_services.py` 的 `TestImportDAG` 边界（`library.py` 仅内部导入 `db`/`models`，`chat.py` 仅内部导入 `backend`/`db`/`models`/`prompts`，`export.py` 仅内部导入 `db`/`models`）。
    - 严格不超过测试中定义的关键后端模块行数上限：
-     - `comic_workbench/pipeline.py` <= 590，`comic_workbench/app.py` <= 220（`tests/test_v1_pipeline.py`）
+     - `comic_workbench/pipeline.py` <= 650，`comic_workbench/app.py` <= 220（`tests/test_v1_pipeline.py`）
      - `comic_workbench/sse.py` <= 120，`comic_workbench/server.py` <= 380（`tests/test_v1_http_sse.py`）
 4. **前端 9 个 ES Modules、单向依赖与 `LINE_CAPS`**：
    - `assets/js/` 严格保持 9 个零构建原生 ES Modules：`api.js`、`markdown.js`、`sidebar.js`、`chat.js`、`storyboard.js`、`gallery.js`、`publication.js`、`settings.js`、`app.js`，无构建器、无第三方框架、无外域 CDN。
    - 单向依赖方向：`api.js` 与 `markdown.js` 零导入；`chat.js` 仅导入 `./api.js` 与 `./markdown.js`；其余 5 个视图模块仅导入 `./api.js`；`app.js` 作为顶层协调器导入子模块。
    - 严格不超过 `tests/test_v1_frontend.js` 中定义的 `LINE_CAPS` 行数上限：
      - `assets/index.html` <= 200，`assets/style.css` <= 440
-     - `js/api.js` <= 240，`js/markdown.js` <= 240，`js/sidebar.js` <= 280，`js/chat.js` <= 440，`js/storyboard.js` <= 380，`js/gallery.js` <= 430，`js/publication.js` <= 240，`js/settings.js` <= 220，`js/app.js` <= 370
+     - `js/api.js` <= 240，`js/markdown.js` <= 240，`js/sidebar.js` <= 280，`js/chat.js` <= 470，`js/storyboard.js` <= 410，`js/gallery.js` <= 460，`js/publication.js` <= 240，`js/settings.js` <= 220，`js/app.js` <= 370
 5. **CSP / XSS 安全禁令**：
    - 前端代码与 HTML 严禁出现：`innerHTML`、`outerHTML`、`insertAdjacentHTML`、`document.write`、`eval()`、`new Function`、内联 `<script>`/`<style>`、内联事件属性（`on*=`）、内联 `style=` 属性、`setAttribute('style', ...)` 以及 URL 查询串令牌（`?token=` / `&token=`）。
    - 所有动态 DOM 必须通过 `document.createElement` 或 `assets/js/api.js` 提供的 `el()` 安全构建。

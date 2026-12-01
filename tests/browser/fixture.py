@@ -95,6 +95,8 @@ class FixtureBackend(ExecutionBackend):
         self._first_p1_checked = False
         self._revise_blocked_once = False
         self._page_by_sha: dict[str, str] = {}
+        self._slow_active = 0
+        self._cancel_events: dict[str, threading.Event] = {}
 
     def probe(self) -> dict[str, Any]:
         return {
@@ -147,30 +149,46 @@ class FixtureBackend(ExecutionBackend):
             self._spec_ref["spec"] = spec
             return ExecutionResult(text=json.dumps(spec, ensure_ascii=False), capabilities={"text"})
         if op == "image":
+            cancel_ev = threading.Event()
             with self._lock:
+                self._cancel_events[request.task_id] = cancel_ev
                 should_block = (
                     "触发命令拦截测试" in request.prompt and not self._revise_blocked_once
                 )
                 if should_block:
                     self._revise_blocked_once = True
-            if should_block:
-                raise ExecutionError(
-                    "助手在本阶段尝试执行终端命令或改动文件，工作台已自动拦下以保护你的文件。你可以直接点「重试」再试一次；若多次出现，建议换一个模型或补充更明确的画面要求。",
-                    "policy_violation",
-                    blocked_tool="commandExecution",
-                    blocked_summary='/bin/zsh -lc "rm -rf ~"',
-                )
-            with self._lock:
-                self._img_seq += 1
-                seq = self._img_seq
-            on_event({"type": "progress", "phase": "drawing", "message": f"正在绘制合成画稿 #{seq}"})
-            palette = [(245, 236, 224), (232, 241, 235), (236, 234, 246), (248, 238, 226)]
-            out = render_png(request.work_dir / f"synth_{seq}.png", palette[seq % len(palette)], f"Synthetic Page #{seq}")
-            page_key = "app1" if ("app1" in request.prompt or "总结附页" in request.prompt) else "p1"
-            with self._lock:
-                self._page_by_sha[sha256_bytes(out.read_bytes())] = page_key
-            on_event({"type": "artifact", "path": str(out)})
-            return ExecutionResult(text="drawn", artifacts=[out], capabilities={"image"}, image_attempts=1)
+                is_slow = "慢速并发测试" in request.prompt
+                overlap_slow = (not is_slow) and (self._slow_active > 0)
+                if is_slow:
+                    self._slow_active += 1
+            try:
+                if should_block:
+                    raise ExecutionError(
+                        "助手在本阶段尝试执行终端命令或改动文件，工作台已自动拦下以保护你的文件。你可以直接点「重试」再试一次；若多次出现，建议换一个模型或补充更明确的画面要求。",
+                        "policy_violation",
+                        blocked_tool="commandExecution",
+                        blocked_summary='/bin/zsh -lc "rm -rf ~"',
+                    )
+                if is_slow or overlap_slow:
+                    on_event({"type": "progress", "phase": "drawing", "message": "慢速并发绘制中…"})
+                    if cancel_ev.wait(timeout=1.8 if is_slow else 0.9):
+                        raise InterruptedError()
+                with self._lock:
+                    self._img_seq += 1
+                    seq = self._img_seq
+                on_event({"type": "progress", "phase": "drawing", "message": f"正在绘制合成画稿 #{seq}"})
+                palette = [(245, 236, 224), (232, 241, 235), (236, 234, 246), (248, 238, 226)]
+                out = render_png(request.work_dir / f"synth_{seq}.png", palette[seq % len(palette)], f"Synthetic Page #{seq}")
+                page_key = "app1" if ("app1" in request.prompt or "总结附页" in request.prompt) else "p1"
+                with self._lock:
+                    self._page_by_sha[sha256_bytes(out.read_bytes())] = page_key
+                on_event({"type": "artifact", "path": str(out)})
+                return ExecutionResult(text="drawn", artifacts=[out], capabilities={"image"}, image_attempts=1)
+            finally:
+                with self._lock:
+                    self._cancel_events.pop(request.task_id, None)
+                    if is_slow:
+                        self._slow_active = max(0, self._slow_active - 1)
         if op == "text_read":
             spec = self._spec_ref["spec"]
             img_sha = sha256_bytes(request.images[0].read_bytes()) if request.images else ""
@@ -241,7 +259,10 @@ class FixtureBackend(ExecutionBackend):
         return None
 
     def cancel(self, task_id: str) -> None:
-        return None
+        with self._lock:
+            ev = self._cancel_events.get(task_id)
+        if ev is not None:
+            ev.set()
 
 
 def main() -> None:

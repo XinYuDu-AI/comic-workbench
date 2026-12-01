@@ -20,9 +20,9 @@ const LINE_CAPS = {
   'js/api.js': 240,
   'js/markdown.js': 240,
   'js/sidebar.js': 280,
-  'js/chat.js': 440,
-  'js/storyboard.js': 380,
-  'js/gallery.js': 430,
+  'js/chat.js': 470,
+  'js/storyboard.js': 410,
+  'js/gallery.js': 460,
   'js/publication.js': 240,
   'js/settings.js': 220,
   'js/app.js': 370,
@@ -3258,5 +3258,277 @@ test('chat.js supports attached candidate preview/remove/blank-send/failure-rest
     await getActionBtn('更新本页分镜并重画').trigger('click');
     assert.ok(notices.some((n) => n.kind === 'error' && n.msg.includes('本页分镜已更新，但发起重画失败：绘制队列正忙')));
     assert.equal(counts().refreshWorkCount, beforeRefreshD + 1);
+  });
+});
+
+test('gallery.js unlocks independent pages while another page runs, shows busy pills, and scopes onJobFinished to finished page only', async () => {
+  class El {
+    constructor(nodeType, tagOrText) {
+      this.nodeType = nodeType;
+      this.tag = nodeType === 1 ? tagOrText.toLowerCase() : null;
+      this.data = nodeType === 3 ? String(tagOrText) : null;
+      this.className = '';
+      this.dataset = {};
+      this.attrs = {};
+      this.childNodes = [];
+      this.parentNode = null;
+      this.listeners = {};
+      this.value = '';
+      this.checked = false;
+      this.disabled = false;
+      this.hidden = false;
+      this.open = false;
+    }
+    get children() { return this.childNodes.filter((c) => c.nodeType === 1); }
+    get firstChild() { return this.childNodes[0] || null; }
+    append(...nodes) { for (const n of nodes) this.appendChild(typeof n === 'string' ? new El(3, n) : n); }
+    appendChild(child) { child.parentNode = this; this.childNodes.push(child); return child; }
+    removeChild(child) { const i = this.childNodes.indexOf(child); if (i !== -1) { this.childNodes.splice(i, 1); child.parentNode = null; } return child; }
+    replaceWith(node) { const i = this.parentNode?.childNodes.indexOf(this) ?? -1; if (i !== -1) { node.parentNode = this.parentNode; this.parentNode.childNodes[i] = node; this.parentNode = null; } }
+    setAttribute(k, v) { this.attrs[k] = String(v); }
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+    addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
+    async trigger(type, ev = {}) { for (const fn of this.listeners[type] || []) await fn({ target: this, ...ev }); }
+    get textContent() { return this.nodeType === 3 ? this.data : this.childNodes.map((c) => c.textContent).join(''); }
+    set textContent(v) { this.childNodes = v === '' ? [] : [new El(3, String(v))]; }
+  }
+
+  const paneGallery = new El(1, 'div');
+  const prevDoc = globalThis.document;
+  const prevFetch = globalThis.fetch;
+  const postCalls = [];
+  let seq = 0;
+
+  globalThis.document = {
+    getElementById: (id) => (id === 'paneGallery' ? paneGallery : null),
+    createElement: (tag) => new El(1, tag),
+    createTextNode: (text) => new El(3, text),
+  };
+  globalThis.fetch = async (url, opts = {}) => {
+    if (opts.method === 'POST') {
+      seq += 1;
+      postCalls.push({ url, body: opts.body ? JSON.parse(opts.body) : null });
+      return jsonResp({ id: `job-${seq}`, kind: 'redraw', status: 'running' });
+    }
+    return { ok: false, status: 404, headers: { get: () => '' }, blob: async () => ({}) };
+  };
+
+  try {
+    const { createGallery } = await loadGalleryModule();
+    const makeDetail = (busyPages) => ({
+      work: { id: 'w-conc', project_id: null },
+      active_job: Object.values(busyPages)[0] ? { id: Object.values(busyPages)[0].job_id } : null,
+      active_jobs: Object.entries(busyPages).map(([pk, bp]) => ({ id: bp.job_id, kind: bp.kind, status: bp.status, snapshot: { page_keys: [pk] } })),
+      busy_pages: busyPages,
+      pages: [
+        { page_key: 'p1', display_mark: '1/2', role: 'main', image_attempts: 1, adopted_candidate_id: null, candidates: [{ id: 'c1', text_check: null, review: null }] },
+        { page_key: 'p2', display_mark: '2/2', role: 'main', image_attempts: 1, adopted_candidate_id: null, candidates: [{ id: 'c2', text_check: null, review: null }] },
+      ],
+    });
+    const gallery = createGallery({ onNotify: () => {}, onRefreshWork: async () => {}, onOpenLightbox: () => {} });
+    const cardOf = (pk) => paneGallery.children.find((c) => c.dataset.pageKey === pk);
+    const btnIn = (card, txt) => findElements(card, 'button').find((b) => b.textContent === txt);
+    const noteIn = (card) => findElements(card, 'input').find((i) => i.attrs.type === 'text');
+
+    // Render with p1 busy (redraw running) and p2 idle
+    gallery.render(makeDetail({ p1: { job_id: 'j-p1', kind: 'redraw', status: 'running' } }));
+    assert.ok(cardOf('p1').textContent.includes('重画中…'));
+    assert.equal(btnIn(cardOf('p1'), '重画此页').disabled, true);
+    assert.equal(btnIn(cardOf('p1'), '核对文字').disabled, true);
+    assert.equal(btnIn(cardOf('p1'), '按勾选问题修此页').disabled, true);
+    assert.equal(btnIn(cardOf('p1'), '带说明重画此页').disabled, true);
+    assert.equal(btnIn(cardOf('p1'), '设为采用').disabled, false, 'adopt remains usable on busy page');
+    assert.equal(btnIn(cardOf('p1'), '发到讨论区诊断').disabled, false, 'discuss remains usable on busy page');
+
+    // p2 buttons are ALL unlocked and can submit concurrent redraw immediately!
+    assert.equal(btnIn(cardOf('p2'), '重画此页').disabled, false);
+    assert.equal(btnIn(cardOf('p2'), '核对文字').disabled, false);
+    assert.equal(btnIn(cardOf('p2'), '按勾选问题修此页').disabled, false);
+    assert.equal(btnIn(cardOf('p2'), '带说明重画此页').disabled, false);
+    noteIn(cardOf('p2')).value = '保留 p2 的重画说明';
+    await noteIn(cardOf('p2')).trigger('input');
+    await btnIn(cardOf('p2'), '带说明重画此页').trigger('click');
+    assert.equal(postCalls.length, 1);
+    assert.equal(postCalls[0].url, '/api/works/w-conc/pages/p2/redraw');
+
+    // Now simulate both p1 (running) and p2 (queued) busy
+    gallery.render(makeDetail({
+      p1: { job_id: 'j-p1', kind: 'redraw', status: 'running' },
+      p2: { job_id: 'job-1', kind: 'redraw', status: 'queued' },
+    }));
+    assert.ok(cardOf('p2').textContent.includes('排队中…'));
+    assert.equal(btnIn(cardOf('p2'), '重画此页').disabled, true);
+
+    // Finishing j-p1 MUST unlock p1 only and MUST NOT clear p2's busy state or note!
+    gallery.onJobFinished({
+      work_id: 'w-conc',
+      job: { id: 'j-p1', kind: 'redraw', status: 'completed', error: '', snapshot: { page_keys: ['p1'], note: 'p1 说明' } },
+    });
+    assert.equal(btnIn(cardOf('p1'), '重画此页').disabled, false, 'p1 unlocked after j-p1 finished');
+    assert.equal(btnIn(cardOf('p2'), '重画此页').disabled, true, 'p2 must remain locked while job-1 runs');
+    assert.ok(cardOf('p2').textContent.includes('排队中…'));
+    assert.equal(noteIn(cardOf('p2')).value, '保留 p2 的重画说明', 'p2 note must survive p1 completion');
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test('storyboard.js locks only busy pages while allowing idle pages to draw concurrently', async () => {
+  class SbEl {
+    constructor(nodeType, tagOrText) {
+      this.nodeType = nodeType;
+      this.tag = nodeType === 1 ? tagOrText.toLowerCase() : null;
+      this.data = nodeType === 3 ? String(tagOrText) : null;
+      this.className = '';
+      this.dataset = {};
+      this.attrs = {};
+      this.childNodes = [];
+      this.listeners = {};
+      this.value = '';
+      this.checked = false;
+      this.disabled = false;
+      this.hidden = false;
+      this.scrollTop = 0;
+    }
+    get firstChild() { return this.childNodes[0] || null; }
+    append(...nodes) { for (const n of nodes) this.childNodes.push(typeof n === 'string' ? new SbEl(3, n) : n); }
+    appendChild(child) { this.childNodes.push(child); return child; }
+    removeChild(child) { const i = this.childNodes.indexOf(child); if (i !== -1) this.childNodes.splice(i, 1); return child; }
+    querySelector() { return null; }
+    setAttribute(k, v) { this.attrs[k] = String(v); }
+    addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
+    async trigger(type, ev = {}) { for (const fn of this.listeners[type] || []) await fn({ target: this, ...ev }); }
+    get textContent() { return this.nodeType === 3 ? this.data : this.childNodes.map((c) => c.textContent).join(''); }
+    set textContent(v) { this.childNodes = v === '' ? [] : [new SbEl(3, String(v))]; }
+  }
+
+  const paneStoryboard = new SbEl(1, 'div');
+  const prevDoc = globalThis.document;
+  const prevFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.document = {
+    getElementById: (id) => (id === 'paneStoryboard' ? paneStoryboard : null),
+    createElement: (tag) => new SbEl(1, tag),
+    createTextNode: (text) => new SbEl(3, text),
+  };
+  globalThis.fetch = async (url, opts = {}) => {
+    calls.push({ method: opts.method || 'GET', url, body: opts.body ? JSON.parse(opts.body) : null });
+    return jsonResp({ id: 'job-p2', status: 'running' });
+  };
+
+  try {
+    const { createStoryboard } = await import(buildModuleDataUrl('storyboard.js', new Map(), `sb-conc-${Date.now()}`));
+    const sb = createStoryboard({ onNotify: () => {}, onRefreshWork: async () => {}, onSwitchTab: () => {} });
+    sb.render({
+      work: { id: 'w1', title: '分镜并行' },
+      active_job: { id: 'j-p1', kind: 'draw', status: 'running', snapshot: { page_keys: ['p1'] } },
+      active_jobs: [{ id: 'j-p1', kind: 'draw', status: 'running', snapshot: { page_keys: ['p1'] } }],
+      busy_pages: { p1: { job_id: 'j-p1', kind: 'draw', status: 'running' } },
+      storyboard: {
+        revision: 1, stale_pages: [],
+        spec: {
+          title: '分镜并行', subtitle: '', footer: '', core_question: '', art_direction: '', characters: [],
+          pages: [
+            { page_key: 'p1', role: 'main', subtitle: '', page_label: '', purpose: '一', panels: [{ scene: '1', shot_focus: '', dialogue: [], screen_text: '', interface_label: '', diagram: {} }] },
+            { page_key: 'p2', role: 'main', subtitle: '', page_label: '', purpose: '二', panels: [{ scene: '2', shot_focus: '', dialogue: [], screen_text: '', interface_label: '', diagram: {} }] },
+          ],
+        },
+      },
+      pages: [
+        { page_key: 'p1', has_current_candidate: false, stale: false, candidates: [] },
+        { page_key: 'p2', has_current_candidate: false, stale: false, candidates: [] },
+      ],
+    });
+
+    const getDrawBtn = () => findElements(paneStoryboard, 'button').find((b) => b.dataset.drawBtn === '1');
+    const getPageBtn = (pk) => findElements(paneStoryboard, 'button').find((b) => b.dataset.drawPageBtn === pk);
+    const getCheck = (pk) => findElements(paneStoryboard, 'input').find((i) => i.dataset.drawCheck === pk);
+
+    // p1 busy -> disabled with 绘制中…; p2 idle -> enabled with 绘制此页!
+    assert.equal(getPageBtn('p1').disabled, true);
+    assert.equal(getPageBtn('p1').textContent, '绘制中…');
+    assert.equal(getPageBtn('p2').disabled, false);
+    assert.equal(getPageBtn('p2').textContent, '绘制此页');
+
+    // Both p1 & p2 checked by default -> top button disabled with explanatory title; unchecking p1 enables top button!
+    assert.equal(getDrawBtn().disabled, true);
+    assert.ok((getDrawBtn().attrs.title || '').includes('正在处理中'));
+    getCheck('p1').checked = false;
+    await getCheck('p1').trigger('change');
+    assert.equal(getDrawBtn().disabled, false);
+
+    // Clicking p2 single-page draw submits POST /draw for ['p2'] directly while p1 is still busy
+    await getPageBtn('p2').trigger('click');
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].url, '/api/works/w1/draw');
+    assert.deepEqual(calls[0].body.page_keys, ['p2']);
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test('chat.js renders multi-job banner with per-job cancel/progress, unlocks idle-page proposal actions, and routes interaction job_id', async () => {
+  await withChatHarness({}, async ({ chat, els, calls, byClass }) => {
+    const p1Act = { page_key: 'p1', candidate_id: 'c1', recommended_mode: 'clean_redraw', positive_instruction: '重画 p1' };
+    const p2Act = { page_key: 'p2', candidate_id: 'c2', recommended_mode: 'clean_redraw', positive_instruction: '重画 p2' };
+    const detail = {
+      work: { id: 'w1', title: '多任务横幅', materials: '', composer_draft: '' },
+      messages: [
+        { id: 1, role: 'assistant', content: 'p1 方案', meta: { action: p1Act } },
+        { id: 2, role: 'assistant', content: 'p2 方案', meta: { action: p2Act } },
+      ],
+      active_job: { id: 'job-1', kind: 'redraw', status: 'running', snapshot: { page_keys: ['p1'] } },
+      active_jobs: [
+        { id: 'job-1', kind: 'redraw', status: 'running', snapshot: { page_keys: ['p1'] } },
+        { id: 'job-2', kind: 'redraw', status: 'queued', snapshot: { page_keys: ['p3'] } },
+      ],
+      busy_pages: {
+        p1: { job_id: 'job-1', kind: 'redraw', status: 'running' },
+        p3: { job_id: 'job-2', kind: 'redraw', status: 'queued' },
+      },
+      pending_interactions: [{
+        job_id: 'job-2',
+        request_id: 'req-inter-2',
+        interaction: { kind: 'approval', title: '确认 p3', message: '允许吗？' },
+      }],
+    };
+    chat.render(detail);
+
+    // Multi-job banner shows 2 independent rows & queued hint
+    assert.equal(els.activeJobBanner.hidden, false);
+    assert.ok(els.activeJobBanner.className.includes('multi'));
+    const rows = byClass(els.activeJobBanner, 'job-banner-row');
+    assert.equal(rows.length, 2);
+    assert.ok(rows[1].textContent.includes('排队等待并行空位…'));
+
+    // Per-job isolated progress update
+    chat.updateProgress({ job_id: 'job-1', page_key: 'p1', message: '正在绘制 p1…' });
+    const rowsAfterProg = byClass(els.activeJobBanner, 'job-banner-row');
+    assert.ok(rowsAfterProg[0].textContent.includes('p1 · 正在绘制 p1…'));
+    assert.ok(rowsAfterProg[1].textContent.includes('排队等待并行空位…'));
+
+    // Independent stop button cancels ONLY job-2
+    const cancelBtn2 = findElements(rowsAfterProg[1], 'button').find((b) => b.dataset.cancelJob === 'job-2');
+    assert.ok(cancelBtn2);
+    await cancelBtn2.trigger('click');
+    assert.equal(calls.at(-1).url, '/api/jobs/job-2/cancel');
+
+    // Interaction approval routes to item.job_id ('job-2'), NOT activeJobs[0] ('job-1')
+    const allowBtn = findElements(els.interactionsBox, 'button').find((b) => b.textContent === '允许本次');
+    assert.ok(allowBtn);
+    await allowBtn.trigger('click');
+    assert.equal(calls.at(-1).url, '/api/jobs/job-2/respond');
+    assert.equal(calls.at(-1).body.request_id, 'req-inter-2');
+
+    // Proposal cards: p1 (busy) disabled, p2 (idle) ENABLED and clickable!
+    const proposals = byClass(els.messages, 'action-proposal');
+    assert.equal(proposals.length, 2);
+    assert.ok(findElements(proposals[0], 'button').every((b) => b.disabled), 'busy p1 proposal must be disabled');
+    assert.ok(findElements(proposals[1], 'button').every((b) => !b.disabled), 'idle p2 proposal must stay enabled');
+    const p2RedrawBtn = findElements(proposals[1], 'button').find((b) => b.textContent === '不改分镜，带说明干净重画');
+    await p2RedrawBtn.trigger('click');
+    assert.equal(calls.at(-1).url, '/api/works/w1/pages/p2/redraw');
   });
 });

@@ -7,6 +7,7 @@ const CHECK_BADGE = {
 const REVIEW_DIM = { copy: '文案准确', meaning: '事实叙事', reference: '人物美术', composition: '画面可读', intent: '修订意图' };
 const DIM_STATUS = { pass: '通过', change: '需改', uncertain: '待定' };
 const STATIC_LOC = { title: '主标题', subtitle: '副标题', footer: '页脚', page_mark: '页码' };
+const BUSY_LABEL = { draw: '绘制中…', revise: '修订中…', redraw: '重画中…', check: '核对中…' };
 
 export function humanLocation(raw) {
   const s = String(raw || '').trim();
@@ -66,9 +67,11 @@ export function formatIssue(iss) {
 
 export function createGallery(cb) {
   const root = document.getElementById('paneGallery');
-  let workId = null, projectId = null, pages = [], hasActiveJob = false, busy = false, pendingAction = null;
+  let workId = null, projectId = null, pages = [], allPagesBusy = false;
+  const busyPages = new Map(), submittingPages = new Set(), pendingByPage = new Map();
   const viewingByPage = new Map(), checkedIssues = new Map(), noteByPage = new Map();
   const deepByPage = new Map(), refineByPage = new Map(), minorOpen = new Set(), pageErrors = new Map();
+  const isPageBusy = (pk) => allPagesBusy || submittingPages.has(pk) || busyPages.has(pk);
 
   const pageCards = () => [...(root.children || root.childNodes || [])].filter((n) => n?.dataset?.pageKey);
   function cardImgInfo(card) {
@@ -138,19 +141,20 @@ export function createGallery(cb) {
     return [...map.values()];
   }
 
-  async function runAction(fn, okMsg = '') {
-    if (busy) return;
-    busy = true; drawUI();
+  async function runPageAction(pk, fn, okMsg = '') {
+    if (submittingPages.has(pk)) return;
+    const boundWorkId = workId;
+    submittingPages.add(pk); refreshPageCard(pk);
     try {
       const ok = await fn();
       if (okMsg && ok !== false) cb.onNotify(okMsg, 'good');
       await cb.onRefreshWork();
     } catch (err) { cb.onNotify(err.message, 'error'); }
-    finally { busy = false; drawUI(); }
+    finally { if (workId === boundWorkId) { submittingPages.delete(pk); refreshPageCard(pk); } }
   }
 
   const jobRunning = (j) => !j?.status || j.status === 'running' || j.status === 'queued';
-  const redrawPage = (pk, msg) => runAction(async () => {
+  const redrawPage = (pk, msg) => runPageAction(pk, async () => {
     pageErrors.delete(pk);
     return jobRunning(await api('POST', `/api/works/${encodeURIComponent(workId)}/pages/${encodeURIComponent(pk)}/redraw`, { request_id: reqId() })) && !pageErrors.has(pk);
   }, msg);
@@ -165,18 +169,19 @@ export function createGallery(cb) {
     return rawNote ? `${rawNote}\n\n勾选的重点问题：\n${picked.join('\n')}` : `请重点解决以下问题：\n${picked.join('\n')}`;
   }
   function submitRevise(pk, cand, validIds, selSet) {
-    return runAction(async () => {
+    return runPageAction(pk, async () => {
       const selectedIds = [...selSet].filter((id) => validIds.has(id));
       pageErrors.delete(pk);
-      pendingAction = { jobId: '', pageKey: pk, candidateId: cand.id, kind: 'revise' };
+      const entry = { jobId: '', pageKey: pk, candidateId: cand.id, kind: 'revise' };
+      pendingByPage.set(pk, entry);
       try {
         const job = await api('POST', `/api/works/${encodeURIComponent(workId)}/pages/${encodeURIComponent(pk)}/revise`, {
           candidate_id: cand.id, selected_issue_ids: selectedIds, note: (noteByPage.get(pk) || '').trim(),
           refine_prompt: Boolean(refineByPage.get(pk)), request_id: reqId(),
         });
-        if (!pendingAction || pageErrors.has(pk) || !jobRunning(job)) { pendingAction = null; return false; }
-        pendingAction.jobId = job?.id || '';
-      } catch (err) { pendingAction = null; throw err; }
+        if (pendingByPage.get(pk) !== entry || pageErrors.has(pk) || !jobRunning(job)) { pendingByPage.delete(pk); return false; }
+        entry.jobId = job?.id || '';
+      } catch (err) { pendingByPage.delete(pk); throw err; }
     }, `已发起页面 ${pk} 的定向修订。`);
   }
   function submitGuidedRedraw(pk, cand, issues, selSet) {
@@ -185,21 +190,22 @@ export function createGallery(cb) {
       cb.onNotify('请先填写补充说明或勾选问题；如无需说明请点击上方「重画此页」。', 'info');
       return Promise.resolve();
     }
-    return runAction(async () => {
+    return runPageAction(pk, async () => {
       pageErrors.delete(pk);
-      pendingAction = { jobId: '', pageKey: pk, candidateId: cand.id, kind: 'redraw' };
+      const entry = { jobId: '', pageKey: pk, candidateId: cand.id, kind: 'redraw' };
+      pendingByPage.set(pk, entry);
       try {
         const job = await api('POST', `/api/works/${encodeURIComponent(workId)}/pages/${encodeURIComponent(pk)}/redraw`, {
           note: combinedNote, refine_prompt: Boolean(refineByPage.get(pk)), source_candidate_id: cand.id, request_id: reqId(),
         });
-        if (!pendingAction || pageErrors.has(pk) || !jobRunning(job)) { pendingAction = null; return false; }
-        pendingAction.jobId = job?.id || '';
-      } catch (err) { pendingAction = null; throw err; }
+        if (pendingByPage.get(pk) !== entry || pageErrors.has(pk) || !jobRunning(job)) { pendingByPage.delete(pk); return false; }
+        entry.jobId = job?.id || '';
+      } catch (err) { pendingByPage.delete(pk); throw err; }
     }, `已发起页面 ${pk} 的带说明重画。`);
   }
 
   function retryPageAction(pk, kind, expectedWorkId = null) {
-    if (!workId || (expectedWorkId && expectedWorkId !== workId) || busy || hasActiveJob) return Promise.resolve();
+    if (!workId || (expectedWorkId && expectedWorkId !== workId) || isPageBusy(pk)) return Promise.resolve();
     const page = pages.find((p) => p.page_key === pk);
     const errCandId = pageErrors.get(pk)?.candidateId || '';
     const cand = (errCandId && (page?.candidates || []).find((c) => c.id === errCandId)) || (page ? activeCand(page) : null);
@@ -216,14 +222,14 @@ export function createGallery(cb) {
   function renderPageError(pk) {
     const err = pageErrors.get(pk);
     if (!err) return null;
-    const boundWorkId = workId, canRetry = Boolean(err.canRetryRevise || err.canRetryRedraw);
+    const boundWorkId = workId, pageBusy = isPageBusy(pk), canRetry = Boolean(err.canRetryRevise || err.canRetryRedraw);
     const text = canRetry && !err.message.includes('已保留') ? `${err.message} 你填写的修改意见和勾选已保留。` : err.message;
     return el('div', { className: 'page-error-box', role: 'alert' },
       el('div', { className: 'notice-row' },
         el('span', { className: 'notice-msg', text }),
         el('div', { className: 'notice-actions' },
-          err.canRetryRevise ? el('button', { type: 'button', className: 'sm primary', text: '重试本次修订', disabled: busy || hasActiveJob, onClick: () => retryRevise(pk, boundWorkId) }) : null,
-          err.canRetryRedraw ? el('button', { type: 'button', className: 'sm primary', text: '重试本次重画', disabled: busy || hasActiveJob, onClick: () => retryRedraw(pk, boundWorkId) }) : null,
+          err.canRetryRevise ? el('button', { type: 'button', className: 'sm primary', text: '重试本次修订', disabled: pageBusy, onClick: () => retryRevise(pk, boundWorkId) }) : null,
+          err.canRetryRedraw ? el('button', { type: 'button', className: 'sm primary', text: '重试本次重画', disabled: pageBusy, onClick: () => retryRedraw(pk, boundWorkId) }) : null,
           el('button', { type: 'button', className: 'sm quiet', text: '关闭', 'aria-label': '关闭错误提示', onClick: () => { pageErrors.delete(pk); refreshPageCard(pk); } }),
         ),
       ),
@@ -249,6 +255,8 @@ export function createGallery(cb) {
 
   function renderPageCard(page, prevImg = null) {
     const pk = page.page_key, cands = page.candidates || [], cand = activeCand(page), tc = cand?.text_check || null;
+    const submitting = submittingPages.has(pk), pageBusy = isPageBusy(pk), bp = busyPages.get(pk);
+    const busyLabel = bp ? (bp.status === 'queued' ? '排队中…' : (BUSY_LABEL[bp.kind] || '处理中…')) : '';
     const badge = tc ? (CHECK_BADGE[tc.decision] || { text: '建议目视确认', cls: 'warn' }) : { text: '未检查', cls: '' };
     const issues = cand ? mergedIssues(cand) : [], validIds = new Set(issues.map((i) => i.id));
     const selSet = checkedIssues.get(cand?.id) || new Set();
@@ -261,6 +269,7 @@ export function createGallery(cb) {
           el('strong', { text: `${page.display_mark || pk} · ${pk}` }),
           el('span', { className: 'pill', text: page.role === 'appendix' ? '总结附页' : '正文' }),
           el('span', { className: 'pill', text: `已绘 ${page.image_attempts || 0} 次` }),
+          busyLabel ? el('span', { className: `pill ${bp.status === 'queued' ? 'warn' : 'accent'}`, text: busyLabel, dataset: { pageBusy: bp.status || 'running' } }) : null,
           page.stale ? el('span', { className: 'pill warn', text: '分镜已改，画稿过期' }) : null,
         ),
         el('span', { className: `pill ${badge.cls}`, text: badge.text }),
@@ -270,7 +279,7 @@ export function createGallery(cb) {
     if (!cand) {
       const errBox = renderPageError(pk);
       card.append(el('div', { className: 'card-empty', text: '该页尚未绘制画稿。' }), ...(errBox ? [errBox] : []),
-        el('div', { className: 'revise-bar' }, el('button', { type: 'button', className: 'sm primary', text: '重画此页', disabled: busy || hasActiveJob, onClick: () => redrawPage(pk, `已发起页面 ${pk} 绘制。`) })));
+        el('div', { className: 'revise-bar' }, el('button', { type: 'button', className: 'sm primary', text: '重画此页', disabled: pageBusy, onClick: () => redrawPage(pk, `已发起页面 ${pk} 绘制。`) })));
       return card;
     }
     if (cands.length > 1) {
@@ -302,24 +311,24 @@ export function createGallery(cb) {
     const deepChk = el('input', { type: 'checkbox', checked: Boolean(deepByPage.get(pk)), onChange: (e) => deepByPage.set(pk, e.target.checked) });
     card.append(el('div', { className: 'row-wrap' },
       el('button', {
-        type: 'button', className: `sm${isAdopted ? '' : ' primary'}`, text: isAdopted ? '已采用' : '设为采用', disabled: busy || isAdopted,
-        onClick: () => runAction(() => api('POST', `/api/works/${encodeURIComponent(workId)}/pages/${encodeURIComponent(pk)}/adopt`, { candidate_id: cand.id }), `已采用 ${pk} 的当前版本。`),
+        type: 'button', className: `sm${isAdopted ? '' : ' primary'}`, text: isAdopted ? '已采用' : '设为采用', disabled: submitting || isAdopted,
+        onClick: () => runPageAction(pk, () => api('POST', `/api/works/${encodeURIComponent(workId)}/pages/${encodeURIComponent(pk)}/adopt`, { candidate_id: cand.id }), `已采用 ${pk} 的当前版本。`),
       }),
       el('button', {
-        type: 'button', className: 'sm', text: '核对文字', disabled: busy || hasActiveJob,
-        onClick: () => runAction(() => api('POST', `/api/works/${encodeURIComponent(workId)}/candidates/${encodeURIComponent(cand.id)}/check`, { deep_review: Boolean(deepByPage.get(pk)), request_id: reqId() }), `已开始核对 ${pk} 的画面文字。`),
+        type: 'button', className: 'sm', text: '核对文字', disabled: pageBusy,
+        onClick: () => runPageAction(pk, () => api('POST', `/api/works/${encodeURIComponent(workId)}/candidates/${encodeURIComponent(cand.id)}/check`, { deep_review: Boolean(deepByPage.get(pk)), request_id: reqId() }), `已开始核对 ${pk} 的画面文字。`),
       }),
       el('label', { className: 'check-row hint' }, deepChk, '5 维深度复核'),
       el('button', {
-        type: 'button', className: 'sm', text: '发到讨论区诊断', disabled: busy,
+        type: 'button', className: 'sm', text: '发到讨论区诊断', disabled: submitting,
         onClick: () => cb.onDiscussCandidate?.({ pageKey: pk, candidateId: cand.id, displayMark: page.display_mark || pk, versionLabel: `版本 ${verNum}` }),
       }),
-      el('button', { type: 'button', className: 'sm', text: '重画此页', disabled: busy || hasActiveJob, onClick: () => redrawPage(pk, `已开始重画页面 ${pk}。`) }),
+      el('button', { type: 'button', className: 'sm', text: '重画此页', disabled: pageBusy, onClick: () => redrawPage(pk, `已开始重画页面 ${pk}。`) }),
       el('button', { type: 'button', className: 'sm', text: '下载原图', onClick: () => downloadFile(imgPath, `${pk}.png`).catch((err) => cb.onNotify(err.message, 'error')) }),
       el('button', {
-        type: 'button', className: 'sm', text: '加入参考图', disabled: busy || !page.adopted_candidate_id,
+        type: 'button', className: 'sm', text: '加入参考图', disabled: submitting || !page.adopted_candidate_id,
         title: page.adopted_candidate_id ? '将本页已采用画稿加入参考图' : '请先设为采用再加入参考图',
-        onClick: () => runAction(() => {
+        onClick: () => runPageAction(pk, () => {
           const target = projectId ? `/api/projects/${encodeURIComponent(projectId)}/references` : `/api/works/${encodeURIComponent(workId)}/references`;
           return api('POST', target, { adopt: true, source_work_id: workId, source_page_key: pk, use_mode: 'appearance' });
         }, projectId ? '已加入所属项目的共享参考图。' : '已加入本篇参考图。'),
@@ -356,8 +365,8 @@ export function createGallery(cb) {
     card.append(el('div', { className: 'revise-bar' },
       el('div', { className: 'revise-row' },
         el('input', { type: 'text', placeholder: '补充修订说明（可单独填写或配合勾选问题）', value: noteByPage.get(pk) || '', 'aria-label': `${pk} 补充修订说明`, onInput: (e) => noteByPage.set(pk, e.target.value) }),
-        el('button', { type: 'button', className: 'sm primary', text: '按勾选问题修此页', disabled: busy || hasActiveJob, onClick: () => submitRevise(pk, cand, validIds, selSet) }),
-        el('button', { type: 'button', className: 'sm', text: '带说明重画此页', disabled: busy || hasActiveJob, title: '不沿用旧图，按分镜与说明全新干净重画', onClick: () => submitGuidedRedraw(pk, cand, issues, selSet) }),
+        el('button', { type: 'button', className: 'sm primary', text: '按勾选问题修此页', disabled: pageBusy, onClick: () => submitRevise(pk, cand, validIds, selSet) }),
+        el('button', { type: 'button', className: 'sm', text: '带说明重画此页', disabled: pageBusy, title: '不沿用旧图，按分镜与说明全新干净重画', onClick: () => submitGuidedRedraw(pk, cand, issues, selSet) }),
       ),
       el('div', { className: 'revise-options' },
         el('label', { className: 'check-inline hint', title: '开启后先让 AI 结合当前画稿润色正向空间定位指令，适合双屏或接口错位等顽固结构错误' }, refineChk, '先由 AI 看图润色定位指令'),
@@ -369,26 +378,30 @@ export function createGallery(cb) {
   function onJobFinished(data) {
     if (!workId || (data?.work_id && data.work_id !== workId)) return { pageKey: '' };
     const job = data?.job, keys = Array.isArray(job?.snapshot?.page_keys) ? job.snapshot.page_keys : [];
-    const pk = pendingAction?.pageKey || keys[0] || '';
-    hasActiveJob = false;
+    const matched = [...pendingByPage.values()].find((p) => (job?.id && p.jobId === job.id) || (keys.length && keys.includes(p.pageKey))) || null;
+    const pk = keys[0] || matched?.pageKey || '';
+    const affected = new Set(keys);
+    if (pk) affected.add(pk);
+    for (const [k, info] of [...busyPages.entries()]) {
+      if ((job?.id && info?.job_id === job.id) || affected.has(k)) busyPages.delete(k);
+    }
+    if (allPagesBusy && !busyPages.size) allPagesBusy = false;
     if (job?.status === 'completed') {
       if ((job.kind === 'revise' || (job.kind === 'redraw' && job.snapshot?.note)) && pk) noteByPage.delete(pk);
-      if (pendingAction && (!pendingAction.jobId || pendingAction.jobId === job.id || pendingAction.pageKey === pk)) {
-        noteByPage.delete(pendingAction.pageKey); pendingAction = null;
-      }
-      if (pk) pageErrors.delete(pk);
-      for (const k of keys) pageErrors.delete(k);
+      if (matched) { noteByPage.delete(matched.pageKey); pendingByPage.delete(matched.pageKey); }
+      for (const k of affected) { pageErrors.delete(k); pendingByPage.delete(k); }
       drawUI();
     } else if (job?.status === 'failed' || job?.status === 'cancelled') {
       if (pk && job.status === 'failed') {
-        const isGuidedRedraw = job.kind === 'redraw' && Boolean(job.snapshot?.note || (pendingAction?.kind === 'redraw' && pendingAction.pageKey === pk));
+        const isGuidedRedraw = job.kind === 'redraw' && Boolean(job.snapshot?.note || (matched?.kind === 'redraw' && matched.pageKey === pk));
         pageErrors.set(pk, {
           message: job.error || '本页未能完成，你填写的修改意见和勾选已保留。',
           detail: data?.error_detail || '', canRetryRevise: job.kind === 'revise', canRetryRedraw: isGuidedRedraw,
-          candidateId: job.snapshot?.source_candidate_id || pendingAction?.candidateId || '',
+          candidateId: job.snapshot?.source_candidate_id || matched?.candidateId || '',
         });
       }
-      pendingAction = null; drawUI();
+      for (const k of affected) pendingByPage.delete(k);
+      drawUI();
     }
     return { pageKey: pk };
   }
@@ -414,10 +427,21 @@ export function createGallery(cb) {
     const switched = nextId !== workId;
     if (switched) {
       viewingByPage.clear(); checkedIssues.clear(); noteByPage.clear(); deepByPage.clear(); refineByPage.clear();
-      minorOpen.clear(); pageErrors.clear(); pendingAction = null;
+      minorOpen.clear(); pageErrors.clear(); pendingByPage.clear(); submittingPages.clear();
     }
     workId = nextId; projectId = detail?.work?.project_id || null;
-    pages = detail?.pages || []; hasActiveJob = Boolean(detail?.active_job);
+    pages = detail?.pages || [];
+    busyPages.clear(); allPagesBusy = false;
+    if (detail?.busy_pages && typeof detail.busy_pages === 'object') {
+      for (const [k, info] of Object.entries(detail.busy_pages)) busyPages.set(k, info);
+    } else {
+      const jobs = Array.isArray(detail?.active_jobs) ? detail.active_jobs : (detail?.active_job ? [detail.active_job] : []);
+      for (const j of jobs) {
+        const keys = Array.isArray(j?.snapshot?.page_keys) ? j.snapshot.page_keys : [];
+        if (keys.length) for (const k of keys) busyPages.set(k, { job_id: j.id, kind: j.kind || 'draw', status: j.status || 'running' });
+        else allPagesBusy = true;
+      }
+    }
     drawUI(switched);
   }
 

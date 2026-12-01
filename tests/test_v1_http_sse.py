@@ -1100,18 +1100,58 @@ class TestFullRESTFlowAndSSE(unittest.TestCase):
         self.assertTrue(self.h.app.pipeline.wait_active(timeout=5.0))
         self.backend.interaction_mode = False
 
-        # 2. Cancel an in-flight redraw job
+        # 2. Per-page independent concurrency: p1 + p2 both return 200, same-page duplicate returns 409, GET /works/:id exposes active_jobs & busy_pages
+        two_page_spec = sample_storyboard()
+        two_page_spec["pages"].append({
+            "page_key": "page-2",
+            "role": "main",
+            "subtitle": "",
+            "page_label": "",
+            "purpose": "并发第二页",
+            "panels": [{
+                "scene": "第二页场景",
+                "shot_focus": "近景",
+                "dialogue": [{"speaker": "小蓝", "text": "并行绘制！"}],
+                "interface_label": "状态栏",
+                "screen_text": "200 OK",
+                "diagram": {},
+            }],
+        })
+        st, _ = self.h.json_req("PUT", f"/api/works/{wid}/storyboard", {"spec": two_page_spec})
+        self.assertEqual(st, 200)
         self.backend.block_image_event = threading.Event()
         self.backend.image_started_event = threading.Event()
         st, job2 = self.h.json_req(
-            "POST", f"/api/works/{wid}/pages/page-1/redraw", {"request_id": "cancel-1"}
+            "POST", f"/api/works/{wid}/pages/page-1/redraw", {"request_id": "conc-p1"}
         )
         self.assertEqual(st, 200)
         self.assertTrue(self.backend.image_started_event.wait(timeout=3.0))
+        st, job3 = self.h.json_req(
+            "POST", f"/api/works/{wid}/pages/page-2/redraw", {"request_id": "conc-p2"}
+        )
+        self.assertEqual(st, 200)
+        self.assertNotEqual(job3["id"], job2["id"])
+        st, conflict = self.h.json_req(
+            "POST", f"/api/works/{wid}/pages/page-1/redraw", {"request_id": "conc-p1-dup"}
+        )
+        self.assertEqual(st, 409)
+        self.assertIn("page-1", conflict["error"])
+
+        st, det_busy = self.h.json_req("GET", f"/api/works/{wid}")
+        self.assertEqual(st, 200)
+        self.assertEqual({j["id"] for j in det_busy["active_jobs"]}, {job2["id"], job3["id"]})
+        self.assertEqual(set(det_busy["busy_pages"].keys()), {"page-1", "page-2"})
+        self.assertEqual(det_busy["busy_pages"]["page-1"]["job_id"], job2["id"])
+        self.assertEqual(det_busy["busy_pages"]["page-2"]["job_id"], job3["id"])
+
+        # Cancel only job2 -> job3 keeps running cleanly when unblocked
         st, cancelled = self.h.json_req("POST", f"/api/jobs/{job2['id']}/cancel", {})
         self.assertEqual(st, 200)
         self.assertEqual(cancelled["status"], "cancelled")
+        self.backend.block_image_event.set()
         self.assertTrue(self.h.app.pipeline.wait_active(timeout=5.0))
+        self.assertEqual(self.h.app.pipeline.get_job(job2["id"])["status"], "cancelled")
+        self.assertEqual(self.h.app.pipeline.get_job(job3["id"])["status"], "completed")
         self.backend.block_image_event = None
 
         # 3. Idle shutdown closes open SSE cleanly and stops serve_forever()

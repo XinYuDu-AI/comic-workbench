@@ -34,9 +34,10 @@ export function createChat(cb) {
   const jobBanner = $('activeJobBanner'), interBox = $('interactionsBox');
 
   let workId = null, sending = false, acting = false, streamText = '', streamNode = null, streamRaf = null, draftTimer = null;
-  let lastSavedDraft = '', lastSavedMaterials = '', progressLine = '', activeJob = null, activeJobId = null;
+  let lastSavedDraft = '', lastSavedMaterials = '', activeJobs = [], allPagesBusy = false;
   let draftDirty = false, matDirty = false, pendingUserText = '', pendingAttachment = null, attachedCand = null, lastMsgCount = 0;
-  const pageProgress = new Map(), actionButtons = [];
+  const busyPages = new Set(), progressByJob = new Map(), actionButtons = [];
+  const isPageBusy = (pk) => allPagesBusy || (pk ? busyPages.has(pk) : activeJobs.length > 0);
 
   const clearDraftTimer = () => { if (draftTimer) { clearTimeout(draftTimer); draftTimer = null; } };
   const cancelStreamFrame = () => { if (streamRaf !== null) { (typeof cancelAnimationFrame === 'function' ? cancelAnimationFrame : clearTimeout)(streamRaf); streamRaf = null; } };
@@ -85,7 +86,7 @@ export function createChat(cb) {
   }
 
   async function runProposalAction(mode, act) {
-    if (!workId || acting || sending || activeJob || !act?.page_key) return;
+    if (!workId || acting || sending || !act?.page_key || isPageBusy(act.page_key)) return;
     const targetId = workId, pk = act.page_key, cid = act.candidate_id || '';
     const posNote = String(act.positive_instruction || '').trim();
     const rwInst = String(act.storyboard_rewrite_instruction || '').trim() || posNote;
@@ -126,13 +127,13 @@ export function createChat(cb) {
 
   function renderActionProposal(act) {
     if (!act?.page_key || !act?.positive_instruction) return null;
-    const rec = act.recommended_mode, locked = Boolean(activeJob || sending || acting);
+    const rec = act.recommended_mode, locked = Boolean(sending || acting || isPageBusy(act.page_key));
     const mkBtn = (label, mode) => {
       const btn = el('button', {
         type: 'button', className: `sm${rec === mode ? ' primary' : ''}`, text: label,
         disabled: locked, onClick: () => runProposalAction(mode, act),
       });
-      actionButtons.push(btn);
+      actionButtons.push({ btn, pageKey: act.page_key });
       return btn;
     };
     const targetTag = act.version_label ? `${act.display_mark || act.page_key} · ${act.version_label}` : (act.display_mark || act.page_key);
@@ -191,25 +192,38 @@ export function createChat(cb) {
   }
   const clearStream = () => { cancelStreamFrame(); streamText = ''; streamNode = null; };
 
-  const formatProgress = () => {
-    if (pageProgress.size > 1) return [...pageProgress.entries()].map(([pk, msg]) => `${pk}：${msg}`).join(' ｜ ');
-    if (pageProgress.size === 1) { const [[pk, msg]] = pageProgress.entries(); return `${pk} · ${msg}`; }
-    return progressLine;
+  const formatJobProgress = (job) => {
+    const st = progressByJob.get(job.id);
+    if (st?.pages?.size > 1) return [...st.pages.entries()].map(([pk, msg]) => `${pk}：${msg}`).join(' ｜ ');
+    if (st?.pages?.size === 1) { const [[pk, msg]] = st.pages.entries(); return `${pk} · ${msg}`; }
+    if (st?.line) return st.line;
+    const pks = Array.isArray(job?.snapshot?.page_keys) ? job.snapshot.page_keys : [];
+    if (job.status === 'queued') return pks.length ? `${pks.join('、')} · 排队等待并行空位…` : '排队等待并行空位…';
+    return pks.length === 1 && job.kind !== 'draw' ? `${pks[0]} · 处理中…` : '';
   };
 
-  function renderJob(job) {
-    const nextJobId = job?.id || null;
-    if (!job || nextJobId !== activeJobId) { pageProgress.clear(); progressLine = ''; }
-    activeJob = job || null; activeJobId = nextJobId; clear(jobBanner);
-    if (!activeJob) { jobBanner.hidden = true; return; }
-    jobBanner.hidden = false; jobBanner.className = 'job-banner';
-    const label = KIND_LABELS[activeJob.kind] || '正在处理任务', summary = formatProgress();
-    jobBanner.append(
-      el('div', { className: 'job-banner-info' }, el('span', { className: 'pulse-dot', 'aria-hidden': 'true' }), el('span', { text: summary ? `${label}：${summary}` : `${label}…` })),
-      el('button', { type: 'button', className: 'sm danger', text: '停止', onClick: async () => {
-        try { await api('POST', `/api/jobs/${encodeURIComponent(activeJob.id)}/cancel`, {}); } catch (err) { cb.onNotify(err.message, 'error'); }
-      } }),
-    );
+  function renderJobs(jobs) {
+    activeJobs = Array.isArray(jobs) ? jobs.map((j) => ({ ...j })) : [];
+    const liveIds = new Set(activeJobs.map((j) => j.id));
+    for (const id of [...progressByJob.keys()]) if (!liveIds.has(id)) progressByJob.delete(id);
+    clear(jobBanner);
+    if (!activeJobs.length) { jobBanner.hidden = true; return; }
+    jobBanner.hidden = false;
+    jobBanner.className = activeJobs.length > 1 ? 'job-banner multi' : 'job-banner';
+    const list = el('div', { className: 'job-banner-list' });
+    for (const job of activeJobs) {
+      const label = KIND_LABELS[job.kind] || '正在处理任务', summary = formatJobProgress(job);
+      list.append(el('div', { className: 'job-banner-row', dataset: { jobId: job.id } },
+        el('div', { className: 'job-banner-info' },
+          el('span', { className: `pulse-dot${job.status === 'queued' ? ' queued' : ''}`, 'aria-hidden': 'true' }),
+          el('span', { text: summary ? `${label}：${summary}` : `${label}…` }),
+        ),
+        el('button', { type: 'button', className: 'sm danger', text: '停止', dataset: { cancelJob: job.id }, onClick: async () => {
+          try { await api('POST', `/api/jobs/${encodeURIComponent(job.id)}/cancel`, {}); } catch (err) { cb.onNotify(err.message, 'error'); }
+        } }),
+      ));
+    }
+    jobBanner.append(list);
   }
 
   async function submitInteraction(jobId, requestId, answer) {
@@ -217,11 +231,13 @@ export function createChat(cb) {
     catch (err) { cb.onNotify(err.message, 'error'); }
   }
 
-  function renderInteractions(job, list) {
+  function renderInteractions(list) {
     clear(interBox);
-    if (!job || !list?.length) { interBox.hidden = true; return; }
+    if (!activeJobs.length || !list?.length) { interBox.hidden = true; return; }
     interBox.hidden = false;
     for (const item of list) {
+      const targetJobId = item.job_id || activeJobs[0]?.id;
+      if (!targetJobId) continue;
       const inter = item.interaction || {};
       const card = el('div', { className: 'interaction-card' },
         el('strong', { text: inter.title || '需要你确认' }),
@@ -229,8 +245,8 @@ export function createChat(cb) {
         inter.detail ? el('pre', { text: inter.detail }) : null);
       if (inter.kind === 'approval') {
         card.append(el('div', { className: 'row-end' },
-          el('button', { type: 'button', className: 'sm', text: '拒绝', onClick: () => submitInteraction(job.id, item.request_id, { decision: 'decline' }) }),
-          el('button', { type: 'button', className: 'sm primary', text: '允许本次', onClick: () => submitInteraction(job.id, item.request_id, { decision: 'accept' }) })));
+          el('button', { type: 'button', className: 'sm', text: '拒绝', onClick: () => submitInteraction(targetJobId, item.request_id, { decision: 'decline' }) }),
+          el('button', { type: 'button', className: 'sm primary', text: '允许本次', onClick: () => submitInteraction(targetJobId, item.request_id, { decision: 'accept' }) })));
       } else if (inter.kind === 'question') {
         const inputs = new Map();
         for (const q of inter.questions || []) {
@@ -240,10 +256,10 @@ export function createChat(cb) {
           if (q.options?.length) card.append(el('div', { className: 'row-wrap' }, q.options.map((o) => el('button', { type: 'button', className: 'sm', text: o.label, onClick: () => { inp.value = o.label; } }))));
         }
         card.append(el('div', { className: 'row-end' },
-          el('button', { type: 'button', className: 'sm', text: '停止并保留', onClick: () => submitInteraction(job.id, item.request_id, { decision: 'decline' }) }),
+          el('button', { type: 'button', className: 'sm', text: '停止并保留', onClick: () => submitInteraction(targetJobId, item.request_id, { decision: 'decline' }) }),
           el('button', { type: 'button', className: 'sm primary', text: '提交回答', onClick: () => {
             const answers = {}; inputs.forEach((inp, qid) => { answers[qid] = inp.value.trim(); });
-            submitInteraction(job.id, item.request_id, { decision: 'accept', answers });
+            submitInteraction(targetJobId, item.request_id, { decision: 'accept', answers });
           } })));
       }
       interBox.append(card);
@@ -251,11 +267,15 @@ export function createChat(cb) {
   }
 
   function updateProgress(payload) {
-    if (!activeJob || payload.job_id !== activeJob.id) return;
+    const job = activeJobs.find((j) => j.id === payload?.job_id);
+    if (!job) return;
+    let st = progressByJob.get(job.id);
+    if (!st) { st = { pages: new Map(), line: '' }; progressByJob.set(job.id, st); }
+    if (payload.phase === 'queued' || payload.phase === 'running') job.status = payload.phase;
     const msg = [payload.message, payload.detail].filter(Boolean).join(' · ');
-    if (payload.page_key) { if (msg) pageProgress.set(payload.page_key, msg); }
-    else if (msg) progressLine = msg;
-    renderJob(activeJob);
+    if (payload.page_key) { if (msg) st.pages.set(payload.page_key, msg); }
+    else if (msg) st.line = msg;
+    renderJobs(activeJobs);
   }
 
   const syncButtons = () => {
@@ -264,13 +284,12 @@ export function createChat(cb) {
     sbBtn.disabled = sending || acting || (!workId && !hasText && !hasMat);
     saveMatBtn.disabled = sending || acting || (!workId && !hasMat);
     uploadRefBtn.disabled = sending || acting || (!workId && !refFile?.files?.length);
-    const lockActions = Boolean(activeJob || sending || acting);
-    for (const btn of actionButtons) btn.disabled = lockActions;
+    for (const { btn, pageKey } of actionButtons) btn.disabled = Boolean(sending || acting || isPageBusy(pageKey));
   };
 
   function render(detail) {
     const nextId = detail?.work?.id || null, switched = nextId !== workId;
-    if (switched) { clearDraftTimer(); clearStream(); pendingUserText = ''; pendingAttachment = null; attachedCand = null; lastMsgCount = 0; pageProgress.clear(); progressLine = ''; activeJobId = null; if (refFile) refFile.value = ''; }
+    if (switched) { clearDraftTimer(); clearStream(); pendingUserText = ''; pendingAttachment = null; attachedCand = null; lastMsgCount = 0; progressByJob.clear(); activeJobs = []; if (refFile) refFile.value = ''; }
     workId = nextId;
     projectBadge.hidden = !detail?.project;
     if (detail?.project) projectBadge.textContent = `项目 · ${detail.project.name}`;
@@ -293,8 +312,19 @@ export function createChat(cb) {
       try { await api('DELETE', `/api/works/${encodeURIComponent(workId)}/references/${encodeURIComponent(ref.id)}`); await cb.onRefreshWork(); }
       catch (err) { cb.onNotify(err.message, 'error'); }
     }, cb.onOpenLightbox);
-    renderJob(detail?.active_job || null);
-    renderInteractions(detail?.active_job, detail?.pending_interactions || []);
+    const nextJobs = Array.isArray(detail?.active_jobs) ? detail.active_jobs : (detail?.active_job ? [detail.active_job] : []);
+    busyPages.clear(); allPagesBusy = false;
+    if (detail?.busy_pages && typeof detail.busy_pages === 'object') {
+      for (const pk of Object.keys(detail.busy_pages)) busyPages.add(pk);
+    } else {
+      for (const j of nextJobs) {
+        const keys = Array.isArray(j?.snapshot?.page_keys) ? j.snapshot.page_keys : [];
+        if (keys.length) for (const pk of keys) busyPages.add(pk);
+        else allPagesBusy = true;
+      }
+    }
+    renderJobs(nextJobs);
+    renderInteractions(detail?.pending_interactions || []);
     const msgs = detail?.messages || [];
     if (!pendingUserText) lastMsgCount = msgs.length;
     renderMessages(msgs); renderAttachment(); syncButtons();
