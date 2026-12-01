@@ -697,6 +697,89 @@ class PromptsAndSchemaTests(unittest.TestCase):
         self.assertIn('全新干净重画（clean_redraw，不沿用旧图）', ref_redraw)
         self.assertIn('深夜在家别背双肩包', ref_redraw)
 
+    def test_attached_page_discussion_prompt_and_extract_stream_action(self):
+        spec = _sample_storyboard()
+        plain = prompts.discussion_prompt('素材', [], '普通讨论', storyboard=spec)
+        self.assertNotIn('[[ACTION:', plain)
+        self.assertNotIn('本轮附带审阅画稿', plain)
+
+        attached = {
+            'page_key': 'p1',
+            'display_mark': '1/4',
+            'version_label': '版本 2',
+            'page_spec': spec['pages'][0],
+            'text_check_summary': '发现 1 处文字差异。',
+            'review_summary': '第1格笔记本出现反面屏幕。',
+            'issues': [
+                {'id': 'iss-1', 'location': '第 1 格 · 对白 1', 'observed': '取出结过', 'expected': '取出结果', 'instruction': '改为结果'},
+            ],
+        }
+        prompt_att = prompts.discussion_prompt('素材', [], '第1格笔记本画成了双屏', storyboard=spec, attached_page=attached)
+        self.assertIn('本轮附带审阅画稿', prompt_att)
+        self.assertIn('分镜机位/物理结构描述冲突', prompt_att)
+        self.assertIn('1/4', prompt_att)
+        self.assertIn('版本 2', prompt_att)
+        self.assertIn('发现 1 处文字差异', prompt_att)
+        self.assertIn('第1格笔记本出现反面屏幕', prompt_att)
+        self.assertIn('取出结过', prompt_att)
+        self.assertIn('[[ACTION:', prompt_att)
+        self.assertIn('rewrite_and_redraw', prompt_att)
+
+        # Plain reply without marker stays untouched
+        self.assertEqual(prompts.extract_stream_action('普通回复内容'), ('普通回复内容', None))
+
+        # Valid ACTION marker with brackets inside JSON string + full-width colon + clipping >2000 chars
+        long_pos = '正' * 2100
+        raw_valid = (
+            '这是根因诊断。\n\n'
+            + '[[ACTION： {"recommended_mode":"rewrite_and_redraw",'
+            + f'"positive_instruction":"{long_pos}",'
+            + '"storyboard_rewrite_instruction":"保留 [[标签]] 说明并调整机位"}]]\n'
+        )
+        clean, act = prompts.extract_stream_action(raw_valid)
+        self.assertEqual(clean, '这是根因诊断。')
+        assert act is not None
+        self.assertEqual(act['recommended_mode'], 'rewrite_and_redraw')
+        self.assertEqual(len(act['positive_instruction']), 2000)
+        self.assertEqual(act['storyboard_rewrite_instruction'], '保留 [[标签]] 说明并调整机位')
+
+        # Coexistence with [[TITLE: ...]] in BOTH orders and BOTH call orders
+        action_json = '{"recommended_mode":"clean_redraw","positive_instruction":"改为侧后方单面屏视角"}'
+        for combined in (
+            f'诊断正文。\n[[TITLE: 缓存原理]]\n[[ACTION: {action_json}]]\n',
+            f'诊断正文。\n[[ACTION: {action_json}]]\n[[TITLE: 缓存原理]]\n',
+        ):
+            t1, a1 = prompts.extract_stream_action(combined)
+            t2, title1 = prompts.extract_stream_title(t1)
+            self.assertEqual(t2, '诊断正文。')
+            self.assertEqual(title1, '缓存原理')
+            self.assertEqual(a1, {
+                'recommended_mode': 'clean_redraw',
+                'positive_instruction': '改为侧后方单面屏视角',
+                'storyboard_rewrite_instruction': '',
+            })
+
+            s1, title2 = prompts.extract_stream_title(combined)
+            s2, a2 = prompts.extract_stream_action(s1)
+            self.assertEqual(s2, '诊断正文。')
+            self.assertEqual(title2, '缓存原理')
+            self.assertEqual(a2, a1)
+
+        # Fail-closed on invalid JSON, invalid mode, empty positive_instruction, bad types, truncated tail
+        bad_replies = [
+            '诊断正文。\n[[ACTION: {not valid json}]]',
+            '诊断正文。\n[[ACTION: []]]',
+            '诊断正文。\n[[ACTION: {"recommended_mode":"unknown_mode","positive_instruction":"改清晰"}]]',
+            '诊断正文。\n[[ACTION: {"recommended_mode":"revise","positive_instruction":"   "}]]',
+            '诊断正文。\n[[ACTION: {"recommended_mode":"revise","positive_instruction":"改字","storyboard_rewrite_instruction":123}]]',
+            '诊断正文。\n[[ACTION: {"recommended_mode":"revise","positive_instruction":"被截断了',
+        ]
+        for raw in bad_replies:
+            clean_bad, parsed_bad = prompts.extract_stream_action(raw)
+            self.assertIsNone(parsed_bad, f'Expected None for: {raw}')
+            self.assertEqual(clean_bad, '诊断正文。', f'Broken marker must be stripped for: {raw}')
+            self.assertNotIn('[[ACTION:', clean_bad)
+
     def test_module_import_boundaries_are_pure(self):
         forbidden = {'os', 'pathlib', 'sqlite3', 'subprocess', 'urllib', 'http', 'creative', 'assessment', 'production', 'execution', 'contracts', 'store'}
         for rel, allowed_local in (('text_check.py', {'backend', 'models'}), ('prompts.py', {'models'})):

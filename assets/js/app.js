@@ -136,6 +136,8 @@ const chat = createChat({
   onRefreshWork: () => refreshWork(),
   onRefreshLibrary: () => refreshLibrary(),
   onStoryboardReady: async () => { storyboard.resetDirty(); await refreshWork(); switchTab('storyboard', true); },
+  onSwitchTab: (tab) => switchTab(tab, true),
+  onStoryboardResetDirty: () => storyboard.resetDirty(),
   onOpenLightbox: openLightbox,
 });
 
@@ -149,6 +151,7 @@ const gallery = createGallery({
   onNotify: notify,
   onRefreshWork: () => refreshWork(),
   onOpenLightbox: openLightbox,
+  onDiscussCandidate: (info) => { chat.attachCandidate(info); if (narrowMq.matches) setPane('chat'); chat.focusComposer(); },
 });
 
 const publication = createPublication({

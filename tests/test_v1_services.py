@@ -345,6 +345,84 @@ class TestChatAndExportServices(BaseServiceTest):
         self.assertEqual(r2["title"], "TCP 三次握手")
         self.assertEqual(self.library.get_work(work["id"])["title"], "TCP 三次握手")
         self.assertNotIn("[[TITLE:", backend.requests[1].prompt)
+        self.assertEqual(backend.requests[1].images, ())
+        self.assertIsNone(r2["user_message"]["meta"])
+        self.assertIsNone(r2["assistant_message"]["meta"])
+
+    def test_attached_candidate_discussion_passes_image_and_persists_meta(self) -> None:
+        work = self.library.create_work("画稿诊断作品")
+        other_work = self.library.create_work("另一篇作品")
+        spec = _sample_spec()
+        chat_stub = ChatService(self.db, FakeBackend(lambda _r, _e: ExecutionResult()))
+        chat_stub.save_storyboard(work["id"], spec)
+        p1_sha = page_manuscript_sha256(spec, "p1")
+        c_old = _insert_candidate(
+            self.db, work["id"], "p1", _make_img(color=(10, 20, 30)), p1_sha, adopt=False,
+            text_check={"summary": "发现 1 处对白差异。", "issues": [{"id": "t1", "location": "第 1 格", "observed": "错字", "expected": "正字"}]},
+            review={"summary": "笔记本存在双屏透视冲突。", "issues": [{"id": "r1", "location": "第 1 格", "observed": "双屏", "expected": "单面屏"}]},
+        )
+        _insert_candidate(self.db, work["id"], "p1", _make_img(color=(40, 50, 60)), p1_sha, adopt=True)
+
+        action_json = json.dumps({
+            "recommended_mode": "rewrite_and_redraw",
+            "positive_instruction": "第1格采用角色右后方视角，笔记本单面屏朝内，充电线接左侧边。",
+            "storyboard_rewrite_instruction": "将第1格改为侧后方视角并明确单面屏结构。",
+        }, ensure_ascii=False)
+
+        def handle(req: ExecutionRequest, on_event: Callable[[dict], None]) -> ExecutionResult:
+            full = f"根因是分镜机位描述冲突，建议先改单页分镜再干净重画。\n[[ACTION: {action_json}]]"
+            on_event({"type": "delta", "text": "根因是分镜机位描述冲突"})
+            return ExecutionResult(text=full)
+
+        backend = FakeBackend(handle)
+        chat = ChatService(self.db, backend, emit=self.emit)
+        self.events.clear()
+
+        res = chat.send_message(work["id"], "第1格为什么画出了双屏？", candidate_id=c_old, page_key="p1")
+        self.assertEqual(len(backend.requests), 1)
+        req = backend.requests[0]
+        self.assertEqual(req.operation, "discussion")
+        self.assertEqual(len(req.images), 1)
+        self.assertTrue(req.images[0].is_file())
+        self.assertIn("版本 1", req.prompt)
+        self.assertIn("1/2", req.prompt)
+        self.assertIn("发现 1 处对白差异", req.prompt)
+        self.assertIn("笔记本存在双屏透视冲突", req.prompt)
+        self.assertIn("[[ACTION:", req.prompt)
+
+        expected_att = {
+            "page_key": "p1", "candidate_id": c_old,
+            "version_label": "版本 1", "display_mark": "1/2",
+        }
+        self.assertEqual(res["user_message"]["meta"], {"attachment": expected_att})
+        self.assertEqual(res["assistant_message"]["content"], "根因是分镜机位描述冲突，建议先改单页分镜再干净重画。")
+        self.assertNotIn("[[ACTION:", res["assistant_message"]["content"])
+        self.assertEqual(res["assistant_message"]["meta"], {
+            "action": {
+                **expected_att,
+                "recommended_mode": "rewrite_and_redraw",
+                "positive_instruction": "第1格采用角色右后方视角，笔记本单面屏朝内，充电线接左侧边。",
+                "storyboard_rewrite_instruction": "将第1格改为侧后方视角并明确单面屏结构。",
+            },
+        })
+        done_ev = [pl for ev, pl in self.events if ev == "chat.done"][-1]
+        self.assertEqual(done_ev["message"]["meta"], res["assistant_message"]["meta"])
+
+        # Cross-work, missing, mismatched page_key -> NotFoundError; page_key without candidate_id -> ValueError
+        with self.assertRaises(NotFoundError):
+            chat.send_message(other_work["id"], "跨作品引用", candidate_id=c_old)
+        with self.assertRaises(NotFoundError):
+            chat.send_message(work["id"], "不存在候选", candidate_id="missing-cand")
+        with self.assertRaises(NotFoundError):
+            chat.send_message(work["id"], "页码不匹配", candidate_id=c_old, page_key="p2")
+        with self.assertRaises(ValueError):
+            chat.send_message(work["id"], "缺少候选图", page_key="p1")
+
+        # Corrupted candidate bytes fail closed
+        row = self.db.query_one("SELECT image_path FROM candidates WHERE id = ?", (c_old,))
+        self.db.safe_path(row["image_path"]).write_bytes(b"tampered")
+        with self.assertRaisesRegex(ValueError, "校验失败"):
+            chat.send_message(work["id"], "损坏文件", candidate_id=c_old)
 
     def test_storyboard_generate_stale_tracking_and_page_rewrite(self) -> None:
         proj = self.library.create_project("技术漫画", settings={"default_appendix": True})

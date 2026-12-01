@@ -95,11 +95,21 @@ class WorkbenchApp:
             with suppress(NotFoundError):
                 project = self.library.get_project(work["project_id"])
         references = self.library.list_references("work", work_id)
-        messages = self.db.query_all(
-            "SELECT id, work_id, role, content, created_at FROM messages "
-            "WHERE work_id = ? ORDER BY id ASC",
-            (work_id,),
-        )
+        messages = [
+            {
+                "id": m["id"],
+                "work_id": m["work_id"],
+                "role": m["role"],
+                "content": m["content"],
+                "created_at": m["created_at"],
+                "meta": _jload(m["meta_json"]),
+            }
+            for m in self.db.query_all(
+                "SELECT id, work_id, role, content, created_at, meta_json FROM messages "
+                "WHERE work_id = ? ORDER BY id ASC",
+                (work_id,),
+            )
+        ]
         storyboard = self.chat.get_storyboard(work_id)
         spec = storyboard["spec"] if storyboard else None
         marks = storyboard["page_marks"] if storyboard else {}

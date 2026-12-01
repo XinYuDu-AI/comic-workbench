@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from typing import Any
 
@@ -15,6 +16,9 @@ from .models import (
 _STR: dict[str, Any] = {'type': 'string'}
 _NONEMPTY: dict[str, Any] = {'type': 'string', 'minLength': 1}
 _TITLE_RE = re.compile(r'(?:\r?\n)*\[\[\s*TITLE\s*[:：]\s*([^\[\]\r\n]*?)\s*\]\]\s*\Z')
+_TITLE_ONLY_RE = re.compile(r'\s*\[\[\s*TITLE\s*[:：]\s*[^\[\]\r\n]*?\s*\]\]\s*\Z')
+_ACTION_HEAD_RE = re.compile(r'\[\[\s*ACTION\s*[:：]')
+_ACTION_MODES = frozenset({'revise', 'clean_redraw', 'rewrite_and_redraw'})
 _REF_USE_LABELS = {
     'appearance': ('人物外观', '只约束人物外观与服饰，不要照搬参考图里的姿势、分格与旧剧情'),
     'style': ('画风配色', '只约束线条与配色风格，不要照搬人物长相、姿势与场景'),
@@ -154,34 +158,157 @@ def compose_instructions(
     ])
 
 
+def _format_attached_page(attached_page: dict[str, Any] | None) -> str:
+    if not isinstance(attached_page, dict) or not attached_page:
+        return ''
+    pk = str(attached_page.get('page_key') or '').strip()
+    mark = str(attached_page.get('display_mark') or pk).strip()
+    ver = str(attached_page.get('version_label') or '').strip()
+    header = [f'- 目标页面：{pk}（页码标识：{mark}）' + (f' · {ver}' if ver else '')]
+    if tc := str(attached_page.get('text_check_summary') or '').strip():
+        header.append(f'- 盲读文字核验摘要：{tc}')
+    if rev := str(attached_page.get('review_summary') or '').strip():
+        header.append(f'- 五维视觉复核摘要：{rev}')
+    parts = [
+        '【本轮附带审阅画稿】\n'
+        '本轮附带了作者正在审阅的画稿原图，请先直接观察附图，再对照下方本页分镜与核验信息，'
+        '用清晰白话诊断问题根因（区分“局部画面画错”还是“分镜机位/物理结构描述冲突”），'
+        '并给出正向、可定位的具体修改方案。\n' + '\n'.join(header),
+    ]
+    if isinstance(page_spec := attached_page.get('page_spec'), dict) and page_spec:
+        parts.append('【附带页面的当前分镜】\n' + stable_json(page_spec))
+    if isinstance(issues := attached_page.get('issues'), list) and issues:
+        issue_lines = [
+            f'- [{i.get("id", "issue")}] {i.get("location", "当前页")}｜画面：{i.get("observed", "")}｜原稿：{i.get("expected", "")}'
+            + (f'｜建议：{i.get("instruction", "")}' if i.get('instruction') else '')
+            for i in issues if isinstance(i, dict)
+        ]
+        if issue_lines:
+            parts.append('【本页已发现的核验问题】\n' + '\n'.join(issue_lines))
+    return '\n\n'.join(parts)
+
+
 def discussion_prompt(
     materials: str, history: list[dict[str, Any]], user_message: str,
     storyboard: dict[str, Any] | None = None, need_title: bool = False,
+    attached_page: dict[str, Any] | None = None,
 ) -> str:
     """Build natural streaming Chinese discussion prompt (never JSON)."""
+    attached_block = _format_attached_page(attached_page)
     title_hint = (
         '如果本轮已能看出作品主题，请在回复最末尾另起一行单独附上 [[TITLE: 简洁作品短标题]]（不超过 20 字，不要加引号）；不确定时可不附。'
     ) if need_title else ''
+    action_hint = (
+        '请在自然中文诊断回复的最末尾另起一行附上机器可读动作标记（不要放进代码块，供工作台生成一键执行按钮，绝不要擅自调用绘图或命令工具）：\n'
+        '[[ACTION: {"recommended_mode":"rewrite_and_redraw","positive_instruction":"正向、可定位的画面与空间修改指令（不超过2000字）","storyboard_rewrite_instruction":"可选的单页分镜改写要求（不超过2000字，无需改分镜时留空字符串）"}]]\n'
+        '其中 recommended_mode 只能从以下三项选一：'
+        '"revise"（适合文字错漏或局部小修）、'
+        '"clean_redraw"（不改分镜，带正向空间约束干净重画）、'
+        '"rewrite_and_redraw"（适合双屏/机位冲突等需先改单页分镜再干净重画）。'
+    ) if attached_block else ''
     return _join([
         '请用自然、清晰的中文直接与作者讨论知识漫画的选题、核心机制、最小例子、叙事节奏与分页方案。不要输出 JSON，不要套用固定模板，也不要提前调用画图或命令工具。',
+        attached_block,
         f'【参考资料】\n{m}' if (m := (materials or '').strip()) else '',
         f'【当前分镜】\n{stable_json(storyboard)}' if storyboard else '',
         f'【历史讨论】\n{h}' if (h := _format_history(history)) else '',
         f'【本轮作者发言】\n{(user_message or "").strip()}',
         title_hint,
+        action_hint,
     ])
+
+
+def _clean_title(raw_title: str) -> str:
+    title = raw_title.strip()
+    while len(title) >= 2 and (title[0], title[-1]) in (('"', '"'), ("'", "'"), ('“', '”'), ('‘', '’'), ('「', '」'), ('『', '』')):
+        title = title[1:-1].strip()
+    return title[:60].strip()
+
+
+def _validate_stream_action(parsed: Any) -> dict[str, Any] | None:
+    if not isinstance(parsed, dict):
+        return None
+    mode = parsed.get('recommended_mode')
+    pos = parsed.get('positive_instruction')
+    sb_rw = parsed.get('storyboard_rewrite_instruction', '')
+    if not isinstance(mode, str) or mode not in _ACTION_MODES:
+        return None
+    if not isinstance(pos, str) or not (clean_pos := pos.strip()):
+        return None
+    if sb_rw is None:
+        clean_rw = ''
+    elif isinstance(sb_rw, str):
+        clean_rw = sb_rw.strip()[:2000]
+    else:
+        return None
+    return {
+        'recommended_mode': mode,
+        'positive_instruction': clean_pos[:2000],
+        'storyboard_rewrite_instruction': clean_rw,
+    }
+
+
+def _locate_trailing_action(raw: str) -> tuple[int, int, dict[str, Any] | None] | None:
+    matches = list(_ACTION_HEAD_RE.finditer(raw))
+    if not matches:
+        return None
+    m = matches[-1]
+    idx = m.end()
+    while idx < len(raw) and raw[idx].isspace():
+        idx += 1
+    try:
+        parsed, end_idx = json.JSONDecoder().raw_decode(raw, idx)
+    except json.JSONDecodeError:
+        parsed, end_idx = None, -1
+    if end_idx != -1:
+        ws_end = end_idx
+        while ws_end < len(raw) and raw[ws_end].isspace():
+            ws_end += 1
+        if raw[ws_end:ws_end + 2] == ']]':
+            marker_end = ws_end + 2
+            tail = raw[marker_end:]
+            if not tail.strip() or _TITLE_ONLY_RE.fullmatch(tail):
+                return m.start(), marker_end, _validate_stream_action(parsed)
+    close_idx = raw.find(']]', m.end())
+    if close_idx != -1:
+        marker_end = close_idx + 2
+        tail = raw[marker_end:]
+        if not tail.strip() or _TITLE_ONLY_RE.fullmatch(tail):
+            return m.start(), marker_end, None
+    elif '\n\n' not in raw[m.start():]:
+        return m.start(), len(raw), None
+    return None
+
+
+def extract_stream_action(text: str) -> tuple[str, dict[str, Any] | None]:
+    """Strip optional trailing [[ACTION: {...}]] marker and return (clean_text, action_or_none)."""
+    raw = text or ''
+    found = _locate_trailing_action(raw)
+    if found is None:
+        return raw, None
+    start, end, action = found
+    prefix = raw[:start].rstrip()
+    suffix = raw[end:].strip()
+    if prefix and suffix:
+        return f'{prefix}\n{suffix}', action
+    return prefix or suffix, action
 
 
 def extract_stream_title(text: str) -> tuple[str, str]:
     """Strip optional trailing [[TITLE: ...]] marker and return (clean_text, title)."""
     raw = text or ''
     match = _TITLE_RE.search(raw)
-    if not match:
-        return raw, ''
-    title = match.group(1).strip()
-    while len(title) >= 2 and (title[0], title[-1]) in (('"', '"'), ("'", "'"), ('“', '”'), ('‘', '’'), ('「', '」'), ('『', '』')):
-        title = title[1:-1].strip()
-    return raw[:match.start()].rstrip(), title[:60].strip()
+    if match:
+        return raw[:match.start()].rstrip(), _clean_title(match.group(1))
+    found = _locate_trailing_action(raw)
+    if found is not None and not raw[found[1]:].strip():
+        head = raw[:found[0]]
+        match = _TITLE_RE.search(head)
+        if match:
+            prefix = head[:match.start()].rstrip()
+            action_part = raw[found[0]:found[1]].strip()
+            return (f'{prefix}\n{action_part}' if prefix else action_part), _clean_title(match.group(1))
+    return raw, ''
 
 
 def storyboard_prompt(

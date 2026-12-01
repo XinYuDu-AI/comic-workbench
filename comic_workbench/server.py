@@ -269,7 +269,7 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
             case ["api", "works"]:
                 return (lambda p: app.library.create_work(title=_opt_str(p, "title", "未命名主题"), project_id=_opt_str(p, "project_id", None))), MAX_BODY, True
             case ["api", "works", wid, "messages"]:
-                return (lambda p: app.chat.send_message(wid, _req_str(p, "text"))), MAX_BODY, False
+                return (lambda p: app.chat.send_message(wid, _req_str(p, "text"), candidate_id=_opt_str(p, "candidate_id", ""), page_key=_opt_str(p, "page_key", ""))), MAX_BODY, False
             case ["api", "works", wid, "storyboard", "generate"]:
                 return (lambda p: app.chat.generate_storyboard(wid, _opt_str(p, "instruction", ""))), MAX_BODY, True
             case ["api", "works", wid, "storyboard", "pages", pk, "rewrite"]:

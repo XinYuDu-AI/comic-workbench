@@ -840,6 +840,94 @@ test('desktop gallery guided clean redraw with AI vision-refine checkbox creates
   }
 });
 
+test('desktop gallery discuss-with-image diagnosis and one-click rewrite-and-redraw updates only target page', async ({ page }) => {
+  test.skip(!writable, 'Only mutate isolated fixture library');
+  const createdRes = await page.request.post(`${session.base}/api/works`, { headers, data: { title: '带图诊断联动回归', project_id: null } });
+  expect(createdRes.ok()).toBeTruthy();
+  const workId = (await createdRes.json()).id;
+
+  const waitWorkIdle = async (predicate) => {
+    let detail = null;
+    await expect.poll(async () => {
+      detail = await apiGet(page.request, `/api/works/${encodeURIComponent(workId)}`);
+      return !detail.active_job && predicate(detail);
+    }, { timeout: 20000 }).toBeTruthy();
+    return detail;
+  };
+
+  try {
+    const spec = {
+      title: '带图诊断联动回归',
+      subtitle: '审稿带图讨论与一键动作卡',
+      footer: '知识漫画工坊',
+      core_question: '如何把问题画稿直接带到讨论区诊断并一键执行？',
+      art_direction: '暖白纸面手绘线稿',
+      characters: [{ name: '馆长', appearance: '蓝色围巾的图书管理员' }],
+      pages: [
+        {
+          page_key: 'p1', role: 'main', subtitle: '', page_label: '', purpose: '原始第一页目标',
+          panels: [{ scene: '馆长面对笔记本电脑查看目录', shot_focus: '中景', dialogue: [{ speaker: '馆长', text: '目录卡片帮你快速定位书架' }], interface_label: '索引终端', screen_text: 'SELECT * FROM catalog', diagram: {} }],
+        },
+        {
+          page_key: 'app1', role: 'appendix', subtitle: '一页总结', page_label: '总结附页', purpose: '原始附页目标',
+          panels: [{ scene: '馆长在白板前总结两步查书流程', shot_focus: '全景', dialogue: [{ speaker: '馆长', text: '先查索引再取书' }], interface_label: '要点回顾', screen_text: 'O(log N)', diagram: {} }],
+        },
+      ],
+    };
+    expect((await page.request.put(`${session.base}/api/works/${encodeURIComponent(workId)}/storyboard`, { headers, data: { spec } })).ok()).toBeTruthy();
+    expect((await page.request.post(`${session.base}/api/works/${encodeURIComponent(workId)}/draw`, { headers, data: { request_id: `diag-init-${workId}` } })).ok()).toBeTruthy();
+    await waitWorkIdle((d) => d.pages.length === 2 && d.pages.every((p) => p.candidates.length === 1));
+
+    const errors = await openWorkbench(page);
+    const workBtn = page.locator(`#libraryNav button[data-work-id="${workId}"]`);
+    await expect(workBtn).toBeVisible();
+    await workBtn.click();
+    await page.getByRole('tab', { name: '画稿与审阅' }).click();
+
+    const p1Card = page.locator('#paneGallery article[data-page-key="p1"]');
+    await p1Card.getByRole('button', { name: '发到讨论区诊断', exact: true }).click();
+
+    const attBar = page.locator('#composerAttachment');
+    await expect(attBar).toBeVisible();
+    await expect(attBar).toContainText('已附画稿：1/1 · 版本 1');
+    await expect.poll(() => attBar.locator('img').evaluate((i) => i.complete && i.naturalWidth > 0 && i.src.startsWith('blob:'))).toBeTruthy();
+    await expect(page.locator('#composerInput')).toBeFocused();
+
+    await page.locator('#composerInput').fill('第1格笔记本画成了双屏，帮我分析原因并给个改法');
+    await page.locator('#sendDiscussBtn').click();
+
+    await expect(page.locator('#messages .message.user .msg-attachment')).toContainText('已附画稿：1/1 · 版本 1');
+    const assistantMsg = page.locator('#messages .message.assistant').last();
+    await expect(assistantMsg.locator('.body.md-body')).toContainText('分镜机位描述冲突');
+    await expect(assistantMsg).not.toContainText('[[ACTION:');
+    await expect(assistantMsg).not.toContainText('recommended_mode');
+
+    const proposal = assistantMsg.locator('.action-proposal');
+    await expect(proposal).toBeVisible();
+    await expect(proposal).toContainText('建议：更新本页分镜并干净重画');
+    const reviseBtn = proposal.getByRole('button', { name: '按方案微调此页', exact: true });
+    const rewriteRedrawBtn = proposal.getByRole('button', { name: '更新本页分镜并重画', exact: true });
+    const cleanRedrawBtn = proposal.getByRole('button', { name: '不改分镜，带说明干净重画', exact: true });
+    await expect(reviseBtn).toBeVisible();
+    await expect(rewriteRedrawBtn).toHaveClass(/primary/);
+    await expect(cleanRedrawBtn).toBeVisible();
+
+    await rewriteRedrawBtn.click();
+    await expect(page.getByRole('tab', { name: '画稿与审阅' })).toHaveAttribute('aria-selected', 'true');
+    await expect(p1Card.getByRole('button', { name: '版本 2', exact: true })).toBeVisible({ timeout: 20000 });
+
+    const finalDetail = await waitWorkIdle((d) => (d.pages.find((p) => p.page_key === 'p1')?.candidates.length || 0) >= 2);
+    expect(finalDetail.pages.find((p) => p.page_key === 'p1').candidates).toHaveLength(2);
+    expect(finalDetail.pages.find((p) => p.page_key === 'app1').candidates).toHaveLength(1);
+    expect(finalDetail.storyboard.spec.pages.find((p) => p.page_key === 'p1').purpose).toBe('改写后的本页叙事目标');
+    expect(finalDetail.storyboard.spec.pages.find((p) => p.page_key === 'app1').purpose).toBe('原始附页目标');
+    expect(errors).toEqual([]);
+  } finally {
+    await page.request.delete(`${session.base}/api/works/${encodeURIComponent(workId)}`, { headers });
+    await page.request.post(`${session.base}/api/trash/empty`, { headers, data: { kind: 'work', id: workId } });
+  }
+});
+
 test('exit button cleanly shuts down isolated server', async ({ page }) => {
   test.skip(!writable, 'Only shut down isolated fixture server');
   const errors = await openWorkbench(page);

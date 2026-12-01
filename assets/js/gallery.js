@@ -296,6 +296,8 @@ export function createGallery(cb) {
     card.append(el('div', { className: 'gallery-img-wrap' }, img));
 
     const isAdopted = cand.id === page.adopted_candidate_id;
+    const candIdx = cands.findIndex((c) => c.id === cand.id);
+    const verNum = candIdx >= 0 ? cands.length - candIdx : 1;
     const deepChk = el('input', { type: 'checkbox', checked: Boolean(deepByPage.get(pk)), onChange: (e) => deepByPage.set(pk, e.target.checked) });
     card.append(el('div', { className: 'row-wrap' },
       el('button', {
@@ -307,6 +309,10 @@ export function createGallery(cb) {
         onClick: () => runAction(() => api('POST', `/api/works/${encodeURIComponent(workId)}/candidates/${encodeURIComponent(cand.id)}/check`, { deep_review: Boolean(deepByPage.get(pk)), request_id: reqId() }), `已开始核对 ${pk} 的画面文字。`),
       }),
       el('label', { className: 'check-row hint' }, deepChk, '5 维深度复核'),
+      el('button', {
+        type: 'button', className: 'sm', text: '发到讨论区诊断', disabled: busy,
+        onClick: () => cb.onDiscussCandidate?.({ pageKey: pk, candidateId: cand.id, displayMark: page.display_mark || pk, versionLabel: `版本 ${verNum}` }),
+      }),
       el('button', { type: 'button', className: 'sm', text: '重画此页', disabled: busy || hasActiveJob, onClick: () => redrawPage(pk, `已开始重画页面 ${pk}。`) }),
       el('button', { type: 'button', className: 'sm', text: '下载原图', onClick: () => downloadFile(imgPath, `${pk}.png`).catch((err) => cb.onNotify(err.message, 'error')) }),
       el('button', {

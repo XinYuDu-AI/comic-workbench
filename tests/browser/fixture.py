@@ -115,6 +115,17 @@ class FixtureBackend(ExecutionBackend):
             self.requests.append(request)
         op = request.operation
         if op == "discussion":
+            if request.images:
+                act = json.dumps({
+                    "recommended_mode": "rewrite_and_redraw",
+                    "positive_instruction": "第1格采用角色右后方 3/4 视角，翻盖笔记本仅内侧单面屏朝向角色、顶盖背面纯色空白，电源线接在机身左侧边。",
+                    "storyboard_rewrite_instruction": "改写第1格机位为侧后方视角，明确单面屏幕朝内与左侧接口位置。",
+                }, ensure_ascii=False)
+                chunk1 = "看过附图了，根因是 **分镜机位描述冲突**（要求同时看到正面表情和屏幕内容，导致画面画成双屏）。\n\n"
+                chunk2 = f"建议先更新本页分镜的机位说明，再带正向约束干净重画。\n[[ACTION: {act}]]"
+                on_event({"type": "delta", "text": chunk1})
+                on_event({"type": "delta", "text": chunk2})
+                return ExecutionResult(text=chunk1 + chunk2, capabilities={"text"})
             chunk1 = "好主意！建议定成 **《图书馆目录的原理》**，先用图书馆目录柜作最小例子：\n\n- 先查目录卡片定位书架\n"
             chunk2 = "- 再过渡到数据库 `SELECT` 索引\n[[TITLE: 图书馆目录的原理]]"
             on_event({"type": "delta", "text": chunk1})

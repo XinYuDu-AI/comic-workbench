@@ -20,12 +20,12 @@ const LINE_CAPS = {
   'js/api.js': 240,
   'js/markdown.js': 240,
   'js/sidebar.js': 280,
-  'js/chat.js': 295,
+  'js/chat.js': 440,
   'js/storyboard.js': 380,
   'js/gallery.js': 430,
   'js/publication.js': 240,
   'js/settings.js': 220,
-  'js/app.js': 360,
+  'js/app.js': 370,
 };
 
 async function loadJsModule(filename) {
@@ -983,7 +983,7 @@ async function withChatHarness(opts, fn) {
   }
 
   const ids = [
-    'messages', 'composerInput', 'composerProject', 'draftStatus', 'sendDiscussBtn',
+    'messages', 'composerInput', 'composerProject', 'composerAttachment', 'draftStatus', 'sendDiscussBtn',
     'generateStoryboardBtn', 'materialsInput', 'materialsStatus', 'saveMaterialsBtn',
     'workRefsList', 'workRefFile', 'uploadWorkRefBtn', 'workRefMode', 'activeJobBanner', 'interactionsBox',
   ];
@@ -1003,7 +1003,8 @@ async function withChatHarness(opts, fn) {
   const prevFileReader = globalThis.FileReader;
   const calls = [];
   const notices = [];
-  let ensureCount = 0, refreshWorkCount = 0, refreshLibCount = 0, storyboardReadyCount = 0;
+  const switchedTabs = [];
+  let ensureCount = 0, refreshWorkCount = 0, refreshLibCount = 0, storyboardReadyCount = 0, resetDirtyCount = 0;
 
   globalThis.document = doc;
   globalThis.FileReader = class MockFileReader {
@@ -1044,12 +1045,14 @@ async function withChatHarness(opts, fn) {
         storyboardReadyCount += 1;
         if (opts.onStoryboardReady) return opts.onStoryboardReady(chat, storyboardReadyCount);
       },
+      onSwitchTab: (tab) => { switchedTabs.push(tab); opts.onSwitchTab?.(tab); },
+      onStoryboardResetDirty: () => { resetDirtyCount += 1; opts.onStoryboardResetDirty?.(); },
       onOpenLightbox: () => {},
     });
     const byClass = (root, cls) => findElements(root).filter((n) => n.className.split(/\s+/).includes(cls));
     await fn({
-      chat, els, calls, notices, byClass,
-      counts: () => ({ ensureCount, refreshWorkCount, refreshLibCount, storyboardReadyCount }),
+      chat, els, calls, notices, byClass, switchedTabs,
+      counts: () => ({ ensureCount, refreshWorkCount, refreshLibCount, storyboardReadyCount, resetDirtyCount }),
     });
   } finally {
     globalThis.document = prevDoc;
@@ -3019,4 +3022,227 @@ test('gallery.js supports AI refine toggle, guided clean redraw payload, empty-n
     globalThis.document = prevDoc;
     globalThis.fetch = prevFetch;
   }
+});
+
+test('gallery.js triggers onDiscussCandidate with accurate pageKey, candidateId, displayMark, and versionLabel', async () => {
+  class El {
+    constructor(nodeType, tagOrText) {
+      this.nodeType = nodeType;
+      this.tag = nodeType === 1 ? tagOrText.toLowerCase() : null;
+      this.data = nodeType === 3 ? String(tagOrText) : null;
+      this.className = '';
+      this.dataset = {};
+      this.attrs = {};
+      this.childNodes = [];
+      this.listeners = {};
+      this.value = '';
+      this.checked = false;
+      this.disabled = false;
+      this.hidden = false;
+      this.open = false;
+    }
+    get firstChild() { return this.childNodes[0] || null; }
+    append(...nodes) { for (const n of nodes) this.childNodes.push(typeof n === 'string' ? new El(3, n) : n); }
+    appendChild(child) { this.childNodes.push(child); return child; }
+    removeChild(child) { const i = this.childNodes.indexOf(child); if (i !== -1) this.childNodes.splice(i, 1); return child; }
+    setAttribute(k, v) { this.attrs[k] = String(v); }
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+    addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
+    async trigger(type, ev = {}) { for (const fn of this.listeners[type] || []) await fn({ target: this, ...ev }); }
+    get textContent() { return this.nodeType === 3 ? this.data : this.childNodes.map((c) => c.textContent).join(''); }
+    set textContent(v) { this.childNodes = v === '' ? [] : [new El(3, String(v))]; }
+  }
+
+  const paneGallery = new El(1, 'div');
+  const prevDoc = globalThis.document;
+  const prevFetch = globalThis.fetch;
+  globalThis.document = {
+    getElementById: (id) => (id === 'paneGallery' ? paneGallery : null),
+    createElement: (tag) => new El(1, tag),
+    createTextNode: (text) => new El(3, text),
+  };
+  globalThis.fetch = async () => ({ ok: false, status: 404, headers: { get: () => '' }, blob: async () => ({}) });
+
+  try {
+    const { createGallery } = await loadGalleryModule();
+    const discussed = [];
+    const gallery = createGallery({
+      onNotify: () => {},
+      onRefreshWork: async () => {},
+      onOpenLightbox: () => {},
+      onDiscussCandidate: (info) => discussed.push(info),
+    });
+    gallery.render({
+      work: { id: 'w1', project_id: null },
+      active_job: null,
+      pages: [{
+        page_key: 'p1', display_mark: '1/3', role: 'main', image_attempts: 2, adopted_candidate_id: null,
+        candidates: [
+          { id: 'c-v2', text_check: null, review: null },
+          { id: 'c-v1', text_check: null, review: null },
+        ],
+      }],
+    });
+    const findBtn = (txt) => findElements(paneGallery, 'button').find((b) => b.textContent === txt);
+    await findBtn('发到讨论区诊断').trigger('click');
+    assert.deepEqual(discussed[0], { pageKey: 'p1', candidateId: 'c-v2', displayMark: '1/3', versionLabel: '版本 2' });
+
+    await findBtn('版本 1').trigger('click');
+    await findBtn('发到讨论区诊断').trigger('click');
+    assert.deepEqual(discussed[1], { pageKey: 'p1', candidateId: 'c-v1', displayMark: '1/3', versionLabel: '版本 1' });
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test('chat.js supports attached candidate preview/remove/blank-send/failure-restore, stream marker hiding, and 3 one-click action buttons', async () => {
+  let failMessageOnce = false;
+  let failRedrawOnRewrite = false;
+  await withChatHarness({
+    onFetch: async (method, url) => {
+      if (method === 'GET' && url.endsWith('/image')) {
+        return { ok: true, status: 200, headers: { get: () => 'image/png' }, blob: async () => new Blob([new Uint8Array([137, 80, 78, 71])], { type: 'image/png' }) };
+      }
+      if (method === 'POST' && url.endsWith('/messages') && failMessageOnce) {
+        failMessageOnce = false;
+        return jsonResp({ error: '讨论服务暂时超时' }, 503);
+      }
+      if (method === 'POST' && url.endsWith('/redraw') && failRedrawOnRewrite) {
+        failRedrawOnRewrite = false;
+        return jsonResp({ error: '绘制队列正忙' }, 409);
+      }
+      return jsonResp({ ok: true });
+    },
+  }, async ({ chat, els, calls, notices, byClass, switchedTabs, counts }) => {
+    const baseDetail = (messages = [], activeJob = null) => ({
+      work: { id: 'w1', title: '诊断联动', materials: '', composer_draft: '' },
+      messages, active_job: activeJob, pending_interactions: [],
+    });
+    chat.render(baseDetail());
+    assert.equal(els.composerAttachment.hidden, true);
+    assert.equal(els.sendDiscussBtn.disabled, true);
+
+    // 1. Attach candidate -> renders thumbnail + label + remove button, enables send even with empty composer
+    chat.attachCandidate({ pageKey: 'p1', candidateId: 'c4', displayMark: '1/6', versionLabel: '版本 4' });
+    assert.equal(els.composerAttachment.hidden, false);
+    assert.ok(els.composerAttachment.textContent.includes('已附画稿：1/6 · 版本 4'));
+    assert.equal(findElements(els.composerAttachment, 'img').length, 1);
+    assert.equal(els.sendDiscussBtn.disabled, false);
+
+    // Clicking remove hides attachment and disables empty send
+    const removeBtn = findElements(els.composerAttachment, 'button').find((b) => b.attrs['aria-label'] === '移除所附画稿');
+    assert.ok(removeBtn);
+    await removeBtn.trigger('click');
+    assert.equal(els.composerAttachment.hidden, true);
+    assert.equal(els.sendDiscussBtn.disabled, true);
+
+    // 2. Attach again + blank composer send -> uses default Chinese prompt + candidate_id + page_key
+    chat.attachCandidate({ pageKey: 'p1', candidateId: 'c4', displayMark: '1/6', versionLabel: '版本 4' });
+    await els.sendDiscussBtn.trigger('click');
+    const msgCalls1 = calls.filter((c) => c.method === 'POST' && c.url === '/api/works/w1/messages');
+    assert.equal(msgCalls1.length, 1);
+    assert.deepEqual(msgCalls1[0].body, {
+      text: '请帮我诊断这张画稿的问题，并给出具体修改方案。',
+      candidate_id: 'c4',
+      page_key: 'p1',
+    });
+    assert.equal(els.composerAttachment.hidden, true);
+
+    // 3. Failure restores both attachment and typed draft
+    chat.attachCandidate({ pageKey: 'p1', candidateId: 'c4', displayMark: '1/6', versionLabel: '版本 4' });
+    els.composerInput.value = '第2格笔记本背面怎么又有字了？';
+    await els.composerInput.trigger('input');
+    failMessageOnce = true;
+    await els.sendDiscussBtn.trigger('click');
+    assert.equal(els.composerInput.value, '第2格笔记本背面怎么又有字了？');
+    assert.equal(els.composerAttachment.hidden, false);
+    assert.ok(els.composerAttachment.textContent.includes('已附画稿：1/6 · 版本 4'));
+
+    // Switching work clears attachment
+    chat.render({ work: { id: 'w2', title: '另一篇', materials: '', composer_draft: '' }, messages: [] });
+    assert.equal(els.composerAttachment.hidden, true);
+
+    // 4. Streaming delta hides trailing [[ACTION:...]] and [[TITLE:...]] markers
+    chat.render(baseDetail());
+    chat.appendDelta('w1', '问题根因是机位冲突。\n[[ACTION: {"recommended_mode":"rewrite_and_redraw","positive_instruction":"侧后方');
+    await new Promise((r) => setTimeout(r, 30));
+    const streamEl = byClass(els.messages, 'streaming')[0];
+    assert.ok(streamEl);
+    assert.ok(streamEl.textContent.includes('问题根因是机位冲突。'));
+    assert.ok(!streamEl.textContent.includes('[[ACTION:'));
+    assert.ok(!streamEl.textContent.includes('recommended_mode'));
+    chat.clearStream();
+
+    // 5. Render user attachment tag + assistant 3 one-click action buttons (and disabled when activeJob is running)
+    const actionMeta = {
+      page_key: 'p1', candidate_id: 'c4', version_label: '版本 4', display_mark: '1/6',
+      recommended_mode: 'rewrite_and_redraw',
+      positive_instruction: '第2格采用角色右后方视角，笔记本单面屏幕朝向角色，顶盖背面纯色空白。',
+      storyboard_rewrite_instruction: '将第2格机位改为侧后方视角，明确单面屏幕结构。',
+    };
+    const diagMessages = [
+      { id: 1, role: 'user', content: '第2格双屏怎么修？', meta: { attachment: { page_key: 'p1', candidate_id: 'c4', version_label: '版本 4', display_mark: '1/6' } } },
+      { id: 2, role: 'assistant', content: '这是**分镜机位冲突**，建议先改本页分镜再干净重画。', meta: { action: actionMeta } },
+    ];
+    chat.render(baseDetail(diagMessages, { id: 'job-busy', kind: 'draw' }));
+    assert.equal(byClass(els.messages, 'msg-attachment').length, 1);
+    assert.ok(byClass(els.messages, 'msg-attachment')[0].textContent.includes('已附画稿：1/6 · 版本 4'));
+    const proposalBusy = byClass(els.messages, 'action-proposal')[0];
+    assert.ok(proposalBusy);
+    assert.ok(proposalBusy.textContent.includes('建议：更新本页分镜并干净重画'));
+    assert.ok(findElements(proposalBusy, 'button').every((b) => b.disabled), 'action buttons must be disabled while activeJob runs');
+
+    // Idle state enables all 3 buttons; recommended button has primary class
+    chat.render(baseDetail(diagMessages, null));
+    const getActionBtn = (label) => findElements(byClass(els.messages, 'action-proposal')[0], 'button').find((b) => b.textContent === label);
+    assert.ok(getActionBtn('更新本页分镜并重画').className.includes('primary'));
+    assert.ok(!getActionBtn('按方案微调此页').className.includes('primary'));
+    assert.ok(!getActionBtn('不改分镜，带说明干净重画').className.includes('primary'));
+
+    // 5a. Click 按方案微调此页 -> POST /pages/p1/revise + switch gallery
+    const beforeA = calls.length;
+    await getActionBtn('按方案微调此页').trigger('click');
+    const afterA = calls.slice(beforeA).filter((c) => c.method === 'POST');
+    assert.equal(afterA.length, 1);
+    assert.equal(afterA[0].url, '/api/works/w1/pages/p1/revise');
+    assert.equal(afterA[0].body.candidate_id, 'c4');
+    assert.deepEqual(afterA[0].body.selected_issue_ids, []);
+    assert.equal(afterA[0].body.note, actionMeta.positive_instruction);
+    assert.ok(afterA[0].body.request_id);
+    assert.equal(switchedTabs.at(-1), 'gallery');
+
+    // 5b. Click 不改分镜，带说明干净重画 -> POST /pages/p1/redraw + switch gallery
+    const beforeB = calls.length;
+    await getActionBtn('不改分镜，带说明干净重画').trigger('click');
+    const afterB = calls.slice(beforeB).filter((c) => c.method === 'POST');
+    assert.equal(afterB.length, 1);
+    assert.equal(afterB[0].url, '/api/works/w1/pages/p1/redraw');
+    assert.equal(afterB[0].body.note, actionMeta.positive_instruction);
+    assert.equal(afterB[0].body.source_candidate_id, 'c4');
+    assert.ok(afterB[0].body.request_id);
+    assert.equal(switchedTabs.at(-1), 'gallery');
+
+    // 5c. Click 更新本页分镜并重画 -> POST /storyboard/pages/p1/rewrite, resetDirty, then POST /pages/p1/redraw
+    const beforeC = calls.length;
+    const beforeResetC = counts().resetDirtyCount;
+    await getActionBtn('更新本页分镜并重画').trigger('click');
+    const afterC = calls.slice(beforeC).filter((c) => c.method === 'POST');
+    assert.deepEqual(afterC.map((c) => c.url), [
+      '/api/works/w1/storyboard/pages/p1/rewrite',
+      '/api/works/w1/pages/p1/redraw',
+    ]);
+    assert.deepEqual(afterC[0].body, { instruction: actionMeta.storyboard_rewrite_instruction });
+    assert.equal(afterC[1].body.note, actionMeta.positive_instruction);
+    assert.equal(afterC[1].body.source_candidate_id, 'c4');
+    assert.equal(counts().resetDirtyCount, beforeResetC + 1);
+    assert.equal(switchedTabs.at(-1), 'gallery');
+
+    // 5d. Partial failure: rewrite succeeds, redraw fails -> clear plain-Chinese notice + refreshWork
+    failRedrawOnRewrite = true;
+    const beforeRefreshD = counts().refreshWorkCount;
+    await getActionBtn('更新本页分镜并重画').trigger('click');
+    assert.ok(notices.some((n) => n.kind === 'error' && n.msg.includes('本页分镜已更新，但发起重画失败：绘制队列正忙')));
+    assert.equal(counts().refreshWorkCount, beforeRefreshD + 1);
+  });
 });

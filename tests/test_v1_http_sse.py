@@ -130,6 +130,17 @@ class FakeHTTPBackend(ExecutionBackend):
     def start(self, request: ExecutionRequest, on_event: Any) -> ExecutionResult:
         op = request.operation
         if op == "discussion":
+            if request.images:
+                act = json.dumps({
+                    "recommended_mode": "rewrite_and_redraw",
+                    "positive_instruction": "第1格采用侧后方视角，笔记本单面屏朝内，接口在机身左侧。",
+                    "storyboard_rewrite_instruction": "修改第1格机位为侧后方单面屏视角。",
+                }, ensure_ascii=False)
+                on_event({"type": "delta", "text": "已查看附图，根因是分镜机位冲突。"})
+                return ExecutionResult(
+                    text=f"已查看附图，根因是分镜机位冲突。\n[[ACTION: {act}]]",
+                    capabilities=("text",),
+                )
             on_event({"type": "delta", "text": "第一段回答。"})
             on_event({"type": "delta", "text": "第二段回答。\n[[TITLE: 自动生成的主题]]"})
             return ExecutionResult(
@@ -662,6 +673,11 @@ class TestHTTPAuthSecurityAndStatic(unittest.TestCase):
             ("PATCH", f"/api/works/{wid}", {"composer_draft": None}),
             ("PATCH", f"/api/works/{wid}", {"project_id": 99}),
             ("POST", f"/api/works/{wid}/messages", {"text": None}),
+            ("POST", f"/api/works/{wid}/messages", {"text": "ok", "candidate_id": 123}),
+            ("POST", f"/api/works/{wid}/messages", {"text": "ok", "candidate_id": None}),
+            ("POST", f"/api/works/{wid}/messages", {"text": "ok", "page_key": 123}),
+            ("POST", f"/api/works/{wid}/messages", {"text": "ok", "page_key": None}),
+            ("POST", f"/api/works/{wid}/messages", {"text": "ok", "page_key": "page-1"}),
             ("POST", f"/api/works/{wid}/storyboard/generate", {"instruction": 123}),
             ("PUT", f"/api/works/{wid}/storyboard", {"spec": None}),
             ("PUT", f"/api/works/{wid}/storyboard", {"spec": []}),
@@ -876,6 +892,37 @@ class TestFullRESTFlowAndSSE(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertEqual(hdrs["content-type"], "image/png")
         self.assertTrue(cimg.startswith(b"\x89PNG"))
+
+        # Attached-image discussion returns structured meta on messages & GET /works/:wid; cross-work candidate -> 404
+        st, diag_res = self.h.json_req(
+            "POST",
+            f"/api/works/{wid}/messages",
+            {"text": "帮我看看这张图的问题", "candidate_id": cid1, "page_key": "page-1"},
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(diag_res["user_message"]["meta"]["attachment"]["candidate_id"], cid1)
+        self.assertEqual(diag_res["user_message"]["meta"]["attachment"]["version_label"], "版本 1")
+        self.assertEqual(diag_res["assistant_message"]["meta"]["action"]["recommended_mode"], "rewrite_and_redraw")
+        self.assertNotIn("[[ACTION:", diag_res["assistant_message"]["content"])
+
+        st, detail_with_meta = self.h.json_req("GET", f"/api/works/{wid}")
+        self.assertEqual(st, 200)
+        self.assertIsNone(detail_with_meta["messages"][0]["meta"])
+        self.assertEqual(detail_with_meta["messages"][-2]["meta"]["attachment"]["candidate_id"], cid1)
+        self.assertEqual(detail_with_meta["messages"][-1]["meta"]["action"]["page_key"], "page-1")
+
+        st, other_work = self.h.json_req("POST", "/api/works", {"title": "隔离测试作品"})
+        self.assertEqual(st, 200)
+        st, _ = self.h.json_req(
+            "POST",
+            f"/api/works/{other_work['id']}/messages",
+            {"text": "跨作品附带", "candidate_id": cid1},
+        )
+        self.assertEqual(st, 404)
+        st, _ = self.h.json_req("DELETE", f"/api/works/{other_work['id']}")
+        self.assertEqual(st, 200)
+        st, _ = self.h.json_req("POST", "/api/trash/empty", {"kind": "work", "id": other_work["id"]})
+        self.assertEqual(st, 200)
 
         # Check candidate with deep_review=True
         st, _ = self.h.json_req(

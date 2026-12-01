@@ -595,6 +595,68 @@ class TestDatabase(unittest.TestCase):
         finally:
             db.close()
 
+    def test_v1_messages_meta_json_incremental_migration_preserves_existing_rows(self) -> None:
+        old_v1_dir = self.root / "old_v1_no_meta"
+        old_v1_dir.mkdir()
+        conn = sqlite3.connect(str(old_v1_dir / "workbench.sqlite3"))
+        conn.executescript(
+            """
+            CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            INSERT INTO schema_meta(key, value) VALUES('schema_version', '1');
+            CREATE TABLE works (
+                id TEXT PRIMARY KEY,
+                project_id TEXT,
+                title TEXT NOT NULL,
+                materials TEXT NOT NULL DEFAULT '',
+                composer_draft TEXT NOT NULL DEFAULT '',
+                active_storyboard_rev INTEGER NOT NULL DEFAULT 0,
+                deleted_at TEXT,
+                deleted_with_project INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                work_id TEXT NOT NULL REFERENCES works(id) ON DELETE CASCADE,
+                role TEXT NOT NULL CHECK(role IN ('user','assistant','system')),
+                content TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            INSERT INTO works(id, title, created_at, updated_at)
+                VALUES('w-old', '旧 v1 作品', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+            INSERT INTO messages(work_id, role, content, created_at)
+                VALUES('w-old', 'user', '旧消息一', '2026-01-01T00:00:01Z');
+            INSERT INTO messages(work_id, role, content, created_at)
+                VALUES('w-old', 'assistant', '旧回复一', '2026-01-01T00:00:02Z');
+            """
+        )
+        conn.commit()
+        conn.close()
+
+        db = Database(old_v1_dir)
+        try:
+            ver = db.query_one("SELECT value FROM schema_meta WHERE key = 'schema_version'")
+            self.assertEqual(ver, {"value": "1"})
+            cols = {r["name"] for r in db.query_all("PRAGMA table_info(messages)")}
+            self.assertIn("meta_json", cols)
+            rows = db.query_all("SELECT role, content, meta_json FROM messages WHERE work_id = 'w-old' ORDER BY id ASC")
+            self.assertEqual(
+                rows,
+                [
+                    {"role": "user", "content": "旧消息一", "meta_json": ""},
+                    {"role": "assistant", "content": "旧回复一", "meta_json": ""},
+                ],
+            )
+            with db.transaction():
+                db.execute(
+                    "INSERT INTO messages(work_id, role, content, created_at, meta_json) VALUES(?, 'user', ?, ?, ?)",
+                    ("w-old", "带元数据新消息", now_iso(), '{"attachment":{"page_key":"p1"}}'),
+                )
+            newest = db.query_one("SELECT content, meta_json FROM messages WHERE work_id = 'w-old' ORDER BY id DESC LIMIT 1")
+            self.assertEqual(newest, {"content": "带元数据新消息", "meta_json": '{"attachment":{"page_key":"p1"}}'})
+        finally:
+            db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

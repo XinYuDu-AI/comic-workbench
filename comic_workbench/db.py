@@ -101,7 +101,8 @@ _SCHEMA_STMTS: tuple[str, ...] = (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         work_id TEXT NOT NULL REFERENCES works(id) ON DELETE CASCADE,
         role TEXT NOT NULL CHECK(role IN ('user','assistant','system')),
-        content TEXT NOT NULL, created_at TEXT NOT NULL
+        content TEXT NOT NULL, created_at TEXT NOT NULL,
+        meta_json TEXT NOT NULL DEFAULT ''
     )""",
     """CREATE TABLE IF NOT EXISTS storyboards (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -286,6 +287,14 @@ class Database:
         with self.transaction():
             for stmt in _SCHEMA_STMTS:
                 self._conn.execute(stmt)
+            msg_cols = {
+                str(r["name"])
+                for r in self._conn.execute("PRAGMA table_info(messages)").fetchall()
+            }
+            if "meta_json" not in msg_cols:
+                self._conn.execute(
+                    "ALTER TABLE messages ADD COLUMN meta_json TEXT NOT NULL DEFAULT ''"
+                )
             self._conn.execute(
                 "INSERT OR IGNORE INTO schema_meta(key, value) VALUES('schema_version', '1')"
             )

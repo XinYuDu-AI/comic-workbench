@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
+from contextlib import suppress
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -20,6 +21,7 @@ from .models import (
     DEFAULT_PROJECT_SETTINGS,
     page_display_marks,
     page_manuscript_sha256,
+    sha256_bytes,
     sha256_text,
     stable_json,
     storyboard_sha256,
@@ -80,6 +82,27 @@ def _check_req(requirements: str | None) -> str | None:
     return requirements.strip()
 
 
+def _jload_dict(raw: str | None) -> dict[str, Any] | None:
+    if not raw:
+        return None
+    with suppress(TypeError, ValueError):
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            return parsed
+    return None
+
+
+def _msg_view(row: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "work_id": row["work_id"],
+        "role": row["role"],
+        "content": row["content"],
+        "created_at": row["created_at"],
+        "meta": _jload_dict(row.get("meta_json")),
+    }
+
+
 class ChatService:
     """Manage streaming discussions, editable storyboards, and mix-and-match publication copy."""
 
@@ -130,16 +153,87 @@ class ChatService:
         )
         return validate_json_output(self.backend.start(req, _noop).text, schema)
 
-    def send_message(self, work_id: str, text: str, task_id: str | None = None) -> dict[str, Any]:
+    def _resolve_attached_candidate(
+        self, work_id: str, candidate_id: str, page_key: str, storyboard: dict[str, Any] | None,
+    ) -> tuple[Path, dict[str, Any], dict[str, Any]]:
+        row = self.db.query_one("SELECT * FROM candidates WHERE id = ? AND work_id = ?", (candidate_id, work_id))
+        if row is None or (page_key and row["page_key"] != page_key):
+            raise NotFoundError("找不到对应的画稿候选。")
+        img_path = self.db.safe_path(row["image_path"])
+        if not img_path.is_file():
+            raise NotFoundError("找不到对应的画稿图片文件。")
+        if sha256_bytes(img_path.read_bytes()) != row["image_sha256"]:
+            _bad("画稿图片文件校验失败，请重新绘制该页。")
+        pk = row["page_key"]
+        all_cands = self.db.query_all(
+            "SELECT id FROM candidates WHERE work_id = ? AND page_key = ? ORDER BY created_at DESC, rowid DESC",
+            (work_id, pk),
+        )
+        idx = next((i for i, r in enumerate(all_cands) if r["id"] == candidate_id), 0)
+        version_label = f"版本 {max(1, len(all_cands) - idx)}"
+        display_mark = page_display_marks(storyboard).get(pk, pk) if storyboard else pk
+        page_spec = (
+            next((p for p in (storyboard.get("pages") or []) if isinstance(p, dict) and p.get("page_key") == pk), None)
+            if storyboard else None
+        )
+        tc, rev = _jload_dict(row.get("text_check_json")), _jload_dict(row.get("review_json"))
+        issues: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        for src in (tc, rev):
+            for iss in (src or {}).get("issues") or []:
+                if isinstance(iss, dict):
+                    iid = str(iss.get("id") or "")
+                    if iid and iid in seen_ids:
+                        continue
+                    if iid:
+                        seen_ids.add(iid)
+                    issues.append(iss)
+        attached_meta = {
+            "page_key": pk, "candidate_id": candidate_id,
+            "version_label": version_label, "display_mark": display_mark,
+        }
+        attached_page = {
+            **attached_meta, "page_spec": page_spec,
+            "text_check_summary": str((tc or {}).get("summary") or "").strip(),
+            "review_summary": str((rev or {}).get("summary") or "").strip(),
+            "issues": issues,
+        }
+        return img_path, attached_meta, attached_page
+
+    def send_message(
+        self, work_id: str, text: str, task_id: str | None = None,
+        *, candidate_id: str = "", page_key: str = "",
+    ) -> dict[str, Any]:
         if not isinstance(text, str) or not (clean := text.strip()) or len(clean) > 16000:
             _bad("消息内容不能为空，且不能超过 16000 字。")
+        if not isinstance(candidate_id, str) or not isinstance(page_key, str):
+            _bad("附带画稿参数必须是文字。")
+        cid, pk_arg = candidate_id.strip(), page_key.strip()
+        if not cid and pk_arg:
+            _bad("附带画稿讨论需要指定候选图。")
         ctx, ts = self._load_context(work_id), now_iso()
+        img_path: Path | None = None
+        attached_meta: dict[str, Any] | None = None
+        attached_page: dict[str, Any] | None = None
+        if cid:
+            img_path, attached_meta, attached_page = self._resolve_attached_candidate(
+                work_id, cid, pk_arg, ctx["storyboard"]
+            )
+        user_meta_json = json.dumps({"attachment": attached_meta}, ensure_ascii=False) if attached_meta else ""
         with self.db.transaction():
-            cur = self.db.execute("INSERT INTO messages(work_id, role, content, created_at) VALUES(?, 'user', ?, ?)", (work_id, clean, ts))
+            cur = self.db.execute(
+                "INSERT INTO messages(work_id, role, content, created_at, meta_json) VALUES(?, 'user', ?, ?, ?)",
+                (work_id, clean, ts, user_meta_json),
+            )
             self.db.execute("UPDATE works SET updated_at = ? WHERE id = ?", (ts, work_id))
-            user_msg = self.db.query_one("SELECT * FROM messages WHERE id = ?", (cur.lastrowid,))
+            user_row = self.db.query_one("SELECT * FROM messages WHERE id = ?", (cur.lastrowid,))
+        assert user_row is not None
+        user_msg = _msg_view(user_row)
         need_title = ctx["work"]["title"].strip() in _UNTITLED
-        prompt = prompts.discussion_prompt(ctx["work"]["materials"], ctx["messages"], clean, storyboard=ctx["storyboard"], need_title=need_title)
+        prompt = prompts.discussion_prompt(
+            ctx["work"]["materials"], ctx["messages"], clean,
+            storyboard=ctx["storyboard"], need_title=need_title, attached_page=attached_page,
+        )
         tid = task_id or new_id()
 
         def on_event(ev: dict[str, Any]) -> None:
@@ -148,10 +242,17 @@ class ChatService:
 
         req = ExecutionRequest(
             task_id=tid, operation="discussion", prompt=prompt, instructions=self._instructions(ctx),
-            work_dir=self._work_tmp_dir(work_id), model=ctx["settings"]["model"] or None,
+            work_dir=self._work_tmp_dir(work_id), images=(img_path,) if img_path else (),
+            model=ctx["settings"]["model"] or None,
             stage_policy=policy_for("discussion"), limits=limits_for("discussion"),
         )
-        reply_text, extracted = prompts.extract_stream_title(self.backend.start(req, on_event).text)
+        raw_reply = self.backend.start(req, on_event).text
+        reply_no_action, extracted_action = prompts.extract_stream_action(raw_reply)
+        reply_text, extracted = prompts.extract_stream_title(reply_no_action)
+        assistant_meta_json = (
+            json.dumps({"action": {**attached_meta, **extracted_action}}, ensure_ascii=False)
+            if attached_meta and extracted_action else ""
+        )
         reply_ts, title_changed, final_title = now_iso(), False, ctx["work"]["title"]
         with self.db.transaction():
             if need_title and extracted:
@@ -159,8 +260,13 @@ class ChatService:
                 self.db.execute("UPDATE works SET title = ?, updated_at = ? WHERE id = ?", (final_title, reply_ts, work_id))
             else:
                 self.db.execute("UPDATE works SET updated_at = ? WHERE id = ?", (reply_ts, work_id))
-            cur = self.db.execute("INSERT INTO messages(work_id, role, content, created_at) VALUES(?, 'assistant', ?, ?)", (work_id, reply_text, reply_ts))
-            assistant_msg = self.db.query_one("SELECT * FROM messages WHERE id = ?", (cur.lastrowid,))
+            cur = self.db.execute(
+                "INSERT INTO messages(work_id, role, content, created_at, meta_json) VALUES(?, 'assistant', ?, ?, ?)",
+                (work_id, reply_text, reply_ts, assistant_meta_json),
+            )
+            assistant_row = self.db.query_one("SELECT * FROM messages WHERE id = ?", (cur.lastrowid,))
+        assert assistant_row is not None
+        assistant_msg = _msg_view(assistant_row)
         self._emit("chat.done", {"work_id": work_id, "task_id": tid, "message": assistant_msg, "title": final_title})
         if title_changed:
             self._emit("library.updated", {"work_id": work_id, "title": final_title})
