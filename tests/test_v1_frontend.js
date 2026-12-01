@@ -1926,3 +1926,442 @@ test('app.js + chat.js runtime integration ignores stale in-flight GET /api/libr
     Object.assign(globalThis, prev);
   }
 });
+
+test('api.js loadAuthImage assigns cached img.src synchronously, refreshes LRU order, and preserves race protection', async () => {
+  const prevFetch = globalThis.fetch;
+  const prevCreate = URL.createObjectURL;
+  const prevRevoke = URL.revokeObjectURL;
+  let fetchCount = 0;
+  const slowGate = deferred();
+  const revoked = [];
+
+  globalThis.fetch = async (url) => {
+    fetchCount += 1;
+    if (url === '/api/img/slow') await slowGate.promise;
+    return { ok: true, status: 200, blob: async () => ({ url }) };
+  };
+  URL.createObjectURL = (blob) => `blob:${blob.url}`;
+  URL.revokeObjectURL = (u) => { revoked.push(u); };
+
+  try {
+    const { loadAuthImage, revokeImageCache } = await import(buildModuleDataUrl('api.js', new Map(), `img-${Date.now()}`));
+
+    // 1. Cold load is async; warm hit sets img.src synchronously before awaiting promise
+    const img1 = { dataset: {}, src: '' };
+    const p1 = loadAuthImage(img1, '/api/img/0');
+    assert.equal(img1.src, '');
+    assert.equal(await p1, 'blob:/api/img/0');
+    assert.equal(img1.src, 'blob:/api/img/0');
+    assert.equal(fetchCount, 1);
+
+    const img2 = { dataset: {}, src: '' };
+    const p2 = loadAuthImage(img2, '/api/img/0');
+    assert.equal(img2.src, 'blob:/api/img/0', 'cache hit must assign img.src synchronously');
+    assert.equal(img2.dataset.authSrc, '/api/img/0');
+    assert.equal(await p2, 'blob:/api/img/0');
+    assert.equal(fetchCount, 1, 'cache hit must not re-fetch');
+
+    // 2. Race protection: in-flight slow request superseded by synchronous cache hit must not overwrite img.src
+    const img3 = { dataset: {}, src: '' };
+    const pSlow = loadAuthImage(img3, '/api/img/slow');
+    const pCached = loadAuthImage(img3, '/api/img/0');
+    assert.equal(img3.src, 'blob:/api/img/0');
+    assert.equal(await pCached, 'blob:/api/img/0');
+    slowGate.resolve();
+    await pSlow;
+    assert.equal(img3.src, 'blob:/api/img/0', 'stale async response must not overwrite synchronous cache hit');
+
+    // 3. LRU refresh on synchronous hit: fill up to cap (60), touch /api/img/0, then add one more -> evicts /api/img/slow (or /api/img/1), NOT /api/img/0
+    for (let i = 1; i <= 58; i += 1) {
+      await loadAuthImage({ dataset: {}, src: '' }, `/api/img/${i}`);
+    }
+    const imgTouch = { dataset: {}, src: '' };
+    loadAuthImage(imgTouch, '/api/img/0');
+    assert.equal(imgTouch.src, 'blob:/api/img/0');
+    await loadAuthImage({ dataset: {}, src: '' }, '/api/img/overflow');
+    assert.ok(!revoked.includes('blob:/api/img/0'), 'touched LRU entry must not be evicted');
+    assert.equal(revoked.length, 1);
+
+    revokeImageCache();
+  } finally {
+    globalThis.fetch = prevFetch;
+    URL.createObjectURL = prevCreate;
+    URL.revokeObjectURL = prevRevoke;
+  }
+});
+
+test('gallery.js updates target card in-place on chip switch & error dismiss, preserves placeholder & scroll anchor on SSE, and resets on work switch', async () => {
+  const cardHeights = new Map();
+  let paneRemoveCount = 0;
+
+  const cardHeight = (card) => {
+    const base = cardHeights.get(card.dataset.pageKey) || 600;
+    const issueCount = findElements(card).filter((n) => n.className.split(/\s+/).includes('issue-item')).length;
+    return base + issueCount * 70;
+  };
+  const paneMaxScroll = () => Math.max(0, paneGallery.children.reduce((sum, c) => sum + cardHeight(c), 0) - 600);
+
+  class GalleryEl {
+    constructor(nodeType, tagOrText) {
+      this.nodeType = nodeType;
+      this.tag = nodeType === 1 ? tagOrText.toLowerCase() : null;
+      this.data = nodeType === 3 ? String(tagOrText) : null;
+      this.className = '';
+      this.dataset = {};
+      this.attrs = {};
+      this.childNodes = [];
+      this.parentNode = null;
+      this.listeners = {};
+      this.value = '';
+      this.checked = false;
+      this.disabled = false;
+      this.hidden = false;
+      this.open = false;
+      this._src = '';
+      this.naturalWidth = 0;
+      this.naturalHeight = 0;
+      this._scrollTop = 0;
+    }
+    get scrollTop() { return this._scrollTop; }
+    set scrollTop(v) {
+      const n = Math.max(0, Number(v) || 0);
+      this._scrollTop = this === paneGallery ? Math.min(n, paneMaxScroll()) : n;
+    }
+    get src() { return this._src; }
+    set src(v) {
+      this._src = String(v || '');
+      if (this._src.startsWith('blob:')) { this.naturalWidth = 640; this.naturalHeight = 860; }
+    }
+    get children() { return this.childNodes.filter((c) => c.nodeType === 1); }
+    get firstChild() { return this.childNodes[0] || null; }
+    append(...nodes) {
+      for (const raw of nodes) {
+        const n = typeof raw === 'string' ? new GalleryEl(3, raw) : raw;
+        this.appendChild(n);
+      }
+    }
+    appendChild(child) {
+      if (child.parentNode) child.parentNode.removeChild(child);
+      child.parentNode = this;
+      this.childNodes.push(child);
+      return child;
+    }
+    removeChild(child) {
+      if (this === paneGallery) paneRemoveCount += 1;
+      const idx = this.childNodes.indexOf(child);
+      if (idx !== -1) { this.childNodes.splice(idx, 1); child.parentNode = null; }
+      if (this === paneGallery && this.childNodes.length === 0) this._scrollTop = 0; // mimic browser collapse on clear()
+      return child;
+    }
+    replaceWith(newNode) {
+      if (!this.parentNode) return;
+      const idx = this.parentNode.childNodes.indexOf(this);
+      if (idx === -1) return;
+      const parent = this.parentNode;
+      newNode.parentNode = parent;
+      parent.childNodes[idx] = newNode;
+      this.parentNode = null;
+      if (parent === paneGallery) parent.scrollTop = parent._scrollTop; // mimic browser maxScroll clamping on height shrink
+    }
+    querySelector(sel) {
+      const cls = sel.startsWith('.') ? sel.slice(1) : (sel.includes('.') ? sel.split('.')[1] : '');
+      if (!cls) return null;
+      for (const c of this.childNodes) {
+        if (c.nodeType !== 1) continue;
+        if (c.className.split(/\s+/).includes(cls)) return c;
+        const found = c.querySelector(sel);
+        if (found) return found;
+      }
+      return null;
+    }
+    getBoundingClientRect() {
+      if (this === paneGallery) return { top: 100, bottom: 700, height: 600 };
+      if (this.parentNode === paneGallery && this.dataset.pageKey) {
+        let y = 100 - paneGallery.scrollTop;
+        for (const sibling of paneGallery.children) {
+          const h = cardHeight(sibling);
+          if (sibling === this) return { top: y, bottom: y + h, height: h };
+          y += h;
+        }
+      }
+      return { top: 0, bottom: 0, height: 0 };
+    }
+    setAttribute(k, v) { this.attrs[k] = String(v); }
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+    addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
+    async trigger(type, ev = {}) {
+      for (const fn of this.listeners[type] || []) await fn({ target: this, ...ev });
+    }
+    get textContent() {
+      return this.nodeType === 3 ? this.data : this.childNodes.map((c) => c.textContent).join('');
+    }
+    set textContent(v) {
+      this.childNodes = v === '' ? [] : [new GalleryEl(3, String(v))];
+    }
+  }
+
+  const paneGallery = new GalleryEl(1, 'div');
+  const prevDoc = globalThis.document;
+  const prevFetch = globalThis.fetch;
+  const prevCreate = URL.createObjectURL;
+  const prevRevoke = URL.revokeObjectURL;
+  const c6v2Gate = deferred();
+  const w2Gate = deferred();
+
+  globalThis.document = {
+    getElementById: (id) => (id === 'paneGallery' ? paneGallery : null),
+    createElement: (tag) => new GalleryEl(1, tag),
+    createTextNode: (text) => new GalleryEl(3, text),
+  };
+  globalThis.fetch = async (url) => {
+    if (url.includes('/candidates/c6-2/image')) await c6v2Gate.promise;
+    if (url.includes('/candidates/w2-c1/image')) await w2Gate.promise;
+    return { ok: true, status: 200, headers: { get: () => 'image/png' }, blob: async () => ({ url }) };
+  };
+  URL.createObjectURL = (blob) => `blob:${blob.url}`;
+  URL.revokeObjectURL = () => {};
+
+  const fiveIssues = Array.from({ length: 5 }, (_, i) => ({
+    id: `iss-p6-${i + 1}`, kind: 'difference', severity: 'major',
+    location: `第 ${i + 1} 格 · 对白 1`, observed: `误读${i + 1}`, expected: `原稿${i + 1}`,
+  }));
+  const makePage = (idx, extraCands = [], baseIssues = []) => {
+    const pk = `p${idx}`;
+    const base = { id: `c${idx}-1`, text_check: { decision: baseIssues.length ? 'differ' : 'pass', summary: baseIssues.length ? `${baseIssues.length}处差异` : '一致', issues: baseIssues }, review: null };
+    return { page_key: pk, display_mark: `${idx}/6`, role: 'main', image_attempts: 1 + extraCands.length, adopted_candidate_id: base.id, candidates: [...extraCands, base] };
+  };
+  const w1Detail = {
+    work: { id: 'w1', project_id: null },
+    active_job: null,
+    pages: [
+      makePage(1), makePage(2), makePage(3), makePage(4), makePage(5),
+      makePage(6, [{ id: 'c6-2', text_check: { decision: 'pass', summary: '一致', issues: [] }, review: null }], fiveIssues),
+    ],
+  };
+  const w2Detail = {
+    work: { id: 'w2', project_id: null },
+    active_job: null,
+    pages: [{ page_key: 'p1', display_mark: '1/1', role: 'main', image_attempts: 1, adopted_candidate_id: 'w2-c1', candidates: [{ id: 'w2-c1', text_check: null, review: null }] }],
+  };
+
+  try {
+    const { createGallery } = await import(buildModuleDataUrl('gallery.js', new Map(), `gal-${Date.now()}`));
+    const gallery = createGallery({ onNotify: () => {}, onRefreshWork: async () => {}, onOpenLightbox: () => {} });
+
+    gallery.render(w1Detail);
+    await new Promise((r) => setTimeout(r, 10));
+
+    // Scroll to the very bottom of p6 (c6-1 has 5 issues -> height 950px, maxScroll = 3350)
+    paneGallery.scrollTop = 3350;
+    assert.equal(paneGallery.scrollTop, 3350);
+    const beforeCards = [...paneGallery.children];
+    assert.equal(beforeCards.length, 6);
+    assert.equal(cardHeight(beforeCards[5]), 950);
+    assert.equal(beforeCards[5].querySelector('.gallery-img').src, 'blob:/api/works/w1/candidates/c6-1/image');
+    paneRemoveCount = 0;
+
+    // 1. Click uncached "版本 2" (0 issues -> p6 shrinks 950px -> 600px, maxScroll shrinks 3350 -> 3000):
+    //    only p6 replaced in-place, scrollTop clamps cleanly to new maxScroll (3000, NOT 0), old blob placeholder kept until async load finishes
+    const v2Btn = findElements(beforeCards[5], 'button').find((b) => b.textContent === '版本 2');
+    assert.ok(v2Btn);
+    await v2Btn.trigger('click');
+
+    assert.equal(paneRemoveCount, 0, 'switching candidate chip must not clear paneGallery');
+    for (let i = 0; i < 5; i += 1) {
+      assert.strictEqual(paneGallery.children[i], beforeCards[i], `p${i + 1} card must not be rebuilt`);
+    }
+    const afterP6 = paneGallery.children[5];
+    assert.notStrictEqual(afterP6, beforeCards[5], 'target p6 card should be replaced in-place');
+    assert.equal(cardHeight(afterP6), 600);
+    assert.equal(paneGallery.scrollTop, 3000, 'shrinking bottom card must clamp cleanly to new maxScroll without jumping to 0');
+    assert.equal(afterP6.getBoundingClientRect().top, 100);
+    assert.equal(afterP6.getBoundingClientRect().bottom, 700);
+    const p6Img = afterP6.querySelector('.gallery-img');
+    assert.equal(p6Img.src, 'blob:/api/works/w1/candidates/c6-1/image', 'uncached candidate must keep previous src placeholder');
+    assert.equal(p6Img.getAttribute('width'), '640');
+    assert.equal(p6Img.getAttribute('height'), '860');
+
+    // Finish async fetch for c6-2 -> img.src swaps seamlessly to c6-2
+    c6v2Gate.resolve();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(p6Img.src, 'blob:/api/works/w1/candidates/c6-2/image');
+
+    // 2. Click cached "版本 1（已采用）" (0 -> 5 issues, p6 grows 600px -> 950px) -> synchronously swaps to c6-1 & keeps p6 top anchored at 100
+    const cardsBeforeBack = [...paneGallery.children];
+    const v1Btn = findElements(afterP6, 'button').find((b) => b.textContent === '版本 1（已采用）');
+    await v1Btn.trigger('click');
+    assert.equal(paneRemoveCount, 0);
+    for (let i = 0; i < 5; i += 1) assert.strictEqual(paneGallery.children[i], cardsBeforeBack[i]);
+    assert.equal(paneGallery.children[5].querySelector('.gallery-img').src, 'blob:/api/works/w1/candidates/c6-1/image', 'cached candidate must set img.src synchronously');
+    assert.equal(cardHeight(paneGallery.children[5]), 950);
+    assert.equal(paneGallery.scrollTop, 3000);
+    assert.equal(paneGallery.children[5].getBoundingClientRect().top, 100);
+
+    // 2b. Non-clamped target height change (scrollTop = 2900 < new maxScroll 3000): p6 top stays pinned with 0px shift on both shrink & grow
+    paneGallery.scrollTop = 2900;
+    assert.equal(paneGallery.children[5].getBoundingClientRect().top, 200);
+    await findElements(paneGallery.children[5], 'button').find((b) => b.textContent === '版本 2').trigger('click');
+    assert.equal(paneGallery.scrollTop, 2900);
+    assert.equal(paneGallery.children[5].getBoundingClientRect().top, 200);
+    await findElements(paneGallery.children[5], 'button').find((b) => b.textContent === '版本 1（已采用）').trigger('click');
+    assert.equal(paneGallery.scrollTop, 2900);
+    assert.equal(paneGallery.children[5].getBoundingClientRect().top, 200);
+    paneGallery.scrollTop = 3000;
+
+    // 3. Dismiss inline page error on p6 -> replaces only p6 in-place and preserves scrollTop
+    gallery.onJobFinished({
+      work_id: 'w1',
+      job: { id: 'j-err', kind: 'revise', status: 'failed', error: '临时错误。', snapshot: { page_keys: ['p6'], source_candidate_id: 'c6-1' } },
+    });
+    assert.equal(paneRemoveCount, 0);
+    assert.equal(paneGallery.scrollTop, 3000);
+    const cardsBeforeClose = [...paneGallery.children];
+    const closeBtn = findElements(cardsBeforeClose[5], 'button').find((b) => b.textContent === '关闭');
+    assert.ok(closeBtn);
+    await closeBtn.trigger('click');
+    assert.equal(paneRemoveCount, 0);
+    for (let i = 0; i < 5; i += 1) assert.strictEqual(paneGallery.children[i], cardsBeforeClose[i]);
+    assert.equal(paneGallery.scrollTop, 3000);
+
+    // 4. SSE refresh on same workId where an earlier page (p2) grows by +150px -> in-place update + scroll anchor compensates to keep p6 pinned!
+    cardHeights.set('p2', 600);
+    const p6TopBeforeSse = paneGallery.children[5].getBoundingClientRect().top;
+    const origReplaceWith = GalleryEl.prototype.replaceWith;
+    GalleryEl.prototype.replaceWith = function wrappedReplace(node) {
+      if (this.dataset.pageKey === 'p2') cardHeights.set('p2', 750);
+      return origReplaceWith.call(this, node);
+    };
+    try {
+      gallery.render(w1Detail);
+    } finally {
+      GalleryEl.prototype.replaceWith = origReplaceWith;
+    }
+    assert.equal(paneRemoveCount, 0, 'same page_key list SSE refresh must update cards in-place without clear()');
+    assert.equal(paneGallery.scrollTop, 3150, 'scrollTop must compensate +150px so visible p6 stays anchored');
+    assert.equal(paneGallery.children[5].getBoundingClientRect().top, p6TopBeforeSse);
+
+    // 5. Same workId with changed page list (p7 added) -> falls back to clear() + rebuild, still restores anchor!
+    const w1WithP7 = { ...w1Detail, pages: [...w1Detail.pages, makePage(7)] };
+    gallery.render(w1WithP7);
+    assert.equal(paneGallery.children.length, 7);
+    assert.equal(paneGallery.scrollTop, 3150, 'same-work structural change must still restore scroll anchor');
+
+    // 6. Switch to a different work -> clears DOM, resets scrollTop to 0, and does NOT reuse w1 image placeholder!
+    gallery.render(w2Detail);
+    assert.equal(paneGallery.scrollTop, 0, 'switching work must reset scrollTop to 0');
+    assert.equal(paneGallery.children[0].querySelector('.gallery-img').src, '', 'different work must not reuse old work placeholder src');
+    w2Gate.resolve();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(paneGallery.children[0].querySelector('.gallery-img').src, 'blob:/api/works/w2/candidates/w2-c1/image');
+
+    // 7. Graceful degradation without getBoundingClientRect: preserves scrollTop on same-work refresh and resets on work switch
+    paneGallery.getBoundingClientRect = undefined;
+    gallery.render(w1Detail);
+    paneGallery.scrollTop = 1800;
+    gallery.render(w1Detail);
+    assert.equal(paneGallery.scrollTop, 1800, 'without getBoundingClientRect, same-work render must keep scrollTop');
+    gallery.render(w2Detail);
+    assert.equal(paneGallery.scrollTop, 0, 'without getBoundingClientRect, work switch must reset scrollTop to 0');
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.fetch = prevFetch;
+    URL.createObjectURL = prevCreate;
+    URL.revokeObjectURL = prevRevoke;
+  }
+});
+
+test('storyboard.js preserves scrollTop across edits and same-work refreshes and resets on work switch', async () => {
+  class SbEl {
+    constructor(nodeType, tagOrText) {
+      this.nodeType = nodeType;
+      this.tag = nodeType === 1 ? tagOrText.toLowerCase() : null;
+      this.data = nodeType === 3 ? String(tagOrText) : null;
+      this.className = '';
+      this.dataset = {};
+      this.attrs = {};
+      this.childNodes = [];
+      this.listeners = {};
+      this.value = '';
+      this.disabled = false;
+      this.hidden = false;
+      this.scrollTop = 0;
+    }
+    get firstChild() { return this.childNodes[0] || null; }
+    append(...nodes) {
+      for (const n of nodes) this.childNodes.push(typeof n === 'string' ? new SbEl(3, n) : n);
+    }
+    appendChild(child) { this.childNodes.push(child); return child; }
+    removeChild(child) {
+      const idx = this.childNodes.indexOf(child);
+      if (idx !== -1) this.childNodes.splice(idx, 1);
+      if (this === paneStoryboard && this.childNodes.length === 0) this.scrollTop = 0;
+      return child;
+    }
+    querySelector() { return null; }
+    setAttribute(k, v) { this.attrs[k] = String(v); }
+    addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
+    async trigger(type, ev = {}) {
+      for (const fn of this.listeners[type] || []) await fn({ target: this, ...ev });
+    }
+    get textContent() {
+      return this.nodeType === 3 ? this.data : this.childNodes.map((c) => c.textContent).join('');
+    }
+    set textContent(v) {
+      this.childNodes = v === '' ? [] : [new SbEl(3, String(v))];
+    }
+  }
+
+  const paneStoryboard = new SbEl(1, 'div');
+  const prevDoc = globalThis.document;
+  globalThis.document = {
+    getElementById: (id) => (id === 'paneStoryboard' ? paneStoryboard : null),
+    createElement: (tag) => new SbEl(1, tag),
+    createTextNode: (text) => new SbEl(3, text),
+  };
+
+  const makeDetail = (id, title) => ({
+    work: { id, title },
+    active_job: null,
+    storyboard: {
+      revision: 1,
+      stale_pages: [],
+      spec: {
+        title, subtitle: '', footer: '', core_question: '', art_direction: '', characters: [],
+        pages: [
+          { page_key: 'p1', role: 'main', subtitle: '', page_label: '', purpose: '第一页', panels: [{ scene: '场景1', shot_focus: '', dialogue: [{ speaker: '甲', text: '一' }], screen_text: '', interface_label: '', diagram: {} }] },
+          { page_key: 'p2', role: 'main', subtitle: '', page_label: '', purpose: '第二页', panels: [{ scene: '场景2', shot_focus: '', dialogue: [{ speaker: '乙', text: '二' }], screen_text: '', interface_label: '', diagram: {} }] },
+        ],
+      },
+    },
+  });
+
+  try {
+    const { createStoryboard } = await import(buildModuleDataUrl('storyboard.js', new Map(), `sb-${Date.now()}`));
+    const sb = createStoryboard({ onNotify: () => {}, onRefreshWork: async () => {}, onSwitchTab: () => {} });
+    const w1 = makeDetail('w1', '作品一');
+    const w2 = makeDetail('w2', '作品二');
+
+    sb.render(w1);
+    paneStoryboard.scrollTop = 920;
+
+    // Add & delete dialogue on page 2 -> drawUI() must preserve scrollTop
+    const addDlgBtns = findElements(paneStoryboard, 'button').filter((b) => b.textContent === '+ 添加对白');
+    assert.equal(addDlgBtns.length, 2);
+    await addDlgBtns[1].trigger('click');
+    assert.equal(paneStoryboard.scrollTop, 920, 'adding dialogue must preserve storyboard scrollTop');
+    const delDlgBtns = findElements(paneStoryboard, 'button').filter((b) => b.textContent === '删');
+    assert.equal(delDlgBtns.length, 3);
+    await delDlgBtns[2].trigger('click');
+    assert.equal(paneStoryboard.scrollTop, 920, 'deleting dialogue must preserve storyboard scrollTop');
+
+    // Same-work forced refresh -> must preserve scrollTop
+    sb.render(w1, { force: true });
+    assert.equal(paneStoryboard.scrollTop, 920, 'same-work render must preserve storyboard scrollTop');
+
+    // Switch to another work -> must reset scrollTop to 0
+    sb.render(w2);
+    assert.equal(paneStoryboard.scrollTop, 0, 'switching work must reset storyboard scrollTop to 0');
+  } finally {
+    globalThis.document = prevDoc;
+  }
+});

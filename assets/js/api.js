@@ -110,13 +110,17 @@ export async function downloadFile(path, fallbackName = 'download') {
   setTimeout(() => URL.revokeObjectURL(url), 4000);
 }
 
+function touchImageCache(path) {
+  if (!imageCache.has(path)) return null;
+  const url = imageCache.get(path);
+  imageCache.delete(path);
+  imageCache.set(path, url);
+  return url;
+}
+
 async function fetchBlobUrl(path) {
-  if (imageCache.has(path)) {
-    const url = imageCache.get(path);
-    imageCache.delete(path);
-    imageCache.set(path, url);
-    return url;
-  }
+  const cached = touchImageCache(path);
+  if (cached !== null) return cached;
   if (imagePending.has(path)) return imagePending.get(path);
   const p = (async () => {
     const res = await fetch(path, { headers: authHeaders() });
@@ -137,6 +141,11 @@ async function fetchBlobUrl(path) {
 export function loadAuthImage(imgEl, path) {
   if (!imgEl || !path) return Promise.resolve('');
   imgEl.dataset.authSrc = path;
+  const cached = touchImageCache(path);
+  if (cached !== null) {
+    imgEl.src = cached;
+    return Promise.resolve(cached);
+  }
   return fetchBlobUrl(path).then((u) => { if (imgEl.dataset.authSrc === path) imgEl.src = u; return u; }).catch(() => '');
 }
 

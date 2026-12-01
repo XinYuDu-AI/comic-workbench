@@ -198,14 +198,16 @@ export function createStoryboard(cb) {
     );
   }
 
-  function drawUI() {
+  function drawUI(resetScroll = false) {
+    const savedTop = !resetScroll && typeof root.scrollTop === 'number' ? root.scrollTop : 0;
     clear(root);
-    if (!workId) { root.append(el('div', { className: 'card-empty', text: '请先选择或新建一篇作品。' })); return; }
+    if (!workId) { root.append(el('div', { className: 'card-empty', text: '请先选择或新建一篇作品。' })); root.scrollTop = 0; return; }
     if (!draftSpec) {
       root.append(el('div', { className: 'card-empty' },
         el('p', { text: '当前还没有分镜与文案。可在左侧点击「生成分镜」，或手动创建空白分镜开始编辑。' }),
-        el('button', { type: 'button', className: 'primary', text: '+ 手动新建分镜', onClick: () => { draftSpec = blankSpec(workTitle); dirty = true; drawUI(); } }),
+        el('button', { type: 'button', className: 'primary', text: '+ 手动新建分镜', onClick: () => { draftSpec = blankSpec(workTitle); dirty = true; drawUI(true); } }),
       ));
+      root.scrollTop = 0;
       return;
     }
     const marks = computeMarks(draftSpec.pages);
@@ -267,6 +269,7 @@ export function createStoryboard(cb) {
         },
       }));
     }
+    root.scrollTop = resetScroll ? 0 : savedTop;
   }
 
   function render(detail, opts = {}) {
@@ -287,7 +290,7 @@ export function createStoryboard(cb) {
     serverSpec = sb?.spec ? clone(sb.spec) : null;
     draftSpec = sb?.spec ? clone(sb.spec) : null;
     dirty = false;
-    drawUI();
+    drawUI(switched);
   }
 
   return { render, isDirty: () => dirty, resetDirty: () => { dirty = false; } };

@@ -498,6 +498,160 @@ test('desktop empty-state recovers cleanly from create-work and send-message fai
   });
 });
 
+test('desktop multi-page gallery preserves scroll anchor on candidate switch, adopt, and SSE refresh, and resets on work switch', async ({ page }) => {
+  test.skip(!writable, 'Only mutate isolated fixture library');
+  const createdRes = await page.request.post(`${session.base}/api/works`, { headers, data: { title: '多页滚动锚点回归', project_id: null } });
+  expect(createdRes.ok()).toBeTruthy();
+  const createdWork = await createdRes.json();
+  const workId = createdWork.id;
+
+  const waitWorkIdle = async (predicate) => {
+    let detail = null;
+    await expect.poll(async () => {
+      detail = await apiGet(page.request, `/api/works/${encodeURIComponent(workId)}`);
+      return !detail.active_job && predicate(detail);
+    }, { timeout: 20000 }).toBeTruthy();
+    return detail;
+  };
+
+  try {
+    const makePanel = (scene, text) => ({ scene, shot_focus: '中景', dialogue: [{ speaker: '馆长', text }], interface_label: '索引柜', screen_text: 'O(log N)', diagram: {} });
+    const spec = {
+      title: '多页滚动锚点回归',
+      subtitle: '多页画稿滚动稳定性测试',
+      footer: '知识漫画工坊',
+      core_question: '切换候选版本时为什么不能跳回顶部？',
+      art_direction: '暖白纸面手绘线稿',
+      characters: [{ name: '馆长', appearance: '蓝色围巾的图书管理员' }],
+      pages: [
+        { page_key: 'p1', role: 'main', subtitle: '', page_label: '', purpose: '第 1 页', panels: [makePanel('书架全景', '第一页对白')] },
+        { page_key: 'p2', role: 'main', subtitle: '', page_label: '', purpose: '第 2 页', panels: [makePanel('目录抽屉', '第二页对白')] },
+        { page_key: 'p3', role: 'main', subtitle: '', page_label: '', purpose: '第 3 页', panels: [makePanel('卡片定位', '第三页对白')] },
+        { page_key: 'app1', role: 'appendix', subtitle: '一页总结', page_label: '总结附页', purpose: '回顾索引核心要点', panels: [makePanel('馆长在白板前总结两步查书流程', '先查索引再取书')] },
+      ],
+    };
+    expect((await page.request.put(`${session.base}/api/works/${encodeURIComponent(workId)}/storyboard`, { headers, data: { spec } })).ok()).toBeTruthy();
+    expect((await page.request.post(`${session.base}/api/works/${encodeURIComponent(workId)}/draw`, { headers, data: { request_id: `scroll-draw-${workId}` } })).ok()).toBeTruthy();
+    await waitWorkIdle((d) => d.pages.length === 4 && d.pages.every((p) => p.candidates.length >= 1));
+
+    expect((await page.request.post(`${session.base}/api/works/${encodeURIComponent(workId)}/pages/app1/redraw`, { headers, data: { request_id: `scroll-redraw-${workId}` } })).ok()).toBeTruthy();
+    const detail = await waitWorkIdle((d) => (d.pages.find((p) => p.page_key === 'app1')?.candidates.length || 0) >= 2);
+    const app1Page = detail.pages.find((p) => p.page_key === 'app1');
+    const v2Id = app1Page.candidates[0].id;
+    const v1Id = app1Page.candidates[1].id;
+    expect((await page.request.post(`${session.base}/api/works/${encodeURIComponent(workId)}/pages/app1/adopt`, { headers, data: { candidate_id: v1Id } })).ok()).toBeTruthy();
+
+    const errors = await openWorkbench(page);
+    await page.route(`**/api/works/${workId}/candidates/${v2Id}/image`, async (route) => {
+      await new Promise((r) => setTimeout(r, 120));
+      return route.continue();
+    });
+
+    const workBtn = page.locator(`#libraryNav button[data-work-id="${workId}"]`);
+    await expect(workBtn).toBeVisible();
+    await workBtn.click();
+    await page.getByRole('tab', { name: '画稿与审阅' }).click();
+
+    const pane = page.locator('#paneGallery');
+    const imgs = pane.locator('img.gallery-img');
+    await expect(imgs).toHaveCount(4);
+    await expect.poll(() => imgs.evaluateAll((arr) => arr.every((i) => i.complete && i.naturalWidth > 0 && i.src.startsWith('blob:')))).toBeTruthy();
+
+    const lastCard = pane.locator('article[data-page-key="app1"]');
+    const v2Btn = lastCard.getByRole('button', { name: '版本 2', exact: true });
+    await v2Btn.scrollIntoViewIfNeeded();
+
+    const measure = () => pane.evaluate((el) => {
+      const card = el.querySelector('article[data-page-key="app1"]');
+      const pr = el.getBoundingClientRect();
+      const cr = card ? card.getBoundingClientRect() : null;
+      return {
+        scrollTop: el.scrollTop,
+        maxScroll: el.scrollHeight - el.clientHeight,
+        cardVisible: Boolean(cr && cr.bottom > pr.top + 20 && cr.top < pr.bottom - 20),
+        cardOffset: cr ? cr.top - pr.top : null,
+      };
+    });
+
+    const before = await measure();
+    expect(before.maxScroll).toBeGreaterThan(1000);
+    expect(before.scrollTop).toBeGreaterThan(1000);
+    expect(before.cardVisible).toBeTruthy();
+
+    const v1Src = await lastCard.locator('img.gallery-img').evaluate((i) => i.src);
+    await page.evaluate(() => { window.__p1Card = document.querySelector('#paneGallery article[data-page-key="p1"]'); });
+
+    // 1. Switch to uncached 版本 2 on the last page -> scrollTop stays at last page during & after async load, p1 untouched
+    await v2Btn.click();
+    const duringLoad = await measure();
+    expect(duringLoad.scrollTop).toBeGreaterThan(1000);
+    expect(Math.abs(duringLoad.scrollTop - before.scrollTop)).toBeLessThan(200);
+    expect(duringLoad.cardVisible).toBeTruthy();
+    expect(await page.evaluate(() => window.__p1Card === document.querySelector('#paneGallery article[data-page-key="p1"]'))).toBeTruthy();
+
+    await expect(v2Btn).toHaveClass(/selected/);
+    await expect.poll(() => lastCard.locator('img.gallery-img').evaluate((i, oldSrc) => i.complete && i.naturalWidth > 0 && i.src.startsWith('blob:') && i.src !== oldSrc, v1Src)).toBeTruthy();
+    const afterV2 = await measure();
+    expect(afterV2.scrollTop).toBeGreaterThan(1000);
+    expect(Math.abs(afterV2.scrollTop - before.scrollTop)).toBeLessThan(200);
+    expect(afterV2.cardVisible).toBeTruthy();
+
+    // 2. Switch back to cached 版本 1（已采用）-> stays anchored and restores v1Src synchronously
+    await lastCard.getByRole('button', { name: '版本 1（已采用）' }).click();
+    await expect(lastCard.getByRole('button', { name: '版本 1（已采用）' })).toHaveClass(/selected/);
+    expect(await lastCard.locator('img.gallery-img').evaluate((i) => i.src)).toBe(v1Src);
+    const afterV1 = await measure();
+    expect(afterV1.scrollTop).toBeGreaterThan(1000);
+    expect(Math.abs(afterV1.scrollTop - before.scrollTop)).toBeLessThan(200);
+    expect(afterV1.cardVisible).toBeTruthy();
+    expect(await page.evaluate(() => window.__p1Card === document.querySelector('#paneGallery article[data-page-key="p1"]'))).toBeTruthy();
+
+    // 3. Switch to 版本 2 and click 设为采用 -> stays anchored across runAction + SSE refresh
+    await v2Btn.click();
+    const adoptBtn = lastCard.getByRole('button', { name: '设为采用' });
+    await expect(adoptBtn).toBeEnabled();
+    await adoptBtn.scrollIntoViewIfNeeded();
+    const beforeAdopt = await measure();
+    expect(beforeAdopt.scrollTop).toBeGreaterThan(1000);
+    expect(beforeAdopt.cardVisible).toBeTruthy();
+    await adoptBtn.click();
+    await expect(lastCard.getByRole('button', { name: '已采用', exact: true })).toBeDisabled();
+    await expect(lastCard.getByRole('button', { name: '版本 2（已采用）' })).toHaveClass(/selected/);
+    await page.waitForTimeout(300);
+    const afterAdopt = await measure();
+    expect(afterAdopt.scrollTop).toBeGreaterThan(1000);
+    expect(Math.abs(afterAdopt.scrollTop - beforeAdopt.scrollTop)).toBeLessThan(200);
+    expect(afterAdopt.cardVisible).toBeTruthy();
+
+    // 4. Trigger background SSE refresh via 核对文字 -> stays anchored on last page after job finishes & refreshes
+    const checkBtn = lastCard.getByRole('button', { name: '核对文字' });
+    await checkBtn.scrollIntoViewIfNeeded();
+    const beforeCheck = await measure();
+    expect(beforeCheck.scrollTop).toBeGreaterThan(1000);
+    expect(beforeCheck.cardVisible).toBeTruthy();
+    await Promise.all([
+      page.waitForResponse((r) => r.url().includes('/check') && r.request().method() === 'POST' && r.ok()),
+      checkBtn.click(),
+    ]);
+    await waitWorkIdle(() => true);
+    await expect(checkBtn).toBeEnabled({ timeout: 20000 });
+    await page.waitForTimeout(300);
+    const afterCheck = await measure();
+    expect(afterCheck.scrollTop).toBeGreaterThan(1000);
+    expect(Math.abs(afterCheck.scrollTop - beforeCheck.scrollTop)).toBeLessThan(200);
+    expect(afterCheck.cardVisible).toBeTruthy();
+
+    // 5. Switch to another work -> resets scrollTop back to 0
+    await selectFixtureWork(page);
+    await expect(pane.locator('article')).toHaveCount(2);
+    await expect.poll(() => pane.evaluate((el) => el.scrollTop)).toBe(0);
+    expect(errors).toEqual([]);
+  } finally {
+    await page.request.delete(`${session.base}/api/works/${encodeURIComponent(workId)}`, { headers });
+    await page.request.post(`${session.base}/api/trash/empty`, { headers, data: { kind: 'work', id: workId } });
+  }
+});
+
 test('exit button cleanly shuts down isolated server', async ({ page }) => {
   test.skip(!writable, 'Only shut down isolated fixture server');
   const errors = await openWorkbench(page);
