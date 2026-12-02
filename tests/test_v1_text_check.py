@@ -1088,6 +1088,8 @@ class PromptsAndSchemaTests(unittest.TestCase):
             self.assertIn('接口错插掌托前缘', mapping['meaning'])
             self.assertIn('未附参考图时仅对照分镜角色与场景设定', mapping['reference'])
             self.assertIn('uncertain', mapping['reference'])
+        for dim in ('meaning', 'reference', 'composition', 'intent'):
+            self.assertEqual(prompts._REVIEW_DIMENSIONS[dim], text_check.REVIEW_CRITERIA[dim])
 
         # Vision-assisted revision_refine_prompt & REVISION_REFINE_SCHEMA
         valid_refine = {
@@ -1118,6 +1120,78 @@ class PromptsAndSchemaTests(unittest.TestCase):
         ref_redraw = prompts.revision_refine_prompt(spec, 'p1', [], user_note='深夜在家别背双肩包', target_mode='clean_redraw')
         self.assertIn('全新干净重画（clean_redraw，不沿用旧图）', ref_redraw)
         self.assertIn('深夜在家别背双肩包', ref_redraw)
+
+    def test_ergonomic_naturalness_character_proportions_and_review_denoise_prompts(self):
+        spec = _sample_storyboard()
+
+        # 1. storyboard_prompt: character age/proportions + ergonomic naturalness & no micro-routing
+        sb_p = prompts.storyboard_prompt('素材', [], '保持自然动作')
+        self.assertIn('characters[].appearance', sb_p)
+        self.assertIn('年龄段、体型/成年人头身比与核心外观辨识特征', sb_p)
+        self.assertIn('避免跨格或跨页人物忽大忽小或画成小孩', sb_p)
+        self.assertIn('人体自然度与顺手机位优先（做减法）', sb_p)
+        self.assertIn('严禁要求人物一边做另一动作、一边跨过机身前缘硬拗伸手去够对侧接口', sb_p)
+        self.assertIn('严禁堆砌毫米级手臂绕行路线、避让小灯或次要道具压角次序等微操', sb_p)
+
+        # 2. discussion_prompt (attached mode): ergonomic subtraction, author-first denoise, clean rewrite_and_redraw
+        attached = {
+            'page_key': 'p1', 'display_mark': '1/4', 'version_label': '版本 2',
+            'page_spec': spec['pages'][0], 'review_summary': '进度条偏差约 5%',
+        }
+        disc_att = prompts.discussion_prompt('素材', [], '第1格手臂太长穿模了', storyboard=spec, attached_page=attached)
+        self.assertIn('人体自然度优先（做减法）', disc_att)
+        self.assertIn('简化格内动作、删掉多余并发动作、换更自然的机位或把操作接口换到顺手一侧', disc_att)
+        self.assertIn('反人体工学微操硬补旧机位', disc_att)
+        self.assertIn('以作者明确诉求为主', disc_att)
+        self.assertIn('不要把下方附带的 5 维视觉复核细枝末节（如进度条 1%～10% 肉眼比例微差、次要道具压角次序、非关键握点微偏等）全盘照单全收', disc_att)
+        self.assertIn('系统更新分镜后会直接按干净的新分镜重画，不再把冗长的 positive_instruction 重复叠在分镜后面', disc_att)
+        self.assertIn('改成什么自然机位/精简掉什么动作/修改哪一格哪句文案', disc_att)
+
+        # 3. page_rewrite_prompt: subtraction & ergonomic naturalness in rewrite_rules + physical rules
+        rw_p = prompts.page_rewrite_prompt(spec, 'p1', '简化第1格手部动作')
+        self.assertIn('做减法、人体自然度优先', rw_p)
+        self.assertIn('严禁通过堆砌毫米级手臂绕行路线或装饰道具压角细则来硬补旧机位', rw_p)
+        self.assertIn('人体自然度与顺手机位优先（做减法）', rw_p)
+
+        # 4. full_page_draw_prompt, targeted_revision_prompt, revision_refine_prompt: anatomy & no micro-routing
+        draw_p = prompts.full_page_draw_prompt(spec, 'p1')
+        self.assertIn('保持自然人体比例与解剖结构', draw_p)
+        self.assertIn('正常人体头身比', draw_p)
+        self.assertIn('绝不出现断肢、断手、跨桌异常拉长手臂或怪异扭曲握持', draw_p)
+
+        rev_p = prompts.targeted_revision_prompt(spec, 'p1', [], user_note='把手势改自然')
+        self.assertIn('正常人体头身比', rev_p)
+        self.assertIn('绝不出现断肢、跨桌异常拉长手臂或怪异扭曲握持', rev_p)
+        self.assertIn('断手/异常拉长手臂', rev_p)
+
+        ref_p = prompts.revision_refine_prompt(spec, 'p1', [], user_note='手臂别扭', target_mode='revise')
+        self.assertIn('正常头身比', ref_p)
+        self.assertIn('绝不出现断肢、跨桌异常拉长手臂或怪异扭曲握持', ref_p)
+        self.assertIn('做减法、禁止微操绕路', ref_p)
+        self.assertIn('反人体工学的绕路微操', ref_p)
+        self.assertIn('改走 clean_redraw', ref_p)
+
+        # 5. visual_review_prompt & text_check.REVIEW_CRITERIA: substantive redlines vs nitpick denoise
+        vr_p = prompts.visual_review_prompt(spec, 'p1')
+        self.assertIn('【实质问题 vs 吹毛求疵判定红线】', vr_p)
+        self.assertIn('仅对实质问题判 change', vr_p)
+        self.assertIn('断手/异常拉长手臂/手指器物穿模', vr_p)
+        self.assertIn('角色年龄/头身比/核心外观明显突变', vr_p)
+        self.assertIn('明确禁止判 change（直接忽略不报）', vr_p)
+        self.assertIn('进度条填充比例 1%～10% 的肉眼微差', vr_p)
+        self.assertIn('次要装饰物的前后叠放或压角次序（如便签与杯垫谁压谁）', vr_p)
+        self.assertIn('不影响语义的非关键手部握点或角度微偏', vr_p)
+        self.assertIn('未要求精确对齐的细微背景偏移', vr_p)
+
+        for mapping in (prompts._REVIEW_DIMENSIONS, text_check.REVIEW_CRITERIA):
+            self.assertIn('断手/异常拉长手臂/手指器物穿模', mapping['meaning'])
+            self.assertIn('进度条填充比例 1%～10% 肉眼微差', mapping['meaning'])
+            self.assertIn('非关键手部握点或角度微偏', mapping['meaning'])
+            self.assertIn('严禁为此判 change', mapping['meaning'])
+            self.assertIn('角色年龄段、成年人头身比或核心外观明显突变', mapping['reference'])
+            self.assertIn('次要装饰物的前后叠放或压角次序（如便签与杯垫谁压谁）', mapping['composition'])
+            self.assertIn('未要求精确对齐的细微背景偏移判 change', mapping['composition'])
+            self.assertIn('不因吹毛求疵的细枝末节判 change', mapping['intent'])
 
     def test_attached_page_discussion_prompt_and_extract_stream_action(self):
         spec = _sample_storyboard()

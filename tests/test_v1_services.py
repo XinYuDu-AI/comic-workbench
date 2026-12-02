@@ -543,6 +543,10 @@ class TestChatAndExportServices(BaseServiceTest):
         self.assertIn("diagram、screen_text 或 interface_label", p1_prompt)
         self.assertIn('必须优先选 "rewrite_and_redraw"', p1_prompt)
         self.assertIn("避免盲读核验拿旧原稿报错", p1_prompt)
+        self.assertIn("以作者明确诉求为主", p1_prompt)
+        self.assertIn("进度条 1%～10% 肉眼比例微差", p1_prompt)
+        self.assertIn("人体自然度优先（做减法）", p1_prompt)
+        self.assertIn("系统更新分镜后会直接按干净的新分镜重画", p1_prompt)
 
         # Turn 5: normal whole-work discussion (no attachment) retains ALL history with tags + full storyboard + header hint
         chat.send_message(work["id"], "现在整体看一下两页的衔接。")
@@ -558,6 +562,9 @@ class TestChatAndExportServices(BaseServiceTest):
         # Turn 6: generate_storyboard passes meta_json through to storyboard_prompt and tags page-specific history without dropping it
         chat.generate_storyboard(work["id"], "按最新讨论更新分镜")
         sb_prompt = backend.requests[5].prompt
+        self.assertIn("characters[].appearance 必须写清角色的年龄段、体型/成年人头身比与核心外观辨识特征", sb_prompt)
+        self.assertIn("人体自然度与顺手机位优先（做减法）", sb_prompt)
+        self.assertIn("严禁堆砌毫米级手臂绕行路线、避让小灯或次要道具压角次序等微操", sb_prompt)
         self.assertIn("用户：整篇构思：用快递签收类比 TCP 三次握手。", sb_prompt)
         self.assertIn("用户[针对页面 p2（2/2）]：P2审稿吐槽：服务器回包箭头歪了。", sb_prompt)
         self.assertIn("助手[针对页面 p2（2/2）]：第2页服务器回包的箭头的确偏歪了。", sb_prompt)
@@ -632,6 +639,9 @@ class TestChatAndExportServices(BaseServiceTest):
         self.assertIn("副标题：本页仅印「二次确认」", rw_p2)
         self.assertIn("严禁把整篇主标题、整篇副标题、本页副标题或页码写入任何分格的 diagram、screen_text 或 interface_label", rw_p2)
         self.assertIn("严格保留原分镜的 subtitle 与各格既定文案，不得擅自增删或从整篇副标题/其他页面搬运文案", rw_p2)
+        self.assertIn("做减法、人体自然度优先", rw_p2)
+        self.assertIn("严禁通过堆砌毫米级手臂绕行路线或装饰道具压角细则来硬补旧机位", rw_p2)
+        self.assertIn("人体自然度与顺手机位优先（做减法）", rw_p2)
         ctx_marker = "【整篇上下文】\n"
         ctx_start = rw_p2.index(ctx_marker) + len(ctx_marker)
         ctx_obj = json.loads(rw_p2[ctx_start:rw_p2.index("\n\n", ctx_start)])
