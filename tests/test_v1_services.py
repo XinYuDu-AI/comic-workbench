@@ -19,6 +19,7 @@ PKG_ROOT = Path(__file__).resolve().parents[1]
 if str(PKG_ROOT) not in sys.path:
     sys.path.insert(0, str(PKG_ROOT))
 
+from comic_workbench import prompts
 from comic_workbench.backend import (
     ExecutionBackend,
     ExecutionError,
@@ -36,7 +37,11 @@ from comic_workbench.db import (
 )
 from comic_workbench.export import ExportService
 from comic_workbench.library import MAX_REF_BYTES, LibraryService
-from comic_workbench.models import page_manuscript_sha256, sha256_bytes
+from comic_workbench.models import (
+    effective_page_header,
+    page_manuscript_sha256,
+    sha256_bytes,
+)
 
 
 def _make_img(fmt: str = "PNG", color: tuple[int, int, int] = (30, 120, 210), size: tuple[int, int] = (24, 24)) -> bytes:
@@ -455,6 +460,269 @@ class TestChatAndExportServices(BaseServiceTest):
         self.db.safe_path(row["image_path"]).write_bytes(b"tampered")
         with self.assertRaisesRegex(ValueError, "校验失败"):
             chat.send_message(work["id"], "损坏文件", candidate_id=c_old)
+
+    def test_discussion_cross_page_isolation_scoped_context_and_tags(self) -> None:
+        work = self.library.create_work("跨页隔离作品")
+        spec = {
+            **_sample_spec(),
+            "title_display": "first_page",
+            "subtitle_display": "page_override",
+        }
+        replies = iter([
+            "好的，我们可以分两页讲清三次握手。",
+            "第2页服务器回包的箭头的确偏歪了。\n"
+            + '[[ACTION: {"recommended_mode":"revise","positive_instruction":"把第2页服务器回包箭头拉直","storyboard_rewrite_instruction":""}]]',
+            "第1页笔记本屏幕方向建议改成侧后方视角。\n"
+            + '[[ACTION: {"recommended_mode":"clean_redraw","positive_instruction":"第1页改为侧后方单面屏视角","storyboard_rewrite_instruction":""}]]',
+            "明白，本轮只改第1页这句台词，走先改分镜再重画。\n"
+            + '[[ACTION: {"recommended_mode":"rewrite_and_redraw","positive_instruction":"按更新后的台词干净重画第1页","storyboard_rewrite_instruction":"把第1格小图台词改为：先发 SYN 探个路！"}]]',
+            "整体复盘：两页节奏已经顺畅。",
+            json.dumps(spec, ensure_ascii=False),
+        ])
+
+        backend = FakeBackend(lambda _req, _ev: ExecutionResult(text=next(replies)))
+        chat = ChatService(self.db, backend, emit=self.emit)
+        chat.save_storyboard(work["id"], spec)
+
+        c_p1 = _insert_candidate(self.db, work["id"], "p1", _make_img(color=(11, 22, 33)), page_manuscript_sha256(spec, "p1"))
+        c_p2 = _insert_candidate(self.db, work["id"], "p2", _make_img(color=(44, 55, 66)), page_manuscript_sha256(spec, "p2"))
+
+        # Turn 1: general brainstorming (no attachment)
+        chat.send_message(work["id"], "整篇构思：用快递签收类比 TCP 三次握手。")
+        # Turn 2: attached review on p2 (both user attachment + assistant action saved in meta_json)
+        chat.send_message(work["id"], "P2审稿吐槽：服务器回包箭头歪了。", candidate_id=c_p2, page_key="p2")
+        # Turn 3: attached review on p1 (both user attachment + assistant action saved in meta_json)
+        chat.send_message(work["id"], "P1历史诊断：第1格笔记本有点像双屏。", candidate_id=c_p1, page_key="p1")
+        # Turn 4: new attached review on p1 -> MUST isolate p2 history & p2 panels, keep brainstorming + p1 history
+        chat.send_message(work["id"], "把第1格小图的台词改成：先发 SYN 探个路！", candidate_id=c_p1, page_key="p1")
+
+        p1_prompt = backend.requests[3].prompt
+        # Keeps general brainstorming and p1 history with explicit page tags
+        self.assertIn("用户：整篇构思：用快递签收类比 TCP 三次握手。", p1_prompt)
+        self.assertIn("助手：好的，我们可以分两页讲清三次握手。", p1_prompt)
+        self.assertIn("用户[针对页面 p1（1/2）]：P1历史诊断：第1格笔记本有点像双屏。", p1_prompt)
+        self.assertIn("助手[针对页面 p1（1/2）]：第1页笔记本屏幕方向建议改成侧后方视角。", p1_prompt)
+        # Completely excludes p2 history (both user attachment & assistant action messages)
+        self.assertNotIn("P2审稿吐槽", p1_prompt)
+        self.assertNotIn("第2页服务器回包的箭头的确偏歪了", p1_prompt)
+        self.assertNotIn("[针对页面 p2", p1_prompt)
+        # Completely excludes p2 panels/dialogue/screen_text while keeping scoped context
+        self.assertNotIn("收到，回你 SYN-ACK。", p1_prompt)
+        self.assertNotIn("SYN-ACK ack=101", p1_prompt)
+        self.assertNotIn("服务器返回确认包", p1_prompt)
+        self.assertIn("【整篇上下文与本页生效页眉】", p1_prompt)
+        self.assertNotIn("【当前分镜】", p1_prompt)
+
+        # Parse scoped context JSON and verify effective_header + pages_overview fields
+        scoped_marker = "【整篇上下文与本页生效页眉】\n"
+        scoped_start = p1_prompt.index(scoped_marker) + len(scoped_marker)
+        scoped_block = p1_prompt[scoped_start:p1_prompt.index("\n\n", scoped_start)]
+        scoped_lines = scoped_block.splitlines()
+        self.assertIn("主标题：本页应印「TCP 三次握手」", scoped_lines[0])
+        self.assertIn("副标题：本页仅印「第一次握手」", scoped_lines[0])
+        scoped_ctx = json.loads(scoped_lines[1])
+        self.assertEqual(scoped_ctx["effective_header"], effective_page_header(spec, "p1"))
+        self.assertEqual(scoped_ctx["title"], "TCP 三次握手")
+        self.assertEqual(scoped_ctx["title_display"], "first_page")
+        self.assertEqual(scoped_ctx["subtitle_display"], "page_override")
+        self.assertNotIn("subtitle", scoped_ctx)
+        self.assertEqual(
+            scoped_ctx["pages_overview"],
+            [
+                {"page_key": "p1", "role": "main", "mark": "1/2", "subtitle": "第一次握手", "purpose": "引出 SYN"},
+                {"page_key": "p2", "role": "main", "mark": "2/2", "subtitle": "二次确认", "purpose": "展示 SYN-ACK"},
+            ],
+        )
+        for ov in scoped_ctx["pages_overview"]:
+            for forbidden in ("panels", "dialogue", "screen_text", "diagram"):
+                self.assertNotIn(forbidden, ov)
+
+        # Verify hard constraints in attached discussion prompt
+        self.assertIn("严禁擅自增删或修改原稿对白、界面文字、主标题或副标题", p1_prompt)
+        self.assertIn("绝不擅自按旧习惯或整篇副标题强行“补齐”", p1_prompt)
+        self.assertIn("diagram、screen_text 或 interface_label", p1_prompt)
+        self.assertIn('必须优先选 "rewrite_and_redraw"', p1_prompt)
+        self.assertIn("避免盲读核验拿旧原稿报错", p1_prompt)
+
+        # Turn 5: normal whole-work discussion (no attachment) retains ALL history with tags + full storyboard + header hint
+        chat.send_message(work["id"], "现在整体看一下两页的衔接。")
+        plain_prompt = backend.requests[4].prompt
+        self.assertIn("【当前分镜】", plain_prompt)
+        self.assertIn("收到，回你 SYN-ACK。", plain_prompt)
+        self.assertIn("用户：整篇构思：用快递签收类比 TCP 三次握手。", plain_prompt)
+        self.assertIn("用户[针对页面 p2（2/2）]：P2审稿吐槽：服务器回包箭头歪了。", plain_prompt)
+        self.assertIn("助手[针对页面 p2（2/2）]：第2页服务器回包的箭头的确偏歪了。", plain_prompt)
+        self.assertIn("用户[针对页面 p1（1/2）]：P1历史诊断：第1格笔记本有点像双屏。", plain_prompt)
+        self.assertIn("主标题/副标题显示方式（默认仅第 1 页印主标题、每页印本页副标题）", plain_prompt)
+
+        # Turn 6: generate_storyboard passes meta_json through to storyboard_prompt and tags page-specific history without dropping it
+        chat.generate_storyboard(work["id"], "按最新讨论更新分镜")
+        sb_prompt = backend.requests[5].prompt
+        self.assertIn("用户：整篇构思：用快递签收类比 TCP 三次握手。", sb_prompt)
+        self.assertIn("用户[针对页面 p2（2/2）]：P2审稿吐槽：服务器回包箭头歪了。", sb_prompt)
+        self.assertIn("助手[针对页面 p2（2/2）]：第2页服务器回包的箭头的确偏歪了。", sb_prompt)
+        self.assertIn("用户[针对页面 p1（1/2）]：P1历史诊断：第1格笔记本有点像双屏。", sb_prompt)
+        self.assertIn("助手[针对页面 p1（1/2）]：明白，本轮只改第1页这句台词，走先改分镜再重画。", sb_prompt)
+
+    def test_format_history_tolerance_and_page_rewrite_prompt_contract(self) -> None:
+        # _format_history tolerates malformed/non-object/empty meta_json, handles meta dict & missing display_mark
+        mixed_history = [
+            {"role": "user", "content": "构思消息", "meta_json": ""},
+            {"role": "assistant", "content": "损坏JSON容错", "meta_json": "{broken-json"},
+            {"role": "user", "content": "数组JSON容错", "meta_json": "[1, 2, 3]"},
+            {"role": "assistant", "content": "数字JSON容错", "meta_json": "42"},
+            {"role": "user", "content": "空值容错", "meta": None, "meta_json": None},
+            {
+                "role": "user",
+                "content": "无页码标签消息",
+                "meta_json": json.dumps({"attachment": {"page_key": "lid-hook"}}, ensure_ascii=False),
+            },
+            {
+                "role": "assistant",
+                "content": "同页码去重标签",
+                "meta": {"action": {"page_key": "lid-hook", "display_mark": "lid-hook"}},
+            },
+            {
+                "role": "user",
+                "content": "带页码消息",
+                "meta": {
+                    "attachment": {"page_key": "lid-hook", "display_mark": "1/6"},
+                    "action": {"page_key": "other-page", "display_mark": "2/6"},
+                },
+            },
+            {
+                "role": "assistant",
+                "content": "其他页回复",
+                "meta_json": json.dumps({"action": {"page_key": "other-page", "display_mark": "2/6"}}, ensure_ascii=False),
+            },
+        ]
+
+        full_hist = prompts._format_history(mixed_history)
+        self.assertIn("用户：构思消息", full_hist)
+        self.assertIn("助手：损坏JSON容错", full_hist)
+        self.assertIn("用户：数组JSON容错", full_hist)
+        self.assertIn("助手：数字JSON容错", full_hist)
+        self.assertIn("用户：空值容错", full_hist)
+        self.assertIn("用户[针对页面 lid-hook]：无页码标签消息", full_hist)
+        self.assertIn("助手[针对页面 lid-hook]：同页码去重标签", full_hist)
+        self.assertIn("用户[针对页面 lid-hook（1/6）]：带页码消息", full_hist)
+        self.assertIn("助手[针对页面 other-page（2/6）]：其他页回复", full_hist)
+
+        scoped_hist = prompts._format_history(mixed_history, target_page_key="lid-hook")
+        self.assertIn("用户：构思消息", scoped_hist)
+        self.assertIn("助手：损坏JSON容错", scoped_hist)
+        self.assertIn("用户[针对页面 lid-hook]：无页码标签消息", scoped_hist)
+        self.assertIn("用户[针对页面 lid-hook（1/6）]：带页码消息", scoped_hist)
+        self.assertNotIn("其他页回复", scoped_hist)
+        self.assertNotIn("other-page", scoped_hist)
+
+        # discussion_prompt safely falls back when attached page_key is missing from storyboard
+        spec = {**_sample_spec(), "title_display": "first_page", "subtitle_display": "page_override"}
+        fallback_prompt = prompts.discussion_prompt(
+            "参考资料", mixed_history, "检查旧页", storyboard=spec,
+            attached_page={"page_key": "deleted-page", "display_mark": "deleted-page"},
+        )
+        self.assertIn("pages_overview", fallback_prompt)
+        self.assertNotIn("其他页回复", fallback_prompt)
+
+        # page_rewrite_prompt passes effective_header, avoids bare global subtitle, and forbids diagram/copy smuggling
+        rw_p2 = prompts.page_rewrite_prompt(spec, "p2", "调整第1格服务器视角")
+        self.assertIn("【单页改写硬性约束】", rw_p2)
+        self.assertIn("主标题：本页不印整篇主标题（严禁擅自补印）", rw_p2)
+        self.assertIn("副标题：本页仅印「二次确认」", rw_p2)
+        self.assertIn("严禁把整篇主标题、整篇副标题、本页副标题或页码写入任何分格的 diagram、screen_text 或 interface_label", rw_p2)
+        self.assertIn("严格保留原分镜的 subtitle 与各格既定文案，不得擅自增删或从整篇副标题/其他页面搬运文案", rw_p2)
+        ctx_marker = "【整篇上下文】\n"
+        ctx_start = rw_p2.index(ctx_marker) + len(ctx_marker)
+        ctx_obj = json.loads(rw_p2[ctx_start:rw_p2.index("\n\n", ctx_start)])
+        self.assertEqual(ctx_obj["effective_header"], effective_page_header(spec, "p2"))
+        self.assertEqual(ctx_obj["effective_header"]["title"], "")
+        self.assertEqual(ctx_obj["effective_header"]["subtitles"], ["二次确认"])
+        self.assertNotIn("subtitle", ctx_obj)
+        self.assertEqual(ctx_obj["global_subtitle_reference"], "为什么不是两次")
+        self.assertEqual(ctx_obj["pages_overview"][1]["subtitle"], "二次确认")
+
+    def test_no_action_and_legacy_empty_meta_assistant_isolation(self) -> None:
+        work = self.library.create_work("防无动作助手泄漏作品")
+        spec = {**_sample_spec(), "title_display": "first_page", "subtitle_display": "page_override"}
+        replies = iter([
+            # Turn 1 (p2 attached): assistant omits [[ACTION]] completely
+            "第2页目前文字准确，只是箭头略细，可以先保留观察。",
+            # Turn 2 (p2 attached): assistant outputs malformed [[ACTION]]
+            "第2页右下角气泡留白可以再放宽。\n[[ACTION: {malformed-json]]",
+            # Turn 3 (plain): normal whole-work follow-up after legacy p2 turn
+            "好的，整篇节奏保持清爽即可。",
+            # Turn 4 (p1 attached): p1 diagnostic turn
+            "第1页聚焦当前镜头即可。",
+            # Turn 5 (plain): whole-work review turn
+            "两页整体无问题。",
+            # Turn 6 (generate_storyboard): full history with tags
+            json.dumps(spec, ensure_ascii=False),
+        ])
+        backend = FakeBackend(lambda _req, _ev: ExecutionResult(text=next(replies)))
+        chat = ChatService(self.db, backend, emit=self.emit)
+        chat.save_storyboard(work["id"], spec)
+
+        c_p1 = _insert_candidate(self.db, work["id"], "p1", _make_img(color=(12, 34, 56)), page_manuscript_sha256(spec, "p1"))
+        c_p2 = _insert_candidate(self.db, work["id"], "p2", _make_img(color=(65, 43, 21)), page_manuscript_sha256(spec, "p2"))
+
+        # Turn 1: p2 attached, no [[ACTION]] -> assistant meta persists page_context (and MUST NOT include action)
+        r_no_act = chat.send_message(work["id"], "P2纯讨论：箭头是不是偏细？", candidate_id=c_p2, page_key="p2")
+        expected_p2_ctx = {
+            "page_key": "p2", "candidate_id": c_p2,
+            "version_label": "版本 1", "display_mark": "2/2",
+        }
+        self.assertEqual(r_no_act["assistant_message"]["meta"], {"page_context": expected_p2_ctx})
+        self.assertNotIn("action", r_no_act["assistant_message"]["meta"])
+
+        # Turn 2: p2 attached, malformed [[ACTION]] -> same page_context persistence, no action card
+        r_bad_act = chat.send_message(work["id"], "P2畸形动作：气泡太挤了吗？", candidate_id=c_p2, page_key="p2")
+        self.assertEqual(r_bad_act["assistant_message"]["meta"], {"page_context": expected_p2_ctx})
+        self.assertNotIn("action", r_bad_act["assistant_message"]["meta"])
+
+        # Seed legacy DB rows: p2 user with attachment followed by assistant with meta_json=""
+        ts = now_iso()
+        with self.db.transaction():
+            self.db.execute(
+                "INSERT INTO messages(work_id, role, content, created_at, meta_json) VALUES(?, 'user', ?, ?, ?)",
+                (work["id"], "P2历史旧库提问：服务端字号够大吗？", ts, json.dumps({"attachment": expected_p2_ctx}, ensure_ascii=False)),
+            )
+            self.db.execute(
+                "INSERT INTO messages(work_id, role, content, created_at, meta_json) VALUES(?, 'assistant', ?, ?, ?)",
+                (work["id"], "P2历史旧库无meta回复：服务端字号偏小，建议放大。", ts, ""),
+            )
+
+        # Turn 3: switch back to plain (unattached) user/assistant discussion -> MUST reset inheritance
+        chat.send_message(work["id"], "切回整篇讨论：全篇保持蓝白清爽色调。")
+
+        # Turn 4: p1 attached diagnostic -> MUST filter all three p2 assistant replies & keep subsequent plain turn untagged
+        chat.send_message(work["id"], "检查第1页构图。", candidate_id=c_p1, page_key="p1")
+        p1_prompt = backend.requests[3].prompt
+        for leaked in (
+            "P2纯讨论",
+            "第2页目前文字准确，只是箭头略细",
+            "P2畸形动作",
+            "第2页右下角气泡留白可以再放宽",
+            "P2历史旧库提问",
+            "P2历史旧库无meta回复",
+            "[针对页面 p2",
+        ):
+            self.assertNotIn(leaked, p1_prompt)
+        self.assertIn("用户：切回整篇讨论：全篇保持蓝白清爽色调。", p1_prompt)
+        self.assertIn("助手：好的，整篇节奏保持清爽即可。", p1_prompt)
+
+        # Turn 5 & Turn 6: plain discussion & generate_storyboard keep all p2 replies tagged [针对页面 p2（2/2）]
+        # while keeping the switched-back plain turn untagged
+        chat.send_message(work["id"], "总结一下目前全篇修改点。")
+        chat.generate_storyboard(work["id"], "按最新意见更新分镜")
+        for full_prompt in (backend.requests[4].prompt, backend.requests[5].prompt):
+            self.assertIn("助手[针对页面 p2（2/2）]：第2页目前文字准确，只是箭头略细，可以先保留观察。", full_prompt)
+            self.assertIn("助手[针对页面 p2（2/2）]：第2页右下角气泡留白可以再放宽。", full_prompt)
+            self.assertIn("助手[针对页面 p2（2/2）]：P2历史旧库无meta回复：服务端字号偏小，建议放大。", full_prompt)
+            self.assertIn("用户：切回整篇讨论：全篇保持蓝白清爽色调。", full_prompt)
+            self.assertIn("助手：好的，整篇节奏保持清爽即可。", full_prompt)
+            self.assertNotIn("用户[针对页面 p2（2/2）]：切回整篇讨论", full_prompt)
+            self.assertNotIn("助手[针对页面 p2（2/2）]：好的，整篇节奏保持清爽即可。", full_prompt)
 
     def test_storyboard_generate_stale_tracking_and_page_rewrite(self) -> None:
         proj = self.library.create_project("技术漫画", settings={"default_appendix": True})

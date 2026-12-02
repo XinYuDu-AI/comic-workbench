@@ -108,11 +108,57 @@ def _find_page(storyboard: dict[str, Any], page_key: str) -> dict[str, Any]:
     raise ValueError(f'分镜中找不到页面「{page_key}」。')
 
 
-def _format_history(history: list[dict[str, Any]]) -> str:
-    return '\n'.join(
-        f'{"用户" if i.get("role") == "user" else "助手"}：{c}'
-        for i in (history or []) if isinstance(i, dict) and (c := str(i.get('content') or i.get('text') or '').strip())
-    )
+def _message_page_info(item: dict[str, Any]) -> tuple[str, str]:
+    meta = item.get('meta')
+    if not isinstance(meta, dict):
+        meta = None
+        raw_meta = item.get('meta_json')
+        if isinstance(raw_meta, str) and raw_meta.strip():
+            try:
+                parsed = json.loads(raw_meta)
+            except (TypeError, ValueError):
+                parsed = None
+            if isinstance(parsed, dict):
+                meta = parsed
+    if not isinstance(meta, dict):
+        return '', ''
+    for field in ('attachment', 'action', 'page_context'):
+        info = meta.get(field)
+        if isinstance(info, dict):
+            raw_pk = info.get('page_key')
+            pk = raw_pk.strip() if isinstance(raw_pk, str) else ''
+            if pk:
+                raw_mark = info.get('display_mark')
+                mark = raw_mark.strip() if isinstance(raw_mark, str) else ''
+                return pk, mark
+    return '', ''
+
+
+def _format_history(history: list[dict[str, Any]], *, target_page_key: str = '') -> str:
+    target_pk = (target_page_key or '').strip()
+    lines: list[str] = []
+    last_user_pk, last_user_mark = '', ''
+    for i in history or []:
+        if not isinstance(i, dict):
+            continue
+        is_user = i.get('role') == 'user'
+        msg_pk, msg_mark = _message_page_info(i)
+        if is_user:
+            last_user_pk, last_user_mark = msg_pk, msg_mark
+        elif not msg_pk:
+            msg_pk, msg_mark = last_user_pk, last_user_mark
+        c = str(i.get('content') or i.get('text') or '').strip()
+        if not c:
+            continue
+        if target_pk and msg_pk and msg_pk != target_pk:
+            continue
+        role = '用户' if is_user else '助手'
+        if msg_pk:
+            tag = f'[针对页面 {msg_pk}（{msg_mark}）]' if (msg_mark and msg_mark != msg_pk) else f'[针对页面 {msg_pk}]'
+        else:
+            tag = ''
+        lines.append(f'{role}{tag}：{c}')
+    return '\n'.join(lines)
 
 
 def _format_project_settings(settings: dict[str, Any] | None) -> str:
@@ -175,6 +221,56 @@ def compose_instructions(
     ])
 
 
+def _format_effective_header_summary(hdr: dict[str, Any]) -> str:
+    title_line = (
+        f'主标题：本页应印「{hdr["title"]}」'
+        if hdr.get('title') else
+        '主标题：本页不印整篇主标题（严禁擅自补印）'
+    )
+    subs = hdr.get('subtitles') or []
+    if not subs:
+        sub_line = '副标题：本页不印副标题（严禁擅自补印）'
+    elif len(subs) == 1:
+        sub_line = f'副标题：本页仅印「{subs[0]}」'
+    else:
+        sub_line = f'副标题：本页同时印整篇副标题「{subs[0]}」与本页副标题「{subs[1]}」'
+    return f'{title_line}；{sub_line}。'
+
+
+def _scoped_storyboard_context(storyboard: dict[str, Any], page_key: str) -> dict[str, Any]:
+    try:
+        marks = page_display_marks(storyboard)
+    except ValueError:
+        marks = {}
+    try:
+        hdr: dict[str, Any] | None = effective_page_header(storyboard, page_key)
+    except ValueError:
+        hdr = None
+    ctx: dict[str, Any] = {
+        'title': storyboard.get('title', ''),
+        'footer': storyboard.get('footer', ''),
+        'core_question': storyboard.get('core_question', ''),
+        'art_direction': storyboard.get('art_direction', ''),
+        'title_display': hdr['title_display'] if hdr else storyboard.get('title_display', ''),
+        'subtitle_display': hdr['subtitle_display'] if hdr else storyboard.get('subtitle_display', ''),
+        'characters': storyboard.get('characters', []),
+    }
+    if hdr is not None:
+        ctx['effective_header'] = hdr
+    ctx['pages_overview'] = [
+        {
+            'page_key': p.get('page_key', ''),
+            'role': p.get('role', 'main'),
+            'mark': marks.get(p.get('page_key', ''), p.get('page_key', '')),
+            'subtitle': p.get('subtitle', ''),
+            'purpose': p.get('purpose', ''),
+        }
+        for p in (storyboard.get('pages') or [])
+        if isinstance(p, dict)
+    ]
+    return ctx
+
+
 def _format_attached_page(attached_page: dict[str, Any] | None) -> str:
     if not isinstance(attached_page, dict) or not attached_page:
         return ''
@@ -187,10 +283,19 @@ def _format_attached_page(attached_page: dict[str, Any] | None) -> str:
     if rev := str(attached_page.get('review_summary') or '').strip():
         header.append(f'- 五维视觉复核摘要：{rev}')
     parts = [
-        '【本轮附带审阅画稿】\n'
-        '本轮附带了作者正在审阅的画稿原图，请先直接观察附图，再对照下方本页分镜与核验信息，'
-        '用清晰白话诊断问题根因（区分“局部画面画错”还是“分镜机位/物理结构描述冲突”），'
-        '并给出正向、可定位的具体修改方案。\n' + '\n'.join(header),
+        (
+            '【本轮附带审阅画稿】\n'
+            '本轮附带了作者正在审阅的画稿原图，请先直接观察附图，再对照下方本页分镜与核验信息，'
+            '用清晰白话诊断问题根因（区分“局部画面画错”还是“分镜机位/物理结构描述冲突”），'
+            '并给出正向、可定位的具体修改方案。\n' + '\n'.join(header)
+        ),
+        (
+            '【审阅与改写硬性边界】\n'
+            '- 只聚焦作者本轮提出的问题和本页已发现的核验差异，不串页讨论其他页面。\n'
+            '- 未经作者明确要求，严禁擅自增删或修改原稿对白、界面文字、主标题或副标题；页眉严格遵循本页生效页眉规则，绝不擅自按旧习惯或整篇副标题强行“补齐”。\n'
+            '- 严禁要求把主标题、整篇副标题、本页副标题或页码写入任何分格的 diagram、screen_text 或 interface_label。\n'
+            '- 当作者明确要求修改台词、旁白、屏幕文字或界面文案本身（而非仅把画错的字修回原稿）时，recommended_mode 必须优先选 "rewrite_and_redraw"，先同步更新本页分镜再重画，避免盲读核验拿旧原稿报错。'
+        ),
     ]
     if isinstance(page_spec := attached_page.get('page_spec'), dict) and page_spec:
         parts.append('【附带页面的当前分镜】\n' + stable_json(page_spec))
@@ -212,23 +317,45 @@ def discussion_prompt(
 ) -> str:
     """Build natural streaming Chinese discussion prompt (never JSON)."""
     attached_block = _format_attached_page(attached_page)
+    attached_pk = (
+        str(attached_page.get('page_key') or '').strip()
+        if isinstance(attached_page, dict) else ''
+    )
+    scoped_mode = bool(attached_block and attached_pk)
     title_hint = (
         '如果本轮已能看出作品主题，请在回复最末尾另起一行单独附上 [[TITLE: 简洁作品短标题]]（不超过 20 字，不要加引号）；不确定时可不附。'
     ) if need_title else ''
     action_hint = (
         '请在自然中文诊断回复的最末尾另起一行附上机器可读动作标记（不要放进代码块，供工作台生成一键执行按钮，绝不要擅自调用绘图或命令工具）：\n'
         '[[ACTION: {"recommended_mode":"rewrite_and_redraw","positive_instruction":"正向、可定位的画面与空间修改指令（不超过2000字）","storyboard_rewrite_instruction":"可选的单页分镜改写要求（不超过2000字，无需改分镜时留空字符串）"}]]\n'
-        '其中 recommended_mode 只能从以下三项选一：'
-        '"revise"（适合文字错漏或局部小修）、'
-        '"clean_redraw"（不改分镜，带正向空间约束干净重画）、'
-        '"rewrite_and_redraw"（适合双屏/机位冲突等需先改单页分镜再干净重画）。'
+        '其中 recommended_mode 只能从以下三项选一：\n'
+        '- "revise"（适合仅把画错的字修回原稿或局部小修）；\n'
+        '- "clean_redraw"（不改分镜，带正向空间约束干净重画）；\n'
+        '- "rewrite_and_redraw"（适合双屏/机位冲突等需先改单页分镜再干净重画；当作者明确要求修改台词、旁白、屏幕文字或界面文案本身时，必须优先选 "rewrite_and_redraw"，并在 storyboard_rewrite_instruction 中写清要修改哪一格哪句文案，先同步更新本页分镜再重画，避免盲读核验拿旧原稿报错）。\n'
+        '硬性约束：\n'
+        '- 未经作者明确要求，positive_instruction 与 storyboard_rewrite_instruction 均严禁擅自增删或修改原稿对白、界面文字、主标题或副标题，绝不擅自按旧习惯或整篇副标题强行“补齐”页眉。\n'
+        '- storyboard_rewrite_instruction 中严禁要求把主标题、整篇副标题、本页副标题或页码写入任何分格的 diagram、screen_text 或 interface_label。'
     ) if attached_block else ''
+    header_confirm_hint = (
+        '在新建主题敲定分页方案、准备生成分镜前，如作者尚未指定页眉样式，可顺手简短确认主标题/副标题显示方式（默认仅第 1 页印主标题、每页印本页副标题）。'
+    ) if not attached_block else ''
+    storyboard_block = ''
+    if storyboard:
+        if scoped_mode:
+            scoped_ctx = _scoped_storyboard_context(storyboard, attached_pk)
+            hdr = scoped_ctx.get('effective_header')
+            hdr_line = (_format_effective_header_summary(hdr) + '\n') if isinstance(hdr, dict) else ''
+            storyboard_block = '【整篇上下文与本页生效页眉】\n' + hdr_line + stable_json(scoped_ctx)
+        else:
+            storyboard_block = f'【当前分镜】\n{stable_json(storyboard)}'
+    hist_text = _format_history(history, target_page_key=attached_pk if scoped_mode else '')
     return _join([
         '请用自然、清晰的中文直接与作者讨论知识漫画的选题、核心机制、最小例子、叙事节奏与分页方案。不要输出 JSON，不要套用固定模板，也不要提前调用画图或命令工具。',
+        header_confirm_hint,
         attached_block,
         f'【参考资料】\n{m}' if (m := (materials or '').strip()) else '',
-        f'【当前分镜】\n{stable_json(storyboard)}' if storyboard else '',
-        f'【历史讨论】\n{h}' if (h := _format_history(history)) else '',
+        storyboard_block,
+        f'【历史讨论】\n{hist_text}' if hist_text else '',
         f'【本轮作者发言】\n{(user_message or "").strip()}',
         title_hint,
         action_hint,
@@ -373,12 +500,32 @@ def page_rewrite_prompt(storyboard: dict[str, Any], page_key: str, instruction: 
     """Build single-page rewrite prompt returning PAGE_REWRITE_SCHEMA JSON."""
     page, marks = _find_page(storyboard, page_key), page_display_marks(storyboard)
     hdr = effective_page_header(storyboard, page_key)
-    ctx = {k: storyboard.get(k, '') for k in ('title', 'subtitle', 'footer', 'core_question', 'art_direction')}
+    ctx: dict[str, Any] = {k: storyboard.get(k, '') for k in ('title', 'footer', 'core_question', 'art_direction')}
     ctx['title_display'], ctx['subtitle_display'] = hdr['title_display'], hdr['subtitle_display']
+    ctx['effective_header'] = hdr
+    if g_sub := str(storyboard.get('subtitle') or '').strip():
+        ctx['global_subtitle_reference'] = g_sub
     ctx['characters'] = storyboard.get('characters', [])
-    ctx['pages_overview'] = [{'page_key': p['page_key'], 'role': p.get('role', 'main'), 'mark': marks[p['page_key']], 'purpose': p.get('purpose', '')} for p in storyboard.get('pages') or []]
+    ctx['pages_overview'] = [
+        {
+            'page_key': p['page_key'],
+            'role': p.get('role', 'main'),
+            'mark': marks[p['page_key']],
+            'subtitle': p.get('subtitle', ''),
+            'purpose': p.get('purpose', ''),
+        }
+        for p in storyboard.get('pages') or []
+    ]
+    rewrite_rules = (
+        '【单页改写硬性约束】\n'
+        f'- 本页页眉由顶层页眉配置与程序页码统一控制（{_format_effective_header_summary(hdr).rstrip("。")}；'
+        'global_subtitle_reference 仅作整篇参考，仅当出现在 effective_header.subtitles 时才入画）。\n'
+        '- 严禁把整篇主标题、整篇副标题、本页副标题或页码写入任何分格的 diagram、screen_text 或 interface_label。\n'
+        '- 除非【本轮改写要求】明确要求修改某句台词/文案或副标题，否则严格保留原分镜的 subtitle 与各格既定文案，不得擅自增删或从整篇副标题/其他页面搬运文案。'
+    )
     return _join([
         f'请只重写页面「{page_key}」（页码标识：{marks[page_key]}），保持与其他页衔接自然，只返回符合 Schema 的 JSON（page 与 summary）。保持 page_key 不变；文案须简洁可读。',
+        rewrite_rules,
         _STORYBOARD_PHYSICAL_RULES,
         '【整篇上下文】\n' + stable_json(ctx),
         '【当前页原分镜】\n' + stable_json(page),

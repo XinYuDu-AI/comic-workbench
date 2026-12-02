@@ -152,7 +152,10 @@ class ChatService:
             proj := self.db.query_one("SELECT settings_json FROM projects WHERE id = ? AND deleted_at IS NULL", (work["project_id"],))
         ):
             ps = _parse_ps(proj["settings_json"])
-        messages = self.db.query_all("SELECT id, work_id, role, content, created_at FROM messages WHERE work_id = ? ORDER BY id ASC", (work_id,))
+        messages = self.db.query_all(
+            "SELECT id, work_id, role, content, created_at, meta_json FROM messages WHERE work_id = ? ORDER BY id ASC",
+            (work_id,),
+        )
         sb_row = (
             self.db.query_one("SELECT * FROM storyboards WHERE work_id = ? AND revision = ?", (work_id, int(work["active_storyboard_rev"])))
             if int(work["active_storyboard_rev"]) > 0 else None
@@ -271,10 +274,12 @@ class ChatService:
         raw_reply = self.backend.start(req, on_event).text
         reply_no_action, extracted_action = prompts.extract_stream_action(raw_reply)
         reply_text, extracted = prompts.extract_stream_title(reply_no_action)
-        assistant_meta_json = (
-            json.dumps({"action": {**attached_meta, **extracted_action}}, ensure_ascii=False)
-            if attached_meta and extracted_action else ""
-        )
+        if attached_meta and extracted_action:
+            assistant_meta_json = json.dumps({"action": {**attached_meta, **extracted_action}}, ensure_ascii=False)
+        elif attached_meta:
+            assistant_meta_json = json.dumps({"page_context": attached_meta}, ensure_ascii=False)
+        else:
+            assistant_meta_json = ""
         reply_ts, title_changed, final_title = now_iso(), False, ctx["work"]["title"]
         with self.db.transaction():
             if need_title and extracted:
