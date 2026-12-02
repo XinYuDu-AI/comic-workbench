@@ -14,7 +14,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, NoReturn
 
-from .models import DEFAULT_SETTINGS, SUBTITLE_DISPLAY_MODES, TITLE_DISPLAY_MODES
+from .models import (
+    DEFAULT_SETTINGS,
+    REASONING_EFFORTS,
+    SUBTITLE_DISPLAY_MODES,
+    TITLE_DISPLAY_MODES,
+)
 
 
 class ConflictError(ValueError):
@@ -63,6 +68,8 @@ def atomic_write_text(path: Path, text: str) -> None:
 def _normalize_settings_data(raw_json: str | None) -> dict[str, Any]:
     parsed = json.loads(raw_json) if raw_json else {}
     data = {**DEFAULT_SETTINGS, **(parsed if isinstance(parsed, dict) else {})}
+    if not isinstance(data.get("reasoning_effort"), str) or data["reasoning_effort"] not in REASONING_EFFORTS:
+        data["reasoning_effort"] = DEFAULT_SETTINGS["reasoning_effort"]
     if not isinstance(data.get("default_title_display"), str) or data["default_title_display"] not in TITLE_DISPLAY_MODES:
         data["default_title_display"] = DEFAULT_SETTINGS["default_title_display"]
     if not isinstance(data.get("default_subtitle_display"), str) or data["default_subtitle_display"] not in SUBTITLE_DISPLAY_MODES:
@@ -381,6 +388,11 @@ class Database:
                 if type(val) is not int or not (1 <= val <= 4):
                     _bad("并行绘制页数必须是 1 到 4 之间的整数。")
                 data["draw_concurrency"] = val
+            if "reasoning_effort" in patch:
+                val = patch["reasoning_effort"]
+                if not isinstance(val, str) or val not in REASONING_EFFORTS:
+                    _bad("推理深度只能是 low、medium、high 或 xhigh。")
+                data["reasoning_effort"] = val
             if "default_title_display" in patch:
                 val = patch["default_title_display"]
                 if not isinstance(val, str) or val not in TITLE_DISPLAY_MODES:

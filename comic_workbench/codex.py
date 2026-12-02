@@ -293,8 +293,9 @@ class CodexBackend:
         self.lock = threading.RLock()
 
     @staticmethod
-    def thread_config(rpc: RpcClient, cwd: Path) -> dict:
-        config: dict = {'project_doc_max_bytes': 0, 'web_search': 'live', 'model_reasoning_effort': 'medium', 'features.multi_agent': False}
+    def thread_config(rpc: RpcClient, cwd: Path, reasoning_effort: str = 'high') -> dict:
+        effort = reasoning_effort if isinstance(reasoning_effort, str) and reasoning_effort in bk.REASONING_EFFORTS else 'high'
+        config: dict = {'project_doc_max_bytes': 0, 'web_search': 'live', 'model_reasoning_effort': effort, 'features.multi_agent': False}
         disabled = []
         for group in rpc.call('skills/list', {'cwds': [str(cwd)], 'forceReload': True}).get('data', []):
             for skill in group.get('skills', []):
@@ -327,8 +328,15 @@ class CodexBackend:
             if account.get('type') != 'chatgpt':
                 return {**base, 'auth_mode': account.get('type'), 'category': 'billing_mode',
                         'message': '当前 Codex 使用非 ChatGPT 订阅认证。工作台已暂停调用，避免自动产生 API 费用。'}
-            models = [{'id': m.get('id'), 'name': m.get('displayName', m.get('id')), 'default': bool(m.get('isDefault', False))}
-                      for m in rpc.call('model/list', {}).get('data', [])]
+            models = [
+                {
+                    'id': m.get('id'),
+                    'name': m.get('displayName', m.get('id')),
+                    'description': str(m.get('description') or '').strip(),
+                    'default': bool(m.get('isDefault', False)),
+                }
+                for m in rpc.call('model/list', {}).get('data', [])
+            ]
             return {**base, 'ready': True, 'auth_mode': 'chatgpt', 'category': 'ready',
                     'message': '已连接本机 Codex · ChatGPT 订阅；搜索与绘图以实际任务结果为准。', 'models': models}
         except (bk.ExecutionError, OSError, subprocess.TimeoutExpired) as exc:
@@ -361,9 +369,12 @@ class CodexBackend:
                 raise bk.ExecutionError('当前 Codex 使用非 ChatGPT 订阅认证；工作台已暂停调用，避免自动产生 API 费用。', 'billing_mode')
             sandbox, enforcement = _thread_sandbox(policy)
             cwd = request.work_dir.resolve()
+            effective_effort = 'medium' if request.operation == 'text_read' else (
+                request.reasoning_effort if isinstance(request.reasoning_effort, str) and request.reasoning_effort in bk.REASONING_EFFORTS else 'high'
+            )
             state['thread'] = rpc.call('thread/start', {'cwd': str(cwd), 'ephemeral': True, 'sandbox': sandbox, 'approvalPolicy': 'on-request',
                                                         'developerInstructions': request.instructions, 'model': request.model,
-                                                        'config': self.thread_config(rpc, cwd)})['thread']['id']
+                                                        'config': self.thread_config(rpc, cwd, effective_effort)})['thread']['id']
             result.enforcement, result.thread_id = enforcement, state['thread'] or ''
             if state['cancelled']:
                 raise InterruptedError()

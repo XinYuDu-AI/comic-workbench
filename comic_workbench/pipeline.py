@@ -182,7 +182,7 @@ class ProductionPipeline:
                 frozen_refs.append({**{k: ref[k] for k in ("id", "name", "use_mode", "sha256")}, "frozen_rel_path": rel})
         return {
             "storyboard_rev": sb_rev, "storyboard_sha256": sb_sha, "spec": spec, "project_settings": ps, "references": frozen_refs,
-            "settings": {k: app_s[k] for k in ("model", "system_prompt", "personal_prompt")} | {"enable_visual_review": bool(app_s["enable_visual_review"]), "enable_auto_repair": bool(app_s["enable_auto_repair"]), "draw_concurrency": self._current_concurrency(app_s)},
+            "settings": {k: app_s[k] for k in ("model", "reasoning_effort", "system_prompt", "personal_prompt")} | {"enable_visual_review": bool(app_s["enable_visual_review"]), "enable_auto_repair": bool(app_s["enable_auto_repair"]), "draw_concurrency": self._current_concurrency(app_s)},
             **merged_extra,
         }
 
@@ -300,7 +300,7 @@ class ProductionPipeline:
 
     def _run_call(self, job_id: str, work_id: str, page_key: str, op: str, prompt: str, instructions: str, *, work_dir: Path,
                   images: tuple[Path, ...] = (), output_schema: dict[str, Any] | None = None, model: str | None = None,
-                  fingerprint: str = "", on_artifact: Callable[[Path], None] | None = None) -> bk.ExecutionResult:
+                  reasoning_effort: str | None = None, fingerprint: str = "", on_artifact: Callable[[Path], None] | None = None) -> bk.ExecutionResult:
         if self._is_cancelled(job_id):
             raise InterruptedError()
         call_id, emitted = dbm.new_id(), []
@@ -339,7 +339,7 @@ class ProductionPipeline:
             return False
 
         policy = bk.policy_for(op)
-        req = bk.ExecutionRequest(task_id=task_id, operation=op, prompt=prompt, instructions=instructions, work_dir=work_dir, output_schema=output_schema, images=images, model=model or None, stage_policy=policy, limits=bk.limits_for(op))
+        req = bk.ExecutionRequest(task_id=task_id, operation=op, prompt=prompt, instructions=instructions, work_dir=work_dir, output_schema=output_schema, images=images, model=model or None, reasoning_effort=reasoning_effort, stage_policy=policy, limits=bk.limits_for(op))
         try:
             res = self.backend.start(req, on_event)
             if not policy.allow_image and (emitted or res.artifacts or "image" in res.capabilities or int(res.image_attempts or 0) > 0):
@@ -387,7 +387,7 @@ class ProductionPipeline:
         if reuse and text_check.is_check_reusable(cand["text_check"], binding):
             return cand["text_check"]
         prompt, instructions = text_check.blind_read_request()
-        res = self._run_call(job_id, work_id, pk, "text_read", prompt, instructions, work_dir=job_dir, images=(self.db.safe_path(cand["image_path"]),), output_schema=text_check.BLIND_READ_SCHEMA, model=model, fingerprint=cand["image_sha256"])
+        res = self._run_call(job_id, work_id, pk, "text_read", prompt, instructions, work_dir=job_dir, images=(self.db.safe_path(cand["image_path"]),), output_schema=text_check.BLIND_READ_SCHEMA, model=model, reasoning_effort="medium", fingerprint=cand["image_sha256"])
         obs = text_check.parse_blind_read(res.text)
         result = {"binding": binding, "observations": obs, **text_check.compare_page_text(models.extract_page_text_requirements(spec, pk), obs)}
         with self.db.transaction():
@@ -400,7 +400,7 @@ class ProductionPipeline:
         pk, binding = cand["page_key"], text_check.text_check_binding(cand["page_key"], cand["image_sha256"], models.page_manuscript_sha256(spec, cand["page_key"]), settings["model"])
         res = self._run_call(job_id, work_id, pk, "review", prompts.visual_review_prompt(spec, pk, revision_context=rev_ctx, project_settings=ps, has_references=bool(ref_paths)),
                              prompts.compose_instructions(settings["system_prompt"], settings["personal_prompt"], ps), work_dir=job_dir,
-                             images=(self.db.safe_path(cand["image_path"]), *ref_paths), output_schema=text_check.REVIEW_SCHEMA, model=settings["model"], fingerprint=cand["image_sha256"])
+                             images=(self.db.safe_path(cand["image_path"]), *ref_paths), output_schema=text_check.REVIEW_SCHEMA, model=settings["model"], reasoning_effort=settings.get("reasoning_effort"), fingerprint=cand["image_sha256"])
         raw = _jload(res.text) or {}
         with suppress(bk.ExecutionError):
             raw = bk.validate_json_output(res.text, text_check.REVIEW_SCHEMA)
@@ -418,7 +418,7 @@ class ProductionPipeline:
         p = prompts.revision_refine_prompt(spec, page_key, selected_issues, user_note=user_note, target_mode=target_mode)
         instr = prompts.compose_instructions(settings["system_prompt"], settings["personal_prompt"], ps)
         try:
-            res = self._run_call(job_id, work_id, page_key, "review", p, instr, work_dir=page_dir, images=(source_path,), output_schema=prompts.REVISION_REFINE_SCHEMA, model=settings["model"])
+            res = self._run_call(job_id, work_id, page_key, "review", p, instr, work_dir=page_dir, images=(source_path,), output_schema=prompts.REVISION_REFINE_SCHEMA, model=settings["model"], reasoning_effort=settings.get("reasoning_effort"))
             parsed = bk.validate_json_output(res.text, prompts.REVISION_REFINE_SCHEMA)
             refined = str(parsed.get("positive_instruction") or "").strip()
             if not refined:
@@ -445,7 +445,7 @@ class ProductionPipeline:
 
         def draw_step(p: str, imgs: tuple[Path, ...]) -> dict[str, Any]:
             psha = models.sha256_text(p)
-            res = self._run_call(job_id, work_id, page_key, "image", p, instr, work_dir=page_dir, images=imgs, model=settings["model"], fingerprint=msha,
+            res = self._run_call(job_id, work_id, page_key, "image", p, instr, work_dir=page_dir, images=imgs, model=settings["model"], reasoning_effort=settings.get("reasoning_effort"), fingerprint=msha,
                                  on_artifact=lambda path: self._save_candidate(work_id, page_key, job_id, sb_rev, msha, psha, path))
             return self._save_candidate(work_id, page_key, job_id, sb_rev, msha, psha, res.artifacts[0])
 

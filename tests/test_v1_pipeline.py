@@ -1633,6 +1633,71 @@ class TestV1PipelineAndApp(unittest.TestCase):
             p1_release.set()
             app.close()
 
+    def test_pipeline_forwards_reasoning_effort_and_forces_medium_for_text_read(self) -> None:
+        spec = _sample_spec("推理深度测试文案")
+        img_seq = {"n": 0}
+
+        def handler(req: ExecutionRequest, _on_event: Callable[[dict[str, Any]], None]) -> ExecutionResult:
+            if req.operation == "image":
+                img_seq["n"] += 1
+                out = req.work_dir / f"re_{img_seq['n']}.png"
+                out.write_bytes(_png_bytes((20 + img_seq["n"] * 30, 100, 180)))
+                return ExecutionResult(text="ok", artifacts=[out], capabilities={"image"}, image_attempts=1)
+            if req.operation == "text_read":
+                return ExecutionResult(text=_blind_blocks_from_spec(spec, "p1"))
+            if req.operation == "review":
+                props = (req.output_schema or {}).get("properties") or {}
+                if "positive_instruction" in props:
+                    return ExecutionResult(text=json.dumps({
+                        "diagnosis": "需要微调镜头",
+                        "recommended_mode": "revise",
+                        "positive_instruction": "微调第1格终端字体清晰度",
+                    }, ensure_ascii=False))
+                return ExecutionResult(text=_review_json(pass_all=True))
+            raise AssertionError(req.operation)
+
+        backend = ScriptedBackend(handler)
+        app = WorkbenchApp(self.root / "data_effort", backend=backend)
+        try:
+            app.library.update_settings({"enable_visual_review": True})
+            work = app.library.create_work("流水线推理深度")
+            app.chat.save_storyboard(work["id"], spec)
+
+            # 1. Default reasoning_effort='high': image & review get 'high', text_read gets 'medium'
+            j1 = app.pipeline.start_draw(work["id"], page_keys=["p1"], sync=True)
+            self.assertEqual(j1["status"], "completed")
+            self.assertEqual(j1["snapshot"]["settings"]["reasoning_effort"], "high")
+            self.assertEqual(
+                [(r.operation, r.reasoning_effort) for r in backend.requests],
+                [("image", "high"), ("text_read", "medium"), ("review", "high")],
+            )
+
+            # 2. Switch to 'xhigh': revise with refine_prompt forwards 'xhigh' to refine, image & review, while text_read stays 'medium'
+            cand_id = app.get_work_detail(work["id"])["pages"][0]["candidates"][0]["id"]
+            app.library.update_settings({"reasoning_effort": "xhigh"})
+            backend.requests.clear()
+            j2 = app.pipeline.revise_page(work["id"], "p1", cand_id, note="把屏幕字放大", refine_prompt=True, sync=True)
+            self.assertEqual(j2["status"], "completed")
+            self.assertEqual(j2["snapshot"]["settings"]["reasoning_effort"], "xhigh")
+            self.assertEqual(
+                [(r.operation, r.reasoning_effort) for r in backend.requests],
+                [("review", "xhigh"), ("image", "xhigh"), ("text_read", "medium"), ("review", "xhigh")],
+            )
+
+            # 3. Switch to 'low' and invalidate text_check via storyboard edit: check_candidate sends 'medium' for text_read and 'low' for deep review
+            app.library.update_settings({"reasoning_effort": "low"})
+            app.chat.save_storyboard(work["id"], _sample_spec("变更后文案触发重检"))
+            backend.requests.clear()
+            j3 = app.pipeline.check_candidate(work["id"], cand_id, deep_review=True, sync=True)
+            self.assertEqual(j3["status"], "completed")
+            self.assertEqual(j3["snapshot"]["settings"]["reasoning_effort"], "low")
+            self.assertEqual(
+                [(r.operation, r.reasoning_effort) for r in backend.requests],
+                [("text_read", "medium"), ("review", "low")],
+            )
+        finally:
+            app.close()
+
     def test_ast_import_dag_and_line_limits(self) -> None:
         pipe_path = PKG_ROOT / "comic_workbench" / "pipeline.py"
         app_path = PKG_ROOT / "comic_workbench" / "app.py"

@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Protocol, runtime_checkable
 
 STAGE_OPERATIONS = frozenset({'discussion', 'storyboard', 'text_read', 'review', 'image', 'publication'})
+REASONING_EFFORTS: tuple[str, ...] = ('low', 'medium', 'high', 'xhigh')
 _TIMEOUTS = {'discussion': 240, 'storyboard': 240, 'text_read': 180, 'review': 300, 'image': 300, 'publication': 180}
 _SCHEMA_KEYWORDS = frozenset({
     'type', 'properties', 'required', 'additionalProperties', 'items', 'minItems',
@@ -83,6 +84,7 @@ class ExecutionRequest:
     output_schema: dict | None = None
     images: tuple[Path, ...] = ()
     model: str | None = None
+    reasoning_effort: str | None = None
     stage_policy: StagePolicy | None = None
     limits: ExecutionLimits | None = None
 

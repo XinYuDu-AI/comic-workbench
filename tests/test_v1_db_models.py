@@ -30,6 +30,7 @@ from comic_workbench.models import (
     DEFAULT_SYSTEM_PROMPT,
     LEGACY_SUBTITLE_DISPLAY,
     LEGACY_TITLE_DISPLAY,
+    REASONING_EFFORTS,
     SUBTITLE_DISPLAY_MODES,
     TITLE_DISPLAY_MODES,
     effective_page_header,
@@ -109,6 +110,9 @@ class TestModels(unittest.TestCase):
         self.assertFalse(DEFAULT_SETTINGS["enable_visual_review"])
         self.assertFalse(DEFAULT_SETTINGS["enable_auto_repair"])
         self.assertEqual(DEFAULT_SETTINGS["draw_concurrency"], 3)
+        self.assertEqual(DEFAULT_SETTINGS["reasoning_effort"], "high")
+        self.assertEqual(REASONING_EFFORTS, ("low", "medium", "high", "xhigh"))
+        self.assertNotIn("ultra", REASONING_EFFORTS)
         self.assertEqual(DEFAULT_SETTINGS["default_title_display"], "first_page")
         self.assertEqual(DEFAULT_SETTINGS["default_subtitle_display"], "page_override")
         self.assertEqual(DEFAULT_PROJECT_SETTINGS["default_title_display"], "")
@@ -758,10 +762,10 @@ class TestDatabase(unittest.TestCase):
             self.assertEqual(db.get_settings()["revision"], rev)
             self.assertEqual(db.get_settings()["draw_concurrency"], 4)
 
-            # Legacy DB row missing draw_concurrency & header defaults backfills cleanly on get_settings()
+            # Legacy DB row missing draw_concurrency, reasoning_effort & header defaults backfills cleanly on get_settings()
             legacy_val = {
                 k: v for k, v in DEFAULT_SETTINGS.items()
-                if k not in ("draw_concurrency", "default_title_display", "default_subtitle_display")
+                if k not in ("draw_concurrency", "reasoning_effort", "default_title_display", "default_subtitle_display")
             }
             with db.transaction():
                 db.execute(
@@ -770,11 +774,25 @@ class TestDatabase(unittest.TestCase):
                 )
             st_backfill = db.get_settings()
             self.assertEqual(st_backfill["draw_concurrency"], 3)
+            self.assertEqual(st_backfill["reasoning_effort"], "high")
             self.assertEqual(st_backfill["default_title_display"], "first_page")
             self.assertEqual(st_backfill["default_subtitle_display"], "page_override")
 
-            # default_title_display & default_subtitle_display accept valid modes and reject invalid values
+            # reasoning_effort accepts valid levels and rejects invalid values (including ultra, empty, None, bool, int)
             rev = st_backfill["revision"]
+            for effort in REASONING_EFFORTS:
+                res = db.update_settings({"reasoning_effort": effort}, expected_revision=rev)
+                rev = res["revision"]
+                self.assertEqual(res["reasoning_effort"], effort)
+                self.assertEqual(db.get_settings()["reasoning_effort"], effort)
+            for bad_effort in ("ultra", "", "HIGH", "invalid", None, True, False, 123, []):
+                with self.assertRaises(ValueError, msg=f"bad reasoning_effort={bad_effort!r}") as cm:
+                    db.update_settings({"reasoning_effort": bad_effort}, expected_revision=rev)
+                self.assertIn("推理深度", str(cm.exception))
+            self.assertEqual(db.get_settings()["revision"], rev)
+            self.assertEqual(db.get_settings()["reasoning_effort"], "xhigh")
+
+            # default_title_display & default_subtitle_display accept valid modes and reject invalid values
             for mode in TITLE_DISPLAY_MODES:
                 res = db.update_settings({"default_title_display": mode}, expected_revision=rev)
                 rev = res["revision"]
@@ -791,10 +809,11 @@ class TestDatabase(unittest.TestCase):
                     db.update_settings({"default_subtitle_display": bad_sd}, expected_revision=rev)
             self.assertEqual(db.get_settings()["revision"], rev)
 
-            # Corrupted stored header defaults fall back cleanly on read AND auto-heal on unrelated update
-            for bad_td, bad_sd in (("corrupted", ""), (None, 99)):
+            # Corrupted stored reasoning_effort & header defaults fall back cleanly on read AND auto-heal on unrelated update
+            for bad_effort, bad_td, bad_sd in (("ultra", "corrupted", ""), (None, None, 99), (123, "", "bad")):
                 corrupted = {
                     **DEFAULT_SETTINGS,
+                    "reasoning_effort": bad_effort,
                     "default_title_display": bad_td,
                     "default_subtitle_display": bad_sd,
                 }
@@ -804,15 +823,18 @@ class TestDatabase(unittest.TestCase):
                         (json.dumps(corrupted, ensure_ascii=False),),
                     )
                 st_read = db.get_settings()
+                self.assertEqual(st_read["reasoning_effort"], "high")
                 self.assertEqual(st_read["default_title_display"], "first_page")
                 self.assertEqual(st_read["default_subtitle_display"], "page_override")
                 healed = db.update_settings({"model": "gpt-5-healed"}, expected_revision=rev)
                 rev = healed["revision"]
+                self.assertEqual(healed["reasoning_effort"], "high")
                 self.assertEqual(healed["default_title_display"], "first_page")
                 self.assertEqual(healed["default_subtitle_display"], "page_override")
                 stored_raw = json.loads(
                     (db.query_one("SELECT value_json FROM settings WHERE key = 'app'") or {})["value_json"]
                 )
+                self.assertEqual(stored_raw["reasoning_effort"], "high")
                 self.assertEqual(stored_raw["default_title_display"], "first_page")
                 self.assertEqual(stored_raw["default_subtitle_display"], "page_override")
         finally:

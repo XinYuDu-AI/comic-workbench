@@ -1004,6 +1004,46 @@ class TestChatAndExportServices(BaseServiceTest):
         with self.assertRaisesRegex(ValueError, "文件缺失"):
             self.export.export_zip(work["id"])
 
+    def test_chat_service_forwards_reasoning_effort(self) -> None:
+        work = self.library.create_work("推理深度透传")
+
+        def handle(req: ExecutionRequest, _ev: Callable[[dict], None]) -> ExecutionResult:
+            if req.operation == "discussion":
+                return ExecutionResult(text="讨论回复")
+            if req.operation == "storyboard":
+                if req.output_schema and "summary" in (req.output_schema.get("properties") or {}):
+                    return ExecutionResult(text=json.dumps({"page": _sample_spec()["pages"][0], "summary": "已改写"}, ensure_ascii=False))
+                return ExecutionResult(text=json.dumps(_sample_spec(), ensure_ascii=False))
+            if req.operation == "publication":
+                return ExecutionResult(text=json.dumps({
+                    "titles": [{"text": "标题 1"}],
+                    "bodies": [{"angle": "直击", "text": "正文 1"}],
+                    "hashtags": [{"text": "#知识漫画"}],
+                }, ensure_ascii=False))
+            raise AssertionError(req.operation)
+
+        backend = FakeBackend(handle)
+        chat = ChatService(self.db, backend, emit=self.emit)
+
+        for expected in ("high", "xhigh", "low"):
+            if expected != "high":
+                rev = self.library.get_settings()["revision"]
+                self.library.update_settings({"reasoning_effort": expected}, expected_revision=rev)
+            backend.requests.clear()
+            chat.send_message(work["id"], f"测试 {expected}")
+            chat.generate_storyboard(work["id"], f"整理 {expected}")
+            chat.rewrite_page(work["id"], "p1", f"改写 {expected}")
+            chat.generate_publication(work["id"], f"发布 {expected}")
+            self.assertEqual(
+                [(r.operation, r.reasoning_effort) for r in backend.requests],
+                [
+                    ("discussion", expected),
+                    ("storyboard", expected),
+                    ("storyboard", expected),
+                    ("publication", expected),
+                ],
+            )
+
 
 class TestImportDAG(unittest.TestCase):
     def _imports_of(self, rel_path: str) -> tuple[set[str], set[str]]:

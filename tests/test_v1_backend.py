@@ -17,6 +17,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from comic_workbench.backend import (
+    REASONING_EFFORTS,
     BackendRegistry,
     ExecutionBackend,
     ExecutionError,
@@ -144,6 +145,11 @@ class BackendPrimitivesTest(unittest.TestCase):
             reg.create('missing')
         with self.assertRaises(ValueError):
             reg.register('', lambda: None)
+
+        self.assertEqual(REASONING_EFFORTS, ('low', 'medium', 'high', 'xhigh'))
+        self.assertIsNone(
+            ExecutionRequest(task_id='t', operation='discussion', prompt='p', instructions='i', work_dir=ROOT).reasoning_effort
+        )
 
         dreg = default_registry()
         self.assertIn('codex', dreg.names())
@@ -288,14 +294,81 @@ class CodexBackendTest(unittest.TestCase):
 
         self._set_scenario({
             'account': {'type': 'chatgpt'},
-            'models': [{'id': 'gpt-5', 'displayName': 'GPT-5', 'isDefault': True}],
+            'models': [
+                {'id': 'gpt-5', 'displayName': 'GPT-5', 'description': '  旗舰综合模型  ', 'isDefault': True},
+                {'id': 'gpt-5-mini', 'displayName': 'GPT-5 Mini', 'description': None, 'isDefault': False},
+                {'id': 'gpt-5-fast'},
+            ],
         })
         ready = CodexBackend(executable=str(self.fake_codex)).probe()
         self.assertTrue(ready['ready'])
         self.assertEqual(ready['category'], 'ready')
         self.assertEqual(ready['auth_mode'], 'chatgpt')
         self.assertEqual(ready['cli_version'], 'codex-cli 0.162.0-test')
-        self.assertEqual(ready['models'], [{'id': 'gpt-5', 'name': 'GPT-5', 'default': True}])
+        self.assertEqual(
+            ready['models'],
+            [
+                {'id': 'gpt-5', 'name': 'GPT-5', 'description': '旗舰综合模型', 'default': True},
+                {'id': 'gpt-5-mini', 'name': 'GPT-5 Mini', 'description': '', 'default': False},
+                {'id': 'gpt-5-fast', 'name': 'gpt-5-fast', 'description': '', 'default': False},
+            ],
+        )
+
+    def test_reasoning_effort_thread_config_and_text_read_override(self) -> None:
+        class _DummyRpc:
+            def call(self, method: str, params: dict) -> dict:
+                assert method == 'skills/list'
+                return {'data': []}
+
+        dummy_rpc = _DummyRpc()
+        self.assertEqual(CodexBackend.thread_config(dummy_rpc, self.work_dir)['model_reasoning_effort'], 'high')
+        for effort in REASONING_EFFORTS:
+            cfg = CodexBackend.thread_config(dummy_rpc, self.work_dir, effort)
+            self.assertEqual(cfg['model_reasoning_effort'], effort)
+            self.assertIs(cfg['features.multi_agent'], False)
+        for invalid in ('ultra', '', None, 123):
+            cfg = CodexBackend.thread_config(dummy_rpc, self.work_dir, invalid)  # type: ignore[arg-type]
+            self.assertEqual(cfg['model_reasoning_effort'], 'high')
+
+        png_bytes = _make_png_bytes()
+        src_png = self.tmp / 'effort-out.png'
+        src_png.write_bytes(png_bytes)
+
+        cases = [
+            # (operation, request_effort, expected_thread_effort)
+            ('text_read', 'xhigh', 'medium'),
+            ('text_read', 'low', 'medium'),
+            ('text_read', None, 'medium'),
+            ('discussion', None, 'high'),
+            ('discussion', 'ultra', 'high'),
+            ('discussion', 'low', 'low'),
+            ('storyboard', 'xhigh', 'xhigh'),
+            ('review', 'medium', 'medium'),
+            ('publication', 'high', 'high'),
+            ('image', 'xhigh', 'xhigh'),
+            ('image', None, 'high'),
+        ]
+        for idx, (op, req_effort, expected_effort) in enumerate(cases):
+            steps = (
+                [
+                    {'action': 'emit', 'msg': {'method': 'item/started', 'params': {'item': {'type': 'imageGeneration', 'id': f'img-{idx}'}}}},
+                    {'action': 'emit', 'msg': {'method': 'item/completed', 'params': {'item': {'type': 'imageGeneration', 'id': f'img-{idx}', 'savedPath': str(src_png)}}}},
+                ]
+                if op == 'image'
+                else [
+                    {'action': 'emit', 'msg': {'method': 'item/completed', 'params': {'item': {'type': 'agentMessage', 'id': f'm-{idx}', 'text': 'ok'}}}},
+                    {'action': 'emit', 'msg': {'method': 'turn/completed', 'params': {'turn': {'id': 'tu-1', 'status': 'completed'}}}},
+                ]
+            )
+            self._set_scenario({'account': {'type': 'chatgpt'}, 'steps': steps})
+            CodexBackend(executable=str(self.fake_codex)).start(
+                self._req(op, task_id=f'effort-{idx}', reasoning_effort=req_effort),
+                lambda _: None,
+            )
+            thread_start = next(m for m in self._rpc_log() if m.get('method') == 'thread/start')
+            cfg = thread_start['params']['config']
+            self.assertEqual(cfg['model_reasoning_effort'], expected_effort, msg=(op, req_effort))
+            self.assertIs(cfg['features.multi_agent'], False)
 
     def test_streaming_deltas_and_structured_json(self) -> None:
         skill_path = str(self.tmp / 'skills' / 'it-comic-production' / 'SKILL.md')

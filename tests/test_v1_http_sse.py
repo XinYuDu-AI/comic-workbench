@@ -759,6 +759,7 @@ class TestFullRESTFlowAndSSE(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertEqual(settings["revision"], 1)
         self.assertEqual(settings["draw_concurrency"], 3)
+        self.assertEqual(settings["reasoning_effort"], "high")
         self.assertEqual(settings["default_title_display"], "first_page")
         self.assertEqual(settings["default_subtitle_display"], "page_override")
         st, updated_settings = self.h.json_req(
@@ -768,6 +769,7 @@ class TestFullRESTFlowAndSSE(unittest.TestCase):
                 "revision": 1,
                 "personal_prompt": "偏好紧凑镜头",
                 "draw_concurrency": 2,
+                "reasoning_effort": "xhigh",
                 "default_title_display": "every_page",
                 "default_subtitle_display": "first_both",
             },
@@ -775,8 +777,16 @@ class TestFullRESTFlowAndSSE(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertEqual(updated_settings["revision"], 2)
         self.assertEqual(updated_settings["draw_concurrency"], 2)
+        self.assertEqual(updated_settings["reasoning_effort"], "xhigh")
         self.assertEqual(updated_settings["default_title_display"], "every_page")
         self.assertEqual(updated_settings["default_subtitle_display"], "first_both")
+        st, reloaded_settings = self.h.json_req("GET", "/api/settings")
+        self.assertEqual(st, 200)
+        self.assertEqual(reloaded_settings["reasoning_effort"], "xhigh")
+        for bad_effort in ("ultra", "", None, True, 123):
+            st, bad_body = self.h.json_req("PUT", "/api/settings", {"revision": 2, "reasoning_effort": bad_effort})
+            self.assertEqual(st, 422, f"should reject reasoning_effort={bad_effort!r}")
+            self.assertIn("推理深度", bad_body["error"])
         for bad_conc in (0, 5, True, "3"):
             st, bad_body = self.h.json_req("PUT", "/api/settings", {"revision": 2, "draw_concurrency": bad_conc})
             self.assertEqual(st, 422, f"should reject draw_concurrency={bad_conc!r}")

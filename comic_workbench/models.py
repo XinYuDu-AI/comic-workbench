@@ -12,6 +12,7 @@ _CODE_TOKENS = ("def ", "class ", "function ", "=>", "{", "};", "#!/")
 
 TITLE_DISPLAY_MODES = ("first_page", "every_page", "none")
 SUBTITLE_DISPLAY_MODES = ("page_override", "first_both", "global_only", "none")
+REASONING_EFFORTS: tuple[str, ...] = ("low", "medium", "high", "xhigh")
 LEGACY_TITLE_DISPLAY = "every_page"
 LEGACY_SUBTITLE_DISPLAY = "page_override"
 
@@ -24,7 +25,8 @@ DEFAULT_SYSTEM_PROMPT = (
 )
 
 DEFAULT_SETTINGS: dict[str, Any] = {
-    "codex_path": "", "model": "", "system_prompt": DEFAULT_SYSTEM_PROMPT,
+    "codex_path": "", "model": "", "reasoning_effort": "high",
+    "system_prompt": DEFAULT_SYSTEM_PROMPT,
     "personal_prompt": "", "enable_visual_review": False, "enable_auto_repair": False,
     "draw_concurrency": 3,
     "default_title_display": "first_page",

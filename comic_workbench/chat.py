@@ -174,6 +174,7 @@ class ChatService:
         req = ExecutionRequest(
             task_id=task_id or new_id(), operation=op, prompt=prompt, instructions=self._instructions(ctx),
             work_dir=self._work_tmp_dir(work_id), output_schema=schema, model=ctx["settings"]["model"] or None,
+            reasoning_effort=ctx["settings"]["reasoning_effort"],
             stage_policy=policy_for(op), limits=limits_for(op),
         )
         return validate_json_output(self.backend.start(req, _noop).text, schema)
@@ -269,6 +270,7 @@ class ChatService:
             task_id=tid, operation="discussion", prompt=prompt, instructions=self._instructions(ctx),
             work_dir=self._work_tmp_dir(work_id), images=(img_path,) if img_path else (),
             model=ctx["settings"]["model"] or None,
+            reasoning_effort=ctx["settings"]["reasoning_effort"],
             stage_policy=policy_for("discussion"), limits=limits_for("discussion"),
         )
         raw_reply = self.backend.start(req, on_event).text
@@ -354,6 +356,7 @@ class ChatService:
         req = ExecutionRequest(
             task_id=task_id or new_id(), operation="storyboard", prompt=prompt, instructions=self._instructions(ctx),
             work_dir=self._work_tmp_dir(work_id), output_schema=prompts.STORYBOARD_SCHEMA, model=ctx["settings"]["model"] or None,
+            reasoning_effort=ctx["settings"]["reasoning_effort"],
             stage_policy=policy_for("storyboard"), limits=limits_for("storyboard"),
         )
         raw_obj = validate_json_output(self.backend.start(req, _noop).text, {"type": "object"})
