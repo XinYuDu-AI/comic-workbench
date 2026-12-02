@@ -126,6 +126,27 @@
         <label for="projectTextStyleInput">共享文字与排版风格</label>
         <textarea id="projectTextStyleInput" rows="2"></textarea>
         <label class="check-row"><input id="projectAppendixInput" type="checkbox"> 生成分镜时默认附带总结附页</label>
+        <div class="sb-grid">
+          <div>
+            <label for="projectTitleDisplay">项目默认主标题</label>
+            <select id="projectTitleDisplay" class="field">
+              <option value="">跟随创作设置默认</option>
+              <option value="first_page">仅第 1 页印主标题（推荐）</option>
+              <option value="every_page">每页都印主标题</option>
+              <option value="none">不印主标题</option>
+            </select>
+          </div>
+          <div>
+            <label for="projectSubtitleDisplay">项目默认副标题</label>
+            <select id="projectSubtitleDisplay" class="field">
+              <option value="">跟随创作设置默认</option>
+              <option value="page_override">每页印本页副标题（未填用整篇副标题）</option>
+              <option value="first_both">第 1 页印整篇与本页副标题，其余页印本页</option>
+              <option value="global_only">每页只印整篇副标题</option>
+              <option value="none">不印副标题</option>
+            </select>
+          </div>
+        </div>
         <div class="counts-row">
           <label>标题候选数 <input id="projectTitlesCount" type="number" min="1" max="6" value="3"></label>
           <label>正文候选数 <input id="projectBodiesCount" type="number" min="1" max="6" value="3"></label>

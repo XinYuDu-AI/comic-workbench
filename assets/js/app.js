@@ -163,6 +163,7 @@ const settings = createSettings({
   onNotify: notify,
   onConnectionLoaded: (conn) => sidebar.renderConnection(conn),
   onConnectionUpdated: () => refreshConnection(),
+  onSettingsSaved: () => refreshWork(),
 });
 
 function renderWorkViews() {

@@ -1,5 +1,18 @@
 import { api, clear, el, reqId } from './api.js';
 
+const TITLE_DISPLAY_OPTS = [
+  ['first_page', '仅第 1 页印主标题（推荐）'],
+  ['every_page', '每页都印主标题'],
+  ['none', '不印主标题'],
+];
+const SUBTITLE_DISPLAY_OPTS = [
+  ['page_override', '每页印本页副标题（未填用整篇副标题）'],
+  ['first_both', '第 1 页印整篇与本页副标题，其余页印本页'],
+  ['global_only', '每页只印整篇副标题'],
+  ['none', '不印副标题'],
+];
+const normMode = (val, opts, fallback) => (opts.some(([v]) => v === val) ? val : fallback);
+
 function clone(v) { return JSON.parse(JSON.stringify(v)); }
 
 function computeMarks(pages) {
@@ -20,10 +33,12 @@ function nextPageKey(pages) {
   return `p${Date.now().toString(36).slice(-4)}`;
 }
 
-function blankSpec(title) {
+function blankSpec(title, defaults = {}) {
   return {
     title: title || '未命名漫画',
     subtitle: '', footer: '', core_question: '', art_direction: '',
+    title_display: normMode(defaults.title_display, TITLE_DISPLAY_OPTS, 'first_page'),
+    subtitle_display: normMode(defaults.subtitle_display, SUBTITLE_DISPLAY_OPTS, 'page_override'),
     characters: [],
     pages: [{
       page_key: 'p1', role: 'main', subtitle: '', page_label: '', purpose: '',
@@ -35,6 +50,7 @@ function blankSpec(title) {
 export function createStoryboard(cb) {
   const root = document.getElementById('paneStoryboard');
   let workId = null, workTitle = '', serverRev = 0, serverSpec = null, draftSpec = null;
+  let headerDefaults = { title_display: 'first_page', subtitle_display: 'page_override' };
   let stalePages = new Set(), pageInfoByKey = new Map(), selectedDrawPages = new Set(), prevPageStates = new Map();
   let busyPages = new Set(), dirty = false, busy = false, allPagesBusy = false, selectionUserTouched = false, lastStateSig = '';
   const isPageBusy = (pk) => allPagesBusy || busyPages.has(pk);
@@ -68,6 +84,13 @@ export function createStoryboard(cb) {
     node.addEventListener('input', () => { setter(node.value); markDirty(); });
     if (rerenderOnChange) node.addEventListener('change', () => { setter(node.value); markDirty(); drawUI(); });
     return node;
+  }
+
+  function bindSelect(opts, value, fallback, ariaLabel, setter) {
+    const sel = el('select', { className: 'field', 'aria-label': ariaLabel }, ...opts.map(([v, text]) => el('option', { value: v, text })));
+    sel.value = normMode(value, opts, fallback);
+    sel.addEventListener('change', () => { setter(sel.value); markDirty(); });
+    return sel;
   }
 
   async function saveStoryboard() {
@@ -249,7 +272,7 @@ export function createStoryboard(cb) {
     if (!draftSpec) {
       root.append(el('div', { className: 'card-empty' },
         el('p', { text: '当前还没有分镜与文案。可在左侧点击「生成分镜」，或手动创建空白分镜开始编辑。' }),
-        el('button', { type: 'button', className: 'primary', text: '+ 手动新建分镜', onClick: () => { draftSpec = blankSpec(workTitle); dirty = true; syncDefaultSelection(); drawUI(true); } }),
+        el('button', { type: 'button', className: 'primary', text: '+ 手动新建分镜', onClick: () => { draftSpec = blankSpec(workTitle, headerDefaults); dirty = true; syncDefaultSelection(); drawUI(true); } }),
       ));
       root.scrollTop = 0;
       return;
@@ -299,6 +322,8 @@ export function createStoryboard(cb) {
       el('div', { className: 'sb-grid' },
         el('div', null, el('label', { text: '漫画标题' }), bindField(el('input', { className: 'field', type: 'text', 'aria-label': '漫画标题' }), () => draftSpec.title, (v) => { draftSpec.title = v; })),
         el('div', null, el('label', { text: '副标题' }), bindField(el('input', { className: 'field', type: 'text', 'aria-label': '副标题' }), () => draftSpec.subtitle, (v) => { draftSpec.subtitle = v; })),
+        el('div', null, el('label', { text: '主标题显示' }), bindSelect(TITLE_DISPLAY_OPTS, draftSpec.title_display, 'every_page', '主标题显示', (v) => { draftSpec.title_display = v; })),
+        el('div', null, el('label', { text: '副标题显示' }), bindSelect(SUBTITLE_DISPLAY_OPTS, draftSpec.subtitle_display, 'page_override', '副标题显示', (v) => { draftSpec.subtitle_display = v; })),
         el('div', null, el('label', { text: '页脚' }), bindField(el('input', { className: 'field', type: 'text', 'aria-label': '页脚' }), () => draftSpec.footer, (v) => { draftSpec.footer = v; })),
         el('div', null, el('label', { text: '核心问题' }), bindField(el('input', { className: 'field', type: 'text', 'aria-label': '核心问题' }), () => draftSpec.core_question, (v) => { draftSpec.core_question = v; })),
       ),
@@ -340,6 +365,11 @@ export function createStoryboard(cb) {
     const prevRev = serverRev;
     workId = nextId;
     workTitle = detail?.work?.title || '';
+    const hd = detail?.header_defaults || {};
+    headerDefaults = {
+      title_display: normMode(hd.title_display, TITLE_DISPLAY_OPTS, 'first_page'),
+      subtitle_display: normMode(hd.subtitle_display, SUBTITLE_DISPLAY_OPTS, 'page_override'),
+    };
     busyPages = new Set(); allPagesBusy = false;
     if (detail?.busy_pages && typeof detail.busy_pages === 'object') {
       for (const pk of Object.keys(detail.busy_pages)) busyPages.add(pk);

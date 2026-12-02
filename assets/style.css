@@ -309,6 +309,19 @@ legend { font-weight: 600; padding: 0 6px; font-size: 13px; }
 .minor-issues[open] summary::before { transform: rotate(90deg); }
 .minor-issues .issue-list { margin: 0; padding: 0 8px 8px; }
 .minor-issues .issue-item { background: var(--paper); }
+.review-drawer { margin-top: 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); }
+.review-drawer > summary {
+  cursor: pointer; padding: 8px 11px; font-size: 13px; font-weight: 500; color: var(--muted); list-style: none;
+  display: flex; align-items: center; gap: 6px;
+}
+.review-drawer > summary::-webkit-details-marker { display: none; }
+.review-drawer > summary::before { content: "›"; display: inline-block; font-size: 15px; line-height: 1; transition: transform 0.12s ease; }
+.review-drawer[open] > summary::before { transform: rotate(90deg); }
+.review-drawer[open] > summary { color: var(--ink); border-bottom: 1px solid var(--line); }
+.review-drawer-body { padding: 10px 11px 11px; background: var(--paper); border-radius: 0 0 8px 8px; }
+.review-drawer-body > :first-child { margin-top: 0; }
+.review-drawer-body > .revise-bar:first-child { padding-top: 0; border-top: 0; }
+.revise-tip { margin: 2px 0 0; }
 .revise-bar { display: flex; flex-direction: column; gap: 7px; margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line); }
 .revise-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .revise-row input[type="text"] { flex: 1; min-width: 160px; }

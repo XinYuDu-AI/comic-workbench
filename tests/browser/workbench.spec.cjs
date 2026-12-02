@@ -71,14 +71,23 @@ test('desktop gallery images, blind text check diff, lightbox, revision, and ZIP
 
   const p1Card = page.locator('#paneGallery article[data-page-key="p1"]');
   await expect(p1Card).toContainText('疑似差异');
-  const mainIssues = p1Card.locator('> .issue-list');
+  const p1Drawer = p1Card.locator('details.review-drawer');
+  await expect(p1Drawer).toBeVisible();
+  await expect(p1Drawer).not.toHaveAttribute('open', '');
+  await expect(p1Drawer.locator('> summary')).toContainText('人工核对与手动修订');
+  await expect(p1Drawer.locator('> summary')).toContainText('文字 3 项');
+  await p1Drawer.locator('> summary').click();
+  await expect(p1Drawer).toHaveAttribute('open', '');
+  await expect(p1Drawer).toContainText('改画面或修错字可用此处；若要改台词原稿本身，建议发到讨论区或直接改分镜。');
+
+  const mainIssues = p1Drawer.locator('.review-drawer-body > .issue-list');
   await expect(mainIssues).toContainText('第 1 格 · 对白 1');
   await expect(mainIssues).toContainText('文字差异');
   await expect(p1Card).not.toContainText('panel_1.dialogue_1');
   await expect(p1Card).not.toContainText('（没有读到）');
   await expect(p1Card).not.toContainText('（原稿没有这处文字）');
 
-  const minorDetails = p1Card.locator('details.minor-issues');
+  const minorDetails = p1Drawer.locator('details.minor-issues');
   await expect(minorDetails).toBeVisible();
   await expect(minorDetails).not.toHaveAttribute('open', '');
   await expect(minorDetails.locator('summary')).toContainText('轻微提示（2 项');
@@ -90,13 +99,15 @@ test('desktop gallery images, blind text check diff, lightbox, revision, and ZIP
   const firstCheck = mainIssues.locator('.issue-item input[type="checkbox"]').first();
   await expect(firstCheck).toBeVisible();
   await firstCheck.check();
-  const noteInput = p1Card.getByLabel('p1 补充修订说明');
+  await expect(p1Drawer.locator('> summary')).toContainText('已选 1 项');
+  const noteInput = p1Drawer.getByLabel('p1 补充修订说明');
   await noteInput.fill('保留原有构图；触发命令拦截测试');
-  await p1Card.getByRole('button', { name: '按勾选问题修此页' }).click();
+  await p1Drawer.getByRole('button', { name: '按勾选问题修此页' }).click();
 
-  // Failure recovery: plain-Chinese notice + inline box, no raw zsh headline, preserved note & checkbox
-  const errBox = p1Card.locator('.page-error-box');
+  // Failure recovery: plain-Chinese notice + inline box outside drawer, drawer stays open, preserved note & checkbox
+  const errBox = p1Card.locator('> .page-error-box');
   await expect(errBox).toBeVisible({ timeout: 20000 });
+  await expect(p1Drawer).toHaveAttribute('open', '');
   await expect(errBox.locator('.notice-msg')).toContainText('自动拦下');
   await expect(errBox.locator('.notice-msg')).not.toContainText('/bin/zsh');
   await expect(errBox.locator('.notice-msg')).not.toContainText('commandExecution');
@@ -122,6 +133,7 @@ test('desktop gallery images, blind text check diff, lightbox, revision, and ZIP
   await expect(noteInput).toHaveValue('');
   await p1Card.getByRole('button', { name: '版本 2' }).click();
   await expect(p1Card).toContainText('完全一致');
+  await expect(p1Drawer.locator('> summary')).toHaveText('手动补充修订（点击展开）');
   await p1Card.getByRole('button', { name: '设为采用' }).click();
   await expect(p1Card.getByRole('button', { name: '已采用', exact: true })).toBeDisabled();
 
@@ -806,9 +818,12 @@ test('desktop gallery guided clean redraw with AI vision-refine checkbox creates
     await page.getByRole('tab', { name: '画稿与审阅' }).click();
 
     const p1Card = page.locator('#paneGallery article[data-page-key="p1"]');
-    const noteInput = p1Card.getByLabel('p1 补充修订说明');
-    const refineChk = p1Card.getByLabel('先由 AI 看图润色定位指令');
-    const guidedBtn = p1Card.getByRole('button', { name: '带说明重画此页', exact: true });
+    const p1Drawer = p1Card.locator('details.review-drawer');
+    await expect(p1Drawer).not.toHaveAttribute('open', '');
+    await p1Drawer.locator('> summary').click();
+    const noteInput = p1Drawer.getByLabel('p1 补充修订说明');
+    const refineChk = p1Drawer.getByLabel('先由 AI 看图润色定位指令');
+    const guidedBtn = p1Drawer.getByRole('button', { name: '带说明重画此页', exact: true });
 
     await expect(refineChk).not.toBeChecked();
 
@@ -974,6 +989,7 @@ test('desktop per-page independent concurrency unlocks sibling pages and shows m
 
     const p1Card = page.locator('#paneGallery article[data-page-key="p1"]');
     const app1Card = page.locator('#paneGallery article[data-page-key="app1"]');
+    await p1Card.locator('details.review-drawer > summary').click();
     await p1Card.getByLabel('p1 补充修订说明').fill('慢速并发测试：优化构图');
     await p1Card.getByRole('button', { name: '带说明重画此页', exact: true }).click();
 
@@ -994,6 +1010,165 @@ test('desktop per-page independent concurrency unlocks sibling pages and shows m
     await expect(app1Card.getByRole('button', { name: '版本 2', exact: true })).toBeVisible({ timeout: 20000 });
     await waitWorkIdle((d) => d.pages.every((p) => p.candidates.length === 2));
     await expect(page.locator('#activeJobBanner')).toBeHidden();
+    expect(errors).toEqual([]);
+  } finally {
+    await page.request.delete(`${session.base}/api/works/${encodeURIComponent(workId)}`, { headers });
+    await page.request.post(`${session.base}/api/trash/empty`, { headers, data: { kind: 'work', id: workId } });
+  }
+});
+
+test('desktop header display settings propagate across global settings, project settings, blank storyboard, and storyboard editor', async ({ page }) => {
+  test.skip(!writable, 'Only mutate isolated fixture library');
+  const errors = await openWorkbench(page);
+  const origSettings = await apiGet(page.request, '/api/settings');
+  let createdProjId = null;
+
+  try {
+    // 1. Update global settings default header display modes and verify persistence
+    await page.locator('#settingsBtn').click();
+    const dlg = page.locator('#settingsDialog');
+    await expect(dlg).toBeVisible();
+    await expect(dlg.getByLabel('新建主题默认主标题')).toHaveValue('first_page');
+    await expect(dlg.getByLabel('新建主题默认副标题')).toHaveValue('page_override');
+    await dlg.getByLabel('新建主题默认主标题').selectOption('every_page');
+    await dlg.getByLabel('新建主题默认副标题').selectOption('first_both');
+    await dlg.getByRole('button', { name: '保存设置' }).click();
+    await expect(dlg).toBeHidden();
+
+    const afterGlobal = await apiGet(page.request, '/api/settings');
+    expect(afterGlobal.default_title_display).toBe('every_page');
+    expect(afterGlobal.default_subtitle_display).toBe('first_both');
+
+    // 2. Create project overriding title_display='none' while leaving subtitle_display='' (follow global)
+    await page.locator('#newProjectBtn').click();
+    await page.locator('#projectNameInput').fill('页眉继承测试项目');
+    await page.locator('#projectTitleDisplay').selectOption('none');
+    await expect(page.locator('#projectSubtitleDisplay')).toHaveValue('');
+    await page.locator('#projectSaveBtn').click();
+    await expect(page.locator('#projectDialog')).toBeHidden();
+
+    const lib = await apiGet(page.request, '/api/library');
+    const createdProj = lib.projects.find((p) => p.name === '页眉继承测试项目');
+    expect(createdProj).toBeTruthy();
+    createdProjId = createdProj.id;
+    expect(createdProj.settings.default_title_display).toBe('none');
+    expect(createdProj.settings.default_subtitle_display).toBe('');
+
+    // Reopen project settings to confirm echo
+    const projGroup = page.locator('.project-group').filter({ hasText: '页眉继承测试项目' });
+    await projGroup.locator('summary .more-btn').click();
+    await page.getByRole('menuitem', { name: '项目设置' }).click();
+    await expect(page.locator('#projectTitleDisplay')).toHaveValue('none');
+    await expect(page.locator('#projectSubtitleDisplay')).toHaveValue('');
+    await page.locator('#projectCancelBtn').click();
+
+    // 3. Create blank work inside project -> manual blank storyboard inherits header_defaults (none / first_both)
+    await projGroup.getByRole('button', { name: '+ 新建作品' }).click();
+    await page.getByRole('tab', { name: '分镜与文案' }).click();
+    const sbPane = page.locator('#paneStoryboard');
+    await sbPane.getByRole('button', { name: '+ 手动新建分镜' }).click();
+    await expect(sbPane.getByLabel('主标题显示')).toHaveValue('none');
+    await expect(sbPane.getByLabel('副标题显示')).toHaveValue('first_both');
+
+    // 4. Edit header display modes in storyboard editor, save, and verify persistence across reload
+    await sbPane.getByLabel('主标题显示').selectOption('first_page');
+    await sbPane.getByLabel('副标题显示').selectOption('global_only');
+    await sbPane.getByLabel('第1格对白1').fill('测试页眉配置持久化');
+    await sbPane.getByRole('button', { name: '保存分镜' }).click();
+    await expect(page.locator('#notice')).toContainText('分镜已保存');
+
+    await page.reload();
+    await expect(page.locator('#connectionStatus')).toContainText('Codex 已连接');
+    await page.getByRole('tab', { name: '分镜与文案' }).click();
+    await expect(sbPane.getByLabel('主标题显示')).toHaveValue('first_page');
+    await expect(sbPane.getByLabel('副标题显示')).toHaveValue('global_only');
+    expect(errors).toEqual([]);
+  } finally {
+    if (createdProjId) {
+      await page.request.delete(`${session.base}/api/projects/${encodeURIComponent(createdProjId)}`, { headers });
+      await page.request.post(`${session.base}/api/trash/empty`, { headers, data: { kind: 'project', id: createdProjId } });
+    }
+    const cur = await apiGet(page.request, '/api/settings');
+    await page.request.put(`${session.base}/api/settings`, {
+      headers,
+      data: {
+        revision: cur.revision,
+        default_title_display: origSettings.default_title_display,
+        default_subtitle_display: origSettings.default_subtitle_display,
+      },
+    });
+  }
+});
+
+test('desktop gallery review drawer defaults collapsed, remembers toggle across candidate switch, auto-opens on note, and resets on work switch', async ({ page }) => {
+  test.skip(!writable, 'Only mutate isolated fixture library');
+  const createdRes = await page.request.post(`${session.base}/api/works`, { headers, data: { title: '审阅抽屉回归', project_id: null } });
+  expect(createdRes.ok()).toBeTruthy();
+  const workId = (await createdRes.json()).id;
+
+  const waitWorkIdle = async (predicate) => {
+    let detail = null;
+    await expect.poll(async () => {
+      detail = await apiGet(page.request, `/api/works/${encodeURIComponent(workId)}`);
+      return !detail.active_job && !(detail.active_jobs || []).length && predicate(detail);
+    }, { timeout: 20000 }).toBeTruthy();
+    return detail;
+  };
+
+  try {
+    const spec = {
+      title: '审阅抽屉回归',
+      subtitle: '默认折叠与状态记忆验证',
+      footer: '知识漫画工坊',
+      core_question: '审阅抽屉如何保持默认清爽又不丢状态？',
+      art_direction: '暖白纸面手绘线稿',
+      characters: [{ name: '馆长', appearance: '蓝色围巾的图书管理员' }],
+      pages: [{
+        page_key: 'p1', role: 'main', subtitle: '', page_label: '', purpose: '抽屉交互测试',
+        panels: [{ scene: '馆长展示索引卡片', shot_focus: '中景', dialogue: [{ speaker: '馆长', text: '先查目录再找书' }], interface_label: '目录柜', screen_text: 'O(log N)', diagram: {} }],
+      }],
+    };
+    expect((await page.request.put(`${session.base}/api/works/${encodeURIComponent(workId)}/storyboard`, { headers, data: { spec } })).ok()).toBeTruthy();
+    expect((await page.request.post(`${session.base}/api/works/${encodeURIComponent(workId)}/draw`, { headers, data: { request_id: `drawer-init-${workId}` } })).ok()).toBeTruthy();
+    await waitWorkIdle((d) => (d.pages.find((p) => p.page_key === 'p1')?.candidates.length || 0) >= 1);
+    expect((await page.request.post(`${session.base}/api/works/${encodeURIComponent(workId)}/pages/p1/redraw`, { headers, data: { request_id: `drawer-v2-${workId}` } })).ok()).toBeTruthy();
+    await waitWorkIdle((d) => (d.pages.find((p) => p.page_key === 'p1')?.candidates.length || 0) >= 2);
+
+    const errors = await openWorkbench(page);
+    await page.locator(`#libraryNav button[data-work-id="${workId}"]`).click();
+    await page.getByRole('tab', { name: '画稿与审阅' }).click();
+
+    const p1Card = page.locator('#paneGallery article[data-page-key="p1"]');
+    const drawer = p1Card.locator('details.review-drawer');
+    const summary = drawer.locator('> summary');
+    await expect(drawer).not.toHaveAttribute('open', '');
+    await expect(summary).toContainText('点击展开');
+    await expect(summary).not.toContainText('0 项');
+
+    // Expand -> switch candidate version -> stays open
+    await summary.click();
+    await expect(drawer).toHaveAttribute('open', '');
+    await p1Card.getByRole('button', { name: '版本 1', exact: true }).click();
+    await expect(drawer).toHaveAttribute('open', '');
+
+    // Collapse manually -> switch candidate version -> stays collapsed
+    await summary.click();
+    await expect(drawer).not.toHaveAttribute('open', '');
+    await p1Card.getByRole('button', { name: '版本 2', exact: true }).click();
+    await expect(drawer).not.toHaveAttribute('open', '');
+
+    // Enter note, collapse manually, switch candidate -> auto-opens because note is non-empty
+    await summary.click();
+    await drawer.getByLabel('p1 补充修订说明').fill('保留此说明以验证自动展开');
+    await summary.click();
+    await expect(drawer).not.toHaveAttribute('open', '');
+    await p1Card.getByRole('button', { name: '版本 1', exact: true }).click();
+    await expect(drawer).toHaveAttribute('open', '');
+    await expect(drawer.getByLabel('p1 补充修订说明')).toHaveValue('保留此说明以验证自动展开');
+
+    // Switch to another work -> drawer memory resets and starts collapsed
+    await selectFixtureWork(page);
+    await expect(page.locator('#paneGallery article[data-page-key="p1"] details.review-drawer')).not.toHaveAttribute('open', '');
     expect(errors).toEqual([]);
   } finally {
     await page.request.delete(`${session.base}/api/works/${encodeURIComponent(workId)}`, { headers });

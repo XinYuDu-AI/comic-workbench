@@ -871,8 +871,20 @@ class TestFullRESTFlowAndSSE(unittest.TestCase):
         self.assertEqual(st, 200)
         st, _ = self.h.json_req("PATCH", f"/api/works/{wid}", {"project_id": None})
         self.assertEqual(st, 200)
+        st, solo_detail = self.h.json_req("GET", f"/api/works/{wid}")
+        self.assertEqual(st, 200)
+        self.assertEqual(
+            solo_detail["header_defaults"],
+            {"title_display": "every_page", "subtitle_display": "first_both"},
+        )
         st, _ = self.h.json_req("PATCH", f"/api/works/{wid}", {"project_id": pid})
         self.assertEqual(st, 200)
+        st, proj_detail = self.h.json_req("GET", f"/api/works/{wid}")
+        self.assertEqual(st, 200)
+        self.assertEqual(
+            proj_detail["header_defaults"],
+            {"title_display": "first_page", "subtitle_display": "first_both"},
+        )
 
         # Chat message (streaming deltas + auto-title)
         st, chat_res = self.h.json_req(

@@ -1,5 +1,18 @@
 import { api, clear, el } from './api.js';
 
+const TITLE_OPTS = [
+  ['first_page', '仅第 1 页印主标题（推荐）'],
+  ['every_page', '每页都印主标题'],
+  ['none', '不印主标题'],
+];
+const SUBTITLE_OPTS = [
+  ['page_override', '每页印本页副标题（未填用整篇副标题）'],
+  ['first_both', '第 1 页印整篇与本页副标题，其余页印本页'],
+  ['global_only', '每页只印整篇副标题'],
+  ['none', '不印副标题'],
+];
+const normOpt = (val, opts, fallback) => (opts.some(([v]) => v === val) ? val : fallback);
+
 export function createSettings(cb) {
   const dlg = document.getElementById('settingsDialog');
   let currentSettings = null, draft = null, currentConn = null, currentRuntime = null;
@@ -11,6 +24,8 @@ export function createSettings(cb) {
       model: s.model || '', system_prompt: s.system_prompt || '', personal_prompt: s.personal_prompt || '',
       enable_visual_review: Boolean(s.enable_visual_review), enable_auto_repair: Boolean(s.enable_auto_repair),
       draw_concurrency: Number.isInteger(rawConc) && rawConc >= 1 && rawConc <= 4 ? rawConc : 3,
+      default_title_display: normOpt(s.default_title_display, TITLE_OPTS, 'first_page'),
+      default_subtitle_display: normOpt(s.default_subtitle_display, SUBTITLE_OPTS, 'page_override'),
       codex_path: s.codex_path || '',
     };
   };
@@ -64,6 +79,16 @@ export function createSettings(cb) {
       el('option', { value: '4', text: '4 页并行' }),
     );
     concSel.value = String(s.draw_concurrency || 3);
+    const titleSel = el('select', {
+      id: 'settingsDefaultTitleDisplay', className: 'field', 'aria-label': '新建主题默认主标题',
+      onChange: (e) => { if (draft) draft.default_title_display = e.target.value; },
+    }, ...TITLE_OPTS.map(([v, text]) => el('option', { value: v, text })));
+    titleSel.value = normOpt(s.default_title_display, TITLE_OPTS, 'first_page');
+    const subtitleSel = el('select', {
+      id: 'settingsDefaultSubtitleDisplay', className: 'field', 'aria-label': '新建主题默认副标题',
+      onChange: (e) => { if (draft) draft.default_subtitle_display = e.target.value; },
+    }, ...SUBTITLE_OPTS.map(([v, text]) => el('option', { value: v, text })));
+    subtitleSel.value = normOpt(s.default_subtitle_display, SUBTITLE_OPTS, 'page_override');
     const pathInput = el('input', {
       id: 'settingsCodexPath', type: 'text', className: 'field', value: s.codex_path, placeholder: '留空自动查找本机 codex',
       onInput: (e) => { if (draft) draft.codex_path = e.target.value; },
@@ -88,6 +113,8 @@ export function createSettings(cb) {
           model: modelSel.value, system_prompt: sysInput.value, personal_prompt: perInput.value,
           enable_visual_review: reviewChk.checked, enable_auto_repair: repairChk.checked,
           draw_concurrency: Number(concSel.value) || 3,
+          default_title_display: normOpt(titleSel.value, TITLE_OPTS, 'first_page'),
+          default_subtitle_display: normOpt(subtitleSel.value, SUBTITLE_OPTS, 'page_override'),
           codex_path: pathInput.value.trim(),
         };
         draft = { ...payload };
@@ -100,7 +127,7 @@ export function createSettings(cb) {
         } catch (err) { errMsg = err.message; }
         finally {
           saving = false;
-          if (saved) { dlg.close(); cb.onNotify('创作设置已保存。', 'good'); await cb.onConnectionUpdated(); }
+          if (saved) { dlg.close(); cb.onNotify('创作设置已保存。', 'good'); await cb.onConnectionUpdated(); await cb.onSettingsSaved?.(); }
           else if (dlg.open) draw();
         }
       },
@@ -134,6 +161,10 @@ export function createSettings(cb) {
         el('legend', { text: '绘制与核验开关（可选）' }),
         el('label', { for: 'settingsDrawConcurrency', text: '多页并行绘制数量' }),
         concSel,
+        el('div', { className: 'sb-grid' },
+          el('div', null, el('label', { for: 'settingsDefaultTitleDisplay', text: '新建主题默认主标题' }), titleSel),
+          el('div', null, el('label', { for: 'settingsDefaultSubtitleDisplay', text: '新建主题默认副标题' }), subtitleSel),
+        ),
         el('label', { className: 'check-row' }, reviewChk, '绘图后同时执行 5 维视觉深度复核（默认仅轻量盲读核验文字）'),
         el('label', { className: 'check-row' }, repairChk, '发现明确文字差异时自动发起一次定向修复（视觉复核建议留待人工审阅）'),
       ),

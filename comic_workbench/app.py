@@ -156,9 +156,22 @@ class WorkbenchApp:
             for j in active_jobs
             for item in j.get("pending_interactions", [])
         ]
+        ps = project["settings"] if project else {}
+        gs = self.db.get_settings()
+        td = next(
+            (v for v in (ps.get("default_title_display"), gs.get("default_title_display"), "first_page")
+             if isinstance(v, str) and v in models.TITLE_DISPLAY_MODES),
+            "first_page",
+        )
+        sd = next(
+            (v for v in (ps.get("default_subtitle_display"), gs.get("default_subtitle_display"), "page_override")
+             if isinstance(v, str) and v in models.SUBTITLE_DISPLAY_MODES),
+            "page_override",
+        )
         return {
             "work": work,
             "project": project,
+            "header_defaults": {"title_display": td, "subtitle_display": sd},
             "references": references,
             "messages": messages,
             "storyboard": storyboard,

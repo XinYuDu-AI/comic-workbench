@@ -130,6 +130,8 @@ export function createSidebar(cb) {
     $('projectPaletteInput').value = s.palette || '';
     $('projectTextStyleInput').value = s.text_style || '';
     $('projectAppendixInput').checked = Boolean(s.default_appendix);
+    if ($('projectTitleDisplay')) $('projectTitleDisplay').value = s.default_title_display || '';
+    if ($('projectSubtitleDisplay')) $('projectSubtitleDisplay').value = s.default_subtitle_display || '';
     $('projectTitlesCount').value = String(c.titles ?? 3);
     $('projectBodiesCount').value = String(c.bodies ?? 3);
     $('projectTagsCount').value = String(c.hashtags ?? 3);
@@ -222,14 +224,18 @@ export function createSidebar(cb) {
         palette: $('projectPaletteInput').value.trim(),
         text_style: $('projectTextStyleInput').value.trim(),
         default_appendix: $('projectAppendixInput').checked,
+        default_title_display: $('projectTitleDisplay')?.value || '',
+        default_subtitle_display: $('projectSubtitleDisplay')?.value || '',
         publication_counts: { titles: clamp('projectTitlesCount'), bodies: clamp('projectBodiesCount'), hashtags: clamp('projectTagsCount') },
       },
     };
     try {
+      const wasEditing = Boolean(editingProjectId);
       if (editingProjectId) await api('PATCH', `/api/projects/${encodeURIComponent(editingProjectId)}`, payload);
       else openProjects.add((await api('POST', '/api/projects', payload)).id);
       projDlg.close();
       await cb.onRefreshLibrary();
+      if (wasEditing) await cb.onRefreshWork?.();
     } catch (err) { $('projectError').textContent = err.message; }
   });
 

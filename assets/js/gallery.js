@@ -70,7 +70,7 @@ export function createGallery(cb) {
   let workId = null, projectId = null, pages = [], allPagesBusy = false;
   const busyPages = new Map(), submittingPages = new Set(), pendingByPage = new Map();
   const viewingByPage = new Map(), checkedIssues = new Map(), noteByPage = new Map();
-  const deepByPage = new Map(), refineByPage = new Map(), minorOpen = new Set(), pageErrors = new Map();
+  const deepByPage = new Map(), refineByPage = new Map(), minorOpen = new Set(), drawerOpen = new Set(), pageErrors = new Map();
   const isPageBusy = (pk) => allPagesBusy || submittingPages.has(pk) || busyPages.has(pk);
 
   const pageCards = () => [...(root.children || root.childNodes || [])].filter((n) => n?.dataset?.pageKey);
@@ -335,18 +335,38 @@ export function createGallery(cb) {
       }),
     ));
 
-    if (tc?.summary) card.append(el('p', { className: 'hint', text: `盲读比对：${tc.summary}` }));
+    const textIds = new Set((tc?.issues || []).map((i) => i?.id).filter(Boolean));
+    const textCount = issues.filter((i) => textIds.has(i.id)).length, visualCount = issues.length - textCount;
+    const countParts = [...(textCount ? [`文字 ${textCount} 项`] : []), ...(visualCount ? [`视觉 ${visualCount} 项`] : [])];
+    const countTag = countParts.length ? `（${countParts.join(' · ')}）` : '';
+    if (tc?.summary) card.append(el('p', { className: 'hint', text: `盲读比对：${tc.summary}${countTag}` }));
+    else if (cand.review?.summary) card.append(el('p', { className: 'hint', text: `5 维复核：${cand.review.summary}${countTag}` }));
+    else if (countParts.length) card.append(el('p', { className: 'hint', text: `核验发现：${countParts.join(' · ')}` }));
+
+    const errBox = renderPageError(pk);
+    if (errBox) card.append(errBox);
+
+    const summaryText = () => {
+      const parts = [...countParts, ...(selSet.size ? [`已选 ${selSet.size} 项`] : [])];
+      if (parts.length) return `人工核对与手动修订（${parts.join(' · ')}，点击展开）`;
+      return cand.review ? '5 维复核与手动修订（点击展开）' : '手动补充修订（点击展开）';
+    };
+    const drawerSummary = el('summary', { text: summaryText() });
+    const drawerBody = el('div', { className: 'review-drawer-body' });
     if (issues.length) {
       const renderRow = (iss, info) => el('label', { className: 'issue-item' },
-        el('input', { type: 'checkbox', checked: selSet.has(iss.id), onChange: (e) => (e.target.checked ? selSet.add(iss.id) : selSet.delete(iss.id)) }),
+        el('input', {
+          type: 'checkbox', checked: selSet.has(iss.id),
+          onChange: (e) => { if (e.target.checked) selSet.add(iss.id); else selSet.delete(iss.id); drawerSummary.textContent = summaryText(); },
+        }),
         el('span', { className: `pill issue-tag${info.tagCls ? ` ${info.tagCls}` : ''}`, text: info.tag }),
         el('span', { className: 'issue-text', text: info.text }),
       );
       const items = issues.map((iss) => ({ iss, info: formatIssue(iss) }));
       const major = items.filter((x) => x.info.severity !== 'minor'), minor = items.filter((x) => x.info.severity === 'minor');
-      if (major.length) card.append(el('div', { className: 'issue-list' }, major.map(({ iss, info }) => renderRow(iss, info))));
+      if (major.length) drawerBody.append(el('div', { className: 'issue-list' }, major.map(({ iss, info }) => renderRow(iss, info))));
       if (minor.length) {
-        card.append(el('details', {
+        drawerBody.append(el('details', {
           className: 'minor-issues', open: minorOpen.has(cand.id),
           onToggle: (e) => (e.target.open ? minorOpen.add(cand.id) : minorOpen.delete(cand.id)),
         },
@@ -355,23 +375,33 @@ export function createGallery(cb) {
         ));
       }
     }
-    const revBox = renderReviewBox(cand.review), errBox = renderPageError(pk);
-    if (revBox) card.append(revBox);
-    if (errBox) card.append(errBox);
+    const revBox = renderReviewBox(cand.review);
+    if (revBox) drawerBody.append(revBox);
     const refineChk = el('input', {
       type: 'checkbox', checked: Boolean(refineByPage.get(pk)),
       onChange: (e) => refineByPage.set(pk, e.target.checked),
     });
-    card.append(el('div', { className: 'revise-bar' },
+    const noteText = noteByPage.get(pk) || '';
+    drawerBody.append(el('div', { className: 'revise-bar' },
       el('div', { className: 'revise-row' },
-        el('input', { type: 'text', placeholder: '补充修订说明（可单独填写或配合勾选问题）', value: noteByPage.get(pk) || '', 'aria-label': `${pk} 补充修订说明`, onInput: (e) => noteByPage.set(pk, e.target.value) }),
+        el('input', { type: 'text', placeholder: '补充修订说明（可单独填写或配合勾选问题）', value: noteText, 'aria-label': `${pk} 补充修订说明`, onInput: (e) => noteByPage.set(pk, e.target.value) }),
         el('button', { type: 'button', className: 'sm primary', text: '按勾选问题修此页', disabled: pageBusy, onClick: () => submitRevise(pk, cand, validIds, selSet) }),
         el('button', { type: 'button', className: 'sm', text: '带说明重画此页', disabled: pageBusy, title: '不沿用旧图，按分镜与说明全新干净重画', onClick: () => submitGuidedRedraw(pk, cand, issues, selSet) }),
       ),
       el('div', { className: 'revise-options' },
         el('label', { className: 'check-inline hint', title: '开启后先让 AI 结合当前画稿润色正向空间定位指令，适合双屏或接口错位等顽固结构错误' }, refineChk, '先由 AI 看图润色定位指令'),
       ),
+      el('p', { className: 'hint revise-tip', text: '改画面或修错字可用此处；若要改台词原稿本身，建议发到讨论区或直接改分镜。' }),
     ));
+    const isDrawerOpen = drawerOpen.has(pk) || pageErrors.has(pk) || selSet.size > 0 || noteText.trim().length > 0;
+    const drawer = el('details', { className: 'review-drawer', dataset: { reviewDrawer: pk }, open: isDrawerOpen }, drawerSummary, drawerBody);
+    let lastOpen = isDrawerOpen;
+    drawer.addEventListener('toggle', () => {
+      if (drawer.open === lastOpen) return;
+      lastOpen = drawer.open;
+      if (drawer.open) drawerOpen.add(pk); else drawerOpen.delete(pk);
+    });
+    card.append(drawer);
     return card;
   }
 
@@ -427,7 +457,7 @@ export function createGallery(cb) {
     const switched = nextId !== workId;
     if (switched) {
       viewingByPage.clear(); checkedIssues.clear(); noteByPage.clear(); deepByPage.clear(); refineByPage.clear();
-      minorOpen.clear(); pageErrors.clear(); pendingByPage.clear(); submittingPages.clear();
+      minorOpen.clear(); drawerOpen.clear(); pageErrors.clear(); pendingByPage.clear(); submittingPages.clear();
     }
     workId = nextId; projectId = detail?.work?.project_id || null;
     pages = detail?.pages || [];

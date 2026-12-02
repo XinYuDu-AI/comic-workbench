@@ -15,16 +15,16 @@ const SERVER_PY = path.join(ROOT, 'comic_workbench', 'server.py');
 
 const EXPECTED_JS = ['api.js', 'markdown.js', 'sidebar.js', 'chat.js', 'storyboard.js', 'gallery.js', 'publication.js', 'settings.js', 'app.js'];
 const LINE_CAPS = {
-  'index.html': 200,
+  'index.html': 225,
   'style.css': 440,
   'js/api.js': 240,
   'js/markdown.js': 240,
   'js/sidebar.js': 280,
   'js/chat.js': 470,
-  'js/storyboard.js': 410,
-  'js/gallery.js': 460,
+  'js/storyboard.js': 440,
+  'js/gallery.js': 490,
   'js/publication.js': 240,
-  'js/settings.js': 220,
+  'js/settings.js': 245,
   'js/app.js': 370,
 };
 
@@ -3531,4 +3531,457 @@ test('chat.js renders multi-job banner with per-job cancel/progress, unlocks idl
     await p2RedrawBtn.trigger('click');
     assert.equal(calls.at(-1).url, '/api/works/w1/pages/p2/redraw');
   });
+});
+
+test('gallery.js collapses review drawer by default, counts issues accurately, remembers toggle, auto-opens on error/checked/note, and resets on work switch', async () => {
+  class DrawerEl {
+    constructor(nodeType, tagOrText) {
+      this.nodeType = nodeType;
+      this.tag = nodeType === 1 ? tagOrText.toLowerCase() : null;
+      this.data = nodeType === 3 ? String(tagOrText) : null;
+      this.className = '';
+      this.dataset = {};
+      this.attrs = {};
+      this.childNodes = [];
+      this.parentNode = null;
+      this.listeners = {};
+      this.value = '';
+      this.checked = false;
+      this.disabled = false;
+      this.hidden = false;
+      this.open = false;
+    }
+    get children() { return this.childNodes.filter((c) => c.nodeType === 1); }
+    get firstChild() { return this.childNodes[0] || null; }
+    append(...nodes) { for (const n of nodes) this.appendChild(typeof n === 'string' ? new DrawerEl(3, n) : n); }
+    appendChild(child) { child.parentNode = this; this.childNodes.push(child); return child; }
+    removeChild(child) { const i = this.childNodes.indexOf(child); if (i !== -1) { this.childNodes.splice(i, 1); child.parentNode = null; } return child; }
+    replaceWith(node) { const i = this.parentNode?.childNodes.indexOf(this) ?? -1; if (i !== -1) { node.parentNode = this.parentNode; this.parentNode.childNodes[i] = node; this.parentNode = null; } }
+    setAttribute(k, v) { this.attrs[k] = String(v); }
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+    addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
+    async trigger(type, ev = {}) { for (const fn of this.listeners[type] || []) await fn({ target: this, ...ev }); }
+    get textContent() { return this.nodeType === 3 ? this.data : this.childNodes.map((c) => c.textContent).join(''); }
+    set textContent(v) { this.childNodes = v === '' ? [] : [new DrawerEl(3, String(v))]; }
+  }
+
+  const paneGallery = new DrawerEl(1, 'div');
+  const prevDoc = globalThis.document;
+  const prevFetch = globalThis.fetch;
+  globalThis.document = {
+    getElementById: (id) => (id === 'paneGallery' ? paneGallery : null),
+    createElement: (tag) => new DrawerEl(1, tag),
+    createTextNode: (text) => new DrawerEl(3, text),
+  };
+  globalThis.fetch = async () => ({ ok: false, status: 404, headers: { get: () => '' }, blob: async () => ({}) });
+
+  try {
+    const { createGallery } = await loadGalleryModule();
+    const gallery = createGallery({ onNotify: () => {}, onRefreshWork: async () => {}, onOpenLightbox: () => {} });
+    const cardOf = (pk) => paneGallery.children.find((c) => c.dataset.pageKey === pk);
+    const drawerOf = (pk) => findElements(cardOf(pk), 'details').find((d) => d.dataset.reviewDrawer === pk);
+    const summaryOf = (pk) => drawerOf(pk).children.find((c) => c.tag === 'summary');
+    const byClass = (node, cls) => findElements(node).filter((n) => n.className.split(/\s+/).includes(cls));
+
+    const detail = {
+      work: { id: 'w-drawer', project_id: null },
+      pages: [
+        {
+          page_key: 'p1', display_mark: '1/3', role: 'main', image_attempts: 1, adopted_candidate_id: 'c1',
+          candidates: [
+            {
+              id: 'c1',
+              text_check: {
+                decision: 'differ', summary: '发现文字差异',
+                issues: [
+                  { id: 't1', kind: 'difference', severity: 'major', location: 'panel_1.dialogue_1', observed: '错', expected: '对' },
+                  { id: 't2', kind: 'decorative_symbol', severity: 'minor', location: '画面中未能确认的文字', observed: '>', expected: '' },
+                ],
+              },
+              review: {
+                decision: 'change', summary: '构图需微调', checks: [{ requirement: 'composition', status: 'change', evidence: '遮挡' }],
+                issues: [{ id: 'v1', requirement: 'composition', location: '第 1 格', observed: '遮挡', expected: '移开' }],
+              },
+            },
+            { id: 'c1-old', text_check: { decision: 'pass', summary: '全部准确', issues: [] }, review: null },
+          ],
+        },
+        {
+          page_key: 'p2', display_mark: '2/3', role: 'main', image_attempts: 1, adopted_candidate_id: 'c2',
+          candidates: [{ id: 'c2', text_check: { decision: 'pass', summary: '全部一致', issues: [] }, review: { decision: 'pass', summary: '通过', checks: [], issues: [] } }],
+        },
+        {
+          page_key: 'p3', display_mark: '3/3', role: 'main', image_attempts: 1, adopted_candidate_id: 'c3',
+          candidates: [{ id: 'c3', text_check: { decision: 'pass', summary: '全部一致', issues: [] }, review: null }],
+        },
+      ],
+    };
+    gallery.render(detail);
+
+    // 1. Default collapsed across all 3 cards with accurate titles & counts (never '0 项')
+    assert.equal(drawerOf('p1').open, false);
+    assert.equal(summaryOf('p1').textContent, '人工核对与手动修订（文字 2 项 · 视觉 1 项，点击展开）');
+    assert.ok(cardOf('p1').textContent.includes('盲读比对：发现文字差异（文字 2 项 · 视觉 1 项）'));
+    assert.ok(drawerOf('p1').textContent.includes('改画面或修错字可用此处；若要改台词原稿本身，建议发到讨论区或直接改分镜。'));
+    assert.equal(byClass(drawerOf('p1'), 'issue-list').length, 2, 'major and minor lists stay inside review drawer');
+    assert.equal(byClass(drawerOf('p1'), 'panel-box').length, 1, '5-dim review card stays inside review drawer');
+    assert.equal(byClass(drawerOf('p1'), 'revise-bar').length, 1, 'revise bar stays inside review drawer');
+
+    assert.equal(drawerOf('p2').open, false);
+    assert.equal(summaryOf('p2').textContent, '5 维复核与手动修订（点击展开）');
+    assert.ok(!summaryOf('p2').textContent.includes('0 项'));
+
+    assert.equal(drawerOf('p3').open, false);
+    assert.equal(summaryOf('p3').textContent, '手动补充修订（点击展开）');
+    assert.ok(!summaryOf('p3').textContent.includes('0 项'));
+
+    // 2. Manual open remembered across candidate switch & same-work refresh; manual close remembered
+    drawerOf('p1').open = true;
+    await drawerOf('p1').trigger('toggle');
+    await findElements(cardOf('p1'), 'button').find((b) => b.textContent === '版本 1').trigger('click');
+    assert.equal(drawerOf('p1').open, true, 'manual open must survive candidate switch');
+    assert.equal(summaryOf('p1').textContent, '手动补充修订（点击展开）');
+    await findElements(cardOf('p1'), 'button').find((b) => b.textContent === '版本 2（已采用）').trigger('click');
+    assert.equal(drawerOf('p1').open, true);
+
+    drawerOf('p1').open = false;
+    await drawerOf('p1').trigger('toggle');
+    gallery.render(detail);
+    assert.equal(drawerOf('p1').open, false, 'manual close must be remembered on refresh');
+
+    // 3. Checked issue updates summary live and auto-opens drawer on re-render
+    const p1IssueChk = byClass(drawerOf('p1'), 'issue-item')[0].children.find((c) => c.tag === 'input');
+    p1IssueChk.checked = true;
+    await p1IssueChk.trigger('change');
+    assert.equal(summaryOf('p1').textContent, '人工核对与手动修订（文字 2 项 · 视觉 1 项 · 已选 1 项，点击展开）');
+    gallery.render(detail);
+    assert.equal(drawerOf('p1').open, true, 'checked issue must auto-open drawer');
+
+    // 4. Non-empty note auto-opens p2 drawer
+    const p2Note = findElements(drawerOf('p2'), 'input').find((i) => i.attrs.type === 'text');
+    p2Note.value = '把背景调暖一点';
+    await p2Note.trigger('input');
+    gallery.render(detail);
+    assert.equal(drawerOf('p2').open, true, 'non-empty note must auto-open drawer');
+
+    // 5. Failure error box renders OUTSIDE drawer (always visible) AND auto-opens p3 drawer
+    gallery.onJobFinished({
+      work_id: 'w-drawer',
+      job: { id: 'j-fail', kind: 'revise', status: 'failed', error: '网络超时', snapshot: { page_keys: ['p3'], source_candidate_id: 'c3' } },
+    });
+    const p3ErrBoxes = cardOf('p3').children.filter((c) => c.className.split(/\s+/).includes('page-error-box'));
+    assert.equal(p3ErrBoxes.length, 1, 'error box must remain visible directly on card outside drawer');
+    assert.equal(drawerOf('p3').open, true, 'page error must auto-open drawer');
+
+    // 6. Switching work resets drawerOpen memory so new work starts collapsed
+    gallery.render({
+      work: { id: 'w-other', project_id: null },
+      pages: [{ page_key: 'p1', display_mark: '1/1', role: 'main', image_attempts: 1, adopted_candidate_id: 'cx', candidates: [{ id: 'cx', text_check: null, review: null }] }],
+    });
+    assert.equal(drawerOf('p1').open, false, 'work switch must reset drawerOpen state');
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test('settings.js loads, normalizes, edits, and saves default header display options and triggers onSettingsSaved', async () => {
+  class SetEl {
+    constructor(nodeType, tagOrText) {
+      this.nodeType = nodeType;
+      this.tag = nodeType === 1 ? tagOrText.toLowerCase() : null;
+      this.data = nodeType === 3 ? String(tagOrText) : null;
+      this.className = '';
+      this.dataset = {};
+      this.attrs = {};
+      this.childNodes = [];
+      this.listeners = {};
+      this.value = '';
+      this.checked = false;
+      this.disabled = false;
+      this.open = false;
+    }
+    get firstChild() { return this.childNodes[0] || null; }
+    append(...nodes) { for (const n of nodes) this.childNodes.push(typeof n === 'string' ? new SetEl(3, n) : n); }
+    removeChild(child) { const i = this.childNodes.indexOf(child); if (i !== -1) this.childNodes.splice(i, 1); return child; }
+    setAttribute(k, v) { this.attrs[k] = String(v); }
+    addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
+    async trigger(type, ev = {}) { for (const fn of this.listeners[type] || []) await fn({ target: this, preventDefault() {}, ...ev }); }
+    showModal() { this.open = true; }
+    close() { this.open = false; }
+    get textContent() { return this.nodeType === 3 ? this.data : this.childNodes.map((c) => c.textContent).join(''); }
+    set textContent(v) { this.childNodes = v === '' ? [] : [new SetEl(3, String(v))]; }
+  }
+
+  const dlg = new SetEl(1, 'dialog');
+  const prevDoc = globalThis.document;
+  const prevFetch = globalThis.fetch;
+  const putPayloads = [];
+  let savedCb = 0;
+
+  globalThis.document = {
+    getElementById: (id) => (id === 'settingsDialog' ? dlg : null),
+    createElement: (tag) => new SetEl(1, tag),
+    createTextNode: (text) => new SetEl(3, text),
+  };
+  globalThis.fetch = async (url, opts = {}) => {
+    const method = opts.method || 'GET';
+    if (method === 'GET' && url === '/api/settings') {
+      return jsonResp({
+        revision: 4, model: '', system_prompt: 'sys', personal_prompt: '',
+        enable_visual_review: false, enable_auto_repair: false, draw_concurrency: 3,
+        default_title_display: 'invalid_val', default_subtitle_display: 'first_both', codex_path: '',
+      });
+    }
+    if (method === 'GET' && url === '/api/runtime') return jsonResp({ build: { label: 'test' } });
+    if (method === 'GET' && url === '/api/connection') return jsonResp({ ready: true, models: [] });
+    if (method === 'PUT' && url === '/api/settings') {
+      const body = JSON.parse(opts.body);
+      putPayloads.push(body);
+      return jsonResp({ ...body, revision: 5 });
+    }
+    return jsonResp({});
+  };
+
+  try {
+    const { createSettings } = await import(buildModuleDataUrl('settings.js', new Map(), `set-hdr-${Date.now()}`));
+    const settings = createSettings({
+      onNotify: () => {},
+      onConnectionLoaded: () => {},
+      onConnectionUpdated: async () => {},
+      onSettingsSaved: async () => { savedCb += 1; },
+    });
+    await settings.open();
+
+    const titleSel = findElements(dlg, 'select').find((s) => s.attrs.id === 'settingsDefaultTitleDisplay');
+    const subSel = findElements(dlg, 'select').find((s) => s.attrs.id === 'settingsDefaultSubtitleDisplay');
+    assert.ok(titleSel && subSel);
+    assert.equal(titleSel.value, 'first_page', 'invalid title_display must fall back to first_page');
+    assert.equal(subSel.value, 'first_both');
+    assert.deepEqual(findElements(titleSel, 'option').map((o) => [o.value, o.textContent]), [
+      ['first_page', '仅第 1 页印主标题（推荐）'],
+      ['every_page', '每页都印主标题'],
+      ['none', '不印主标题'],
+    ]);
+    assert.deepEqual(findElements(subSel, 'option').map((o) => [o.value, o.textContent]), [
+      ['page_override', '每页印本页副标题（未填用整篇副标题）'],
+      ['first_both', '第 1 页印整篇与本页副标题，其余页印本页'],
+      ['global_only', '每页只印整篇副标题'],
+      ['none', '不印副标题'],
+    ]);
+
+    titleSel.value = 'none';
+    await titleSel.trigger('change');
+    subSel.value = 'global_only';
+    await subSel.trigger('change');
+    await findElements(dlg, 'form')[0].trigger('submit');
+
+    assert.equal(putPayloads.length, 1);
+    assert.equal(putPayloads[0].default_title_display, 'none');
+    assert.equal(putPayloads[0].default_subtitle_display, 'global_only');
+    assert.equal(savedCb, 1);
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test('sidebar.js project dialog reads and submits default_title_display and default_subtitle_display', async () => {
+  class SideEl {
+    constructor(tag = 'div') {
+      this.nodeType = 1;
+      this.tag = tag;
+      this.className = '';
+      this.dataset = {};
+      this.attrs = {};
+      this.childNodes = [];
+      this.listeners = {};
+      this.style = {};
+      this.value = '';
+      this.checked = false;
+      this.disabled = false;
+      this.hidden = false;
+      this.open = false;
+      this.files = [];
+    }
+    get firstChild() { return this.childNodes[0] || null; }
+    append(...nodes) { for (const n of nodes) this.childNodes.push(n); }
+    removeChild(child) { const i = this.childNodes.indexOf(child); if (i !== -1) this.childNodes.splice(i, 1); return child; }
+    setAttribute(k, v) { this.attrs[k] = String(v); }
+    addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
+    async trigger(type, ev = {}) { for (const fn of this.listeners[type] || []) await fn({ target: this, preventDefault() {}, stopPropagation() {}, ...ev }); }
+    showModal() { this.open = true; }
+    close() { this.open = false; }
+    contains() { return false; }
+    querySelectorAll() { return []; }
+    get textContent() { return this._text || ''; }
+    set textContent(v) { this._text = String(v); }
+  }
+
+  const ids = [
+    'libraryNav', 'trashBtn', 'connectionStatus', 'actionMenu', 'projectDialog', 'workDialog', 'trashDialog',
+    'newWorkBtn', 'newProjectBtn', 'projectCancelBtn', 'workCancelBtn', 'trashCloseBtn', 'emptyTrashBtn',
+    'uploadProjectRefBtn', 'projectForm', 'workForm', 'projectDialogTitle', 'projectError', 'projectNameInput',
+    'projectDescInput', 'projectCharsInput', 'projectPaletteInput', 'projectTextStyleInput', 'projectAppendixInput',
+    'projectTitleDisplay', 'projectSubtitleDisplay', 'projectTitlesCount', 'projectBodiesCount', 'projectTagsCount',
+    'projectRefsFieldset', 'projectRefsList', 'projectRefFile', 'projectRefMode',
+  ];
+  const els = Object.fromEntries(ids.map((id) => [id, new SideEl()]));
+  const prevDoc = globalThis.document;
+  const prevFetch = globalThis.fetch;
+  const calls = [];
+  let refreshWorkCount = 0;
+
+  globalThis.document = {
+    getElementById: (id) => els[id] || null,
+    createElement: (tag) => new SideEl(tag),
+    createTextNode: (t) => ({ nodeType: 3, textContent: String(t) }),
+    addEventListener: () => {},
+  };
+  globalThis.fetch = async (url, opts = {}) => {
+    const body = opts.body ? JSON.parse(opts.body) : null;
+    calls.push({ method: opts.method || 'GET', url, body });
+    return jsonResp({ id: 'proj-new', ...(body || {}) });
+  };
+
+  try {
+    const { createSidebar } = await import(buildModuleDataUrl('sidebar.js', new Map(), `side-hdr-${Date.now()}`));
+    const sidebar = createSidebar({
+      onSelectWork: () => {}, onCreateWork: () => {}, onDeleteWork: () => {}, onDeleteProject: () => {},
+      onRefreshLibrary: async () => {}, onRefreshWork: async () => { refreshWorkCount += 1; },
+      onConfirm: async () => true, onOpenLightbox: () => {},
+    });
+
+    // Edit existing project -> echoes saved settings & PATCHes updated header defaults + refreshes active work
+    sidebar.openProjectDialog({
+      id: 'p-1', name: '专栏 A', description: '说明', references: [],
+      settings: { default_title_display: 'every_page', default_subtitle_display: '', publication_counts: { titles: 3, bodies: 3, hashtags: 3 } },
+    });
+    assert.equal(els.projectTitleDisplay.value, 'every_page');
+    assert.equal(els.projectSubtitleDisplay.value, '');
+    els.projectTitleDisplay.value = 'none';
+    els.projectSubtitleDisplay.value = 'first_both';
+    await els.projectForm.trigger('submit');
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].method, 'PATCH');
+    assert.equal(calls[0].url, '/api/projects/p-1');
+    assert.equal(calls[0].body.settings.default_title_display, 'none');
+    assert.equal(calls[0].body.settings.default_subtitle_display, 'first_both');
+    assert.equal(refreshWorkCount, 1);
+
+    // Create new project -> defaults to empty (follow global)
+    sidebar.openProjectDialog(null);
+    assert.equal(els.projectTitleDisplay.value, '');
+    assert.equal(els.projectSubtitleDisplay.value, '');
+    els.projectNameInput.value = '新系列';
+    els.projectTitleDisplay.value = 'first_page';
+    await els.projectForm.trigger('submit');
+    assert.equal(calls[1].method, 'POST');
+    assert.equal(calls[1].body.settings.default_title_display, 'first_page');
+    assert.equal(calls[1].body.settings.default_subtitle_display, '');
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test('storyboard.js echoes legacy header defaults, edits & saves header display modes, and inherits header_defaults on manual blank spec', async () => {
+  class SbEl {
+    constructor(nodeType, tagOrText) {
+      this.nodeType = nodeType;
+      this.tag = nodeType === 1 ? tagOrText.toLowerCase() : null;
+      this.data = nodeType === 3 ? String(tagOrText) : null;
+      this.className = '';
+      this.dataset = {};
+      this.attrs = {};
+      this.childNodes = [];
+      this.listeners = {};
+      this.value = '';
+      this.checked = false;
+      this.disabled = false;
+      this.hidden = false;
+      this.scrollTop = 0;
+    }
+    get firstChild() { return this.childNodes[0] || null; }
+    append(...nodes) { for (const n of nodes) this.childNodes.push(typeof n === 'string' ? new SbEl(3, n) : n); }
+    appendChild(child) { this.childNodes.push(child); return child; }
+    removeChild(child) { const i = this.childNodes.indexOf(child); if (i !== -1) this.childNodes.splice(i, 1); return child; }
+    querySelector() { return null; }
+    setAttribute(k, v) { this.attrs[k] = String(v); }
+    addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
+    async trigger(type, ev = {}) { for (const fn of this.listeners[type] || []) await fn({ target: this, ...ev }); }
+    get textContent() { return this.nodeType === 3 ? this.data : this.childNodes.map((c) => c.textContent).join(''); }
+    set textContent(v) { this.childNodes = v === '' ? [] : [new SbEl(3, String(v))]; }
+  }
+
+  const paneStoryboard = new SbEl(1, 'div');
+  const prevDoc = globalThis.document;
+  const prevFetch = globalThis.fetch;
+  const puts = [];
+  globalThis.document = {
+    getElementById: (id) => (id === 'paneStoryboard' ? paneStoryboard : null),
+    createElement: (tag) => new SbEl(1, tag),
+    createTextNode: (text) => new SbEl(3, text),
+  };
+  globalThis.fetch = async (url, opts = {}) => {
+    const body = opts.body ? JSON.parse(opts.body) : null;
+    if (opts.method === 'PUT') puts.push({ url, body });
+    return jsonResp({ revision: 2, spec: body?.spec, stale_pages: [] });
+  };
+
+  try {
+    const { createStoryboard } = await import(buildModuleDataUrl('storyboard.js', new Map(), `sb-hdr-${Date.now()}`));
+    const sb = createStoryboard({ onNotify: () => {}, onRefreshWork: async () => {}, onSwitchTab: () => {} });
+    const getSel = (label) => findElements(paneStoryboard, 'select').find((s) => s.attrs['aria-label'] === label);
+
+    // 1. Legacy storyboard without title_display/subtitle_display -> falls back to every_page / page_override
+    sb.render({
+      work: { id: 'w-legacy', title: '老分镜' },
+      header_defaults: { title_display: 'first_page', subtitle_display: 'none' },
+      storyboard: {
+        revision: 1, stale_pages: [],
+        spec: {
+          title: '老分镜', subtitle: '', footer: '', core_question: '', art_direction: '', characters: [],
+          pages: [{ page_key: 'p1', role: 'main', subtitle: '', page_label: '', purpose: '一', panels: [{ scene: '1', shot_focus: '', dialogue: [], screen_text: '', interface_label: '', diagram: {} }] }],
+        },
+      },
+      pages: [{ page_key: 'p1', has_current_candidate: false, stale: false, candidates: [] }],
+    });
+    assert.equal(getSel('主标题显示').value, 'every_page');
+    assert.equal(getSel('副标题显示').value, 'page_override');
+    assert.equal(sb.isDirty(), false);
+
+    // Edit both selects -> markDirty & submit in PUT /storyboard
+    getSel('主标题显示').value = 'none';
+    await getSel('主标题显示').trigger('change');
+    assert.equal(sb.isDirty(), true);
+    getSel('副标题显示').value = 'global_only';
+    await getSel('副标题显示').trigger('change');
+    const saveBtn = findElements(paneStoryboard, 'button').find((b) => b.dataset.saveBtn === '1');
+    await saveBtn.trigger('click');
+    assert.equal(puts.length, 1);
+    assert.equal(puts[0].body.spec.title_display, 'none');
+    assert.equal(puts[0].body.spec.subtitle_display, 'global_only');
+
+    // 2. Empty work with header_defaults -> '+ 手动新建分镜' inherits header_defaults
+    sb.render({
+      work: { id: 'w-blank', title: '空白作品' },
+      header_defaults: { title_display: 'none', subtitle_display: 'first_both' },
+      storyboard: null,
+      pages: [],
+    });
+    await findElements(paneStoryboard, 'button').find((b) => b.textContent === '+ 手动新建分镜').trigger('click');
+    assert.equal(getSel('主标题显示').value, 'none');
+    assert.equal(getSel('副标题显示').value, 'first_both');
+    assert.equal(sb.isDirty(), true);
+
+    // 3. Empty work without header_defaults -> falls back to first_page / page_override
+    sb.render({ work: { id: 'w-blank-2', title: '无默认作品' }, storyboard: null, pages: [] });
+    await findElements(paneStoryboard, 'button').find((b) => b.textContent === '+ 手动新建分镜').trigger('click');
+    assert.equal(getSel('主标题显示').value, 'first_page');
+    assert.equal(getSel('副标题显示').value, 'page_override');
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.fetch = prevFetch;
+  }
 });

@@ -29,18 +29,18 @@ comic-workbench/
 | `comic_workbench/__init__.py` | 极简包命名空间入口与包级文档说明（版本号 `1.0.1` 维护在 `pyproject.toml` 与 `scripts/package_desktop.py`）。 |
 | `comic_workbench/__main__.py` | `python -m comic_workbench` 模块执行入口，转发至 `cli.main()`。 |
 | `comic_workbench/cli.py` | 跨平台本地 CLI 入口：按平台解析默认数据目录（macOS / XDG Linux / `COMIC_DATA_ROOT`）、单实例文件锁、已有实例构建摘要核对、随机令牌会话文件（`0600`）与浏览器拉起。 |
-| `comic_workbench/models.py` | 纯领域模型：设置默认值、项目共用设定、分镜校验（每篇 1–6 页）、正文（`1/N`）与附页独立编号、文字要求提取、稳定 JSON 与内容指纹。不依赖数据库、HTTP 或 AI。 |
-| `comic_workbench/db.py` | SQLite 12 表结构（含 `messages.meta_json` 无损增量列，保持 `schema_version = 1`）、线程安全锁与嵌套事务（`BEGIN IMMEDIATE` / `SAVEPOINT`）、原子文件写入、设置项校验（含 `draw_concurrency` 1–4），以及旧版含 `workbench.json` 目录与非空旧版 0.8.x 数据库拒绝保护。 |
+| `comic_workbench/models.py` | 纯领域模型：设置默认值（含全局默认主/副标题显示模式）、项目共用设定（含可覆盖的页眉默认）、分镜校验（每篇 1–6 页，含 `title_display` / `subtitle_display` 与旧分镜兼容回落）、正文（`1/N`）与附页独立编号、按页眉策略提取文字要求、稳定 JSON 与内容指纹。不依赖数据库、HTTP 或 AI。 |
+| `comic_workbench/db.py` | SQLite 12 表结构（含 `messages.meta_json` 无损增量列，保持 `schema_version = 1`）、线程安全锁与嵌套事务（`BEGIN IMMEDIATE` / `SAVEPOINT`）、原子文件写入、设置项校验（含 `draw_concurrency` 1–4 与 `default_title_display` / `default_subtitle_display`），以及旧版含 `workbench.json` 目录与非空旧版 0.8.x 数据库拒绝保护。 |
 | `comic_workbench/backend.py` | 薄的 `ExecutionBackend` 抽象协议、`BackendRegistry` 注册表、`StagePolicy` 阶段能力策略、`ExecutionLimits`、`OutputGuard` 流式输出守卫、有界 JSON Schema 严格校验与异常定义；不绑定厂商实现。 |
 | `comic_workbench/codex.py` | 内置本机 Codex App Server 适配器：CLI 探测、模型列表与连接检查、只读沙箱与阶段命令防护（拦截越权命令、文件修改与排版代码尝试）、流式事件、交互审批与图片结果交接；沿用 ChatGPT 订阅登录，拒绝 API Key 计费模式。 |
 | `comic_workbench/prompts.py` | 讨论（含附带画稿看图诊断与 `[[ACTION: {...}]]` 动作标记提取）、首回合自动短标题、分镜生成/单页重写（含物理常识与镜头可画性规范）、原生整页绘图/带说明干净重画/按勾选修订（含正向器物结构约束）、AI 看图润色定位指令（`REVISION_REFINE_SCHEMA`）、盲读字、可选 5 维视觉复核（含物理常识核查与无参考图修正）与发布文案的提示词和结构化输出契约。 |
 | `comic_workbench/text_check.py` | 独立盲读（不含正确文案，契约版本 `contract: 2`）结果解析与程序比对：视觉换行按同对象/同格及空格续行合并、支持跨格分格号单调顺延消歧与位置偏差（`panel_mismatch`）检测、消除矛盾的成对漏字/多字误报、保留重复次数、严格比对编号/日期/状态词/代码缩进/说话人，区分主要差异与轻微目视提示（`uncertain_match`、`decorative_symbol`）；同时负责可选 5 维视觉复核结果解析与证据绑定校验。 |
 | `comic_workbench/library.py` | 项目与作品 CRUD、参考图管理（上限 8MB，Pillow 校验格式与尺寸，支持 `appearance`/`style`/`composition` 用途及从已有已采用画稿一键复用）、统一废纸篓恢复与清空、极简设置管理（乐观锁版本号校验）。 |
-| `comic_workbench/chat.py` | 流式构思讨论、审稿联动「带图发到讨论区」看图诊断（附带候选原图及本页分镜/核验问题，持久化 `messages.meta_json` 附图元信息与一键动作方案）、输入草稿与参考材料保存、首回合自动短标题、分镜生成/编辑/单页重写、发布文案多候选生成、手工追加候选与自由混搭选用。 |
+| `comic_workbench/chat.py` | 流式构思讨论、审稿联动「带图发到讨论区」看图诊断（附带候选原图及本页分镜/核验问题，带跨页历史隔离防止他页问题串扰，持久化 `messages.meta_json` 附图元信息与一键动作方案）、输入草稿与参考材料保存、首回合自动短标题、分镜生成（自动继承项目/全局默认页眉策略）/编辑/单页重写、发布文案多候选生成、手工追加候选与自由混搭选用。 |
 | `comic_workbench/pipeline.py` | 支持按页独立并发与共享并发池的原生生产流水线：启动前冻结分镜/设置/参考图快照、同页互斥（`_busy_pages`）跨页并发、全站共享动态并发槽位（`_page_slot` 实时读取 `draw_concurrency` 1–4，满槽自动入队 `queued` 并随空位释放自动转 `running`）、每页独立工作目录与单页失败隔离、默认跳过已有当前分镜最新候选的页、轻量盲读文字核验、按勾选问题定向修订、带说明干净重画（不沿用破损旧图）、可选 AI 看图润色定位指令、可选 5 维视觉复核与仅针对明确文字差异的单次自动修复、候选采用、支持单任务（含排队中任务）独立取消与重启中断恢复。 |
 | `comic_workbench/export.py` | 固定采用版本快照与内容指纹计算；生成包含当前采用画稿、分镜原稿、发布文案候选与选用状态、核验记录的 ZIP 包。 |
 | `comic_workbench/runtime.py` | 无凭据的运行与构建身份（`content_digest` 覆盖 `comic_workbench/`、`assets/` 与非测试 `scripts/`），供启动器与界面核对运行副本。 |
-| `comic_workbench/app.py` | 薄应用门面 `WorkbenchApp`，组装 `Database`、后台适配器、`LibraryService`、`ChatService`、`ExportService`、`ProductionPipeline` 与事件回调，提供作品详情聚合视图（含 `active_jobs`、`busy_pages`、兼容字段 `active_job` 与按任务路由的 `pending_interactions`）与安全退出检查。 |
+| `comic_workbench/app.py` | 薄应用门面 `WorkbenchApp`，组装 `Database`、后台适配器、`LibraryService`、`ChatService`、`ExportService`、`ProductionPipeline` 与事件回调，提供作品详情聚合视图（含 `header_defaults`、`active_jobs`、`busy_pages`、兼容字段 `active_job` 与按任务路由的 `pending_interactions`）与安全退出检查。 |
 | `comic_workbench/sse.py` | 线程安全 `SSEHub`，管理订阅队列、心跳与关闭哨兵，向浏览器实时推送流式回复、任务进度、候选返回与状态变更。 |
 | `comic_workbench/server.py` | 多线程回环 `WorkbenchServer` / `WorkbenchHandler`：严格校验 `127.0.0.1` Host、Origin、Bearer 令牌与 CSP，提供静态资源白名单、REST API 与 `GET /api/events` SSE 长连接。 |
 
@@ -51,12 +51,12 @@ comic-workbench/
 | `assets/index.html`、`assets/style.css` | 暖白三栏 + 窄屏抽屉界面骨架与样式，无内联脚本与内联样式。 |
 | `assets/js/api.js` | 鉴权 REST 请求、SSE 流解析、文件下载、鉴权图片加载与安全 DOM 构建辅助函数 `el()` / `clear()`（严禁 `innerHTML`）。 |
 | `assets/js/markdown.js` | 零依赖安全 Markdown 渲染器（用于讨论区实时流式回复与历史消息）：支持标题、段落、引用、有序/无序列表、围栏代码块、行内代码、加粗/斜体与仅限 `http/https` 的安全外链，全部通过原生 DOM 节点构建。 |
-| `assets/js/sidebar.js` | 侧栏作品目录、项目折叠、上下文操作菜单、项目/作品对话框与废纸篓管理。 |
+| `assets/js/sidebar.js` | 侧栏作品目录、项目折叠、上下文操作菜单、项目/作品对话框（含项目默认主/副标题显示配置）与废纸篓管理。 |
 | `assets/js/chat.js` | 流式构思讨论消息流、审稿联动附带画稿缩略图预览与按页解锁的一键动作卡（「可执行修改方案」三选一执行）、输入草稿自动保存、本篇参考材料与参考图抽屉、多任务审批路由（`job_id`）与多任务独立进度/排队状态/单任务「停止」横幅。 |
-| `assets/js/storyboard.js` | 分镜与文案编辑器（正文 `1/N` 与附页独立编号）、保存分镜、单页重写、每页状态标记与精准勾选绘制（「仅选待绘」「全选/取消全选」「绘制选中页」仅受所选页忙碌态约束）及按页解锁的单页「绘制此页」直画。 |
-| `assets/js/gallery.js` | 逐页画稿卡片（按页展示 `排队中…`/`绘制中…`/`修订中…`/`重画中…`/`核对中…` 胶囊并仅锁定当前忙碌页按钮，其余页随时可并发发起修订/重画/核对）、候选版本原地切换与滚动锚点保持、大图灯箱、分级盲读核验列表（含位置偏差 `panel_mismatch` 等主要差异与可折叠轻微提示）、可选 5 维复核展示、按勾选修订、「带说明重画此页」与可选 AI 看图润色定位、「发到讨论区诊断」，以及失败后的意见/勾选保留与一键重试。 |
+| `assets/js/storyboard.js` | 分镜与文案编辑器（正文 `1/N` 与附页独立编号、单作品主/副标题显示方式编辑与空白分镜继承 `header_defaults`）、保存分镜、单页重写、每页状态标记与精准勾选绘制（「仅选待绘」「全选/取消全选」「绘制选中页」仅受所选页忙碌态约束）及按页解锁的单页「绘制此页」直画。 |
+| `assets/js/gallery.js` | 逐页画稿卡片（按页展示 `排队中…`/`绘制中…`/`修订中…`/`重画中…`/`核对中…` 胶囊并仅锁定当前忙碌页按钮，其余页随时可并发发起修订/重画/核对）、候选版本原地切换与滚动锚点保持、大图灯箱、常显主操作栏/一行摘要/失败重试与默认折叠的「人工核对与手动修订」抽屉（收纳分级盲读核验列表、可折叠轻微提示、5 维复核详情与手动修订/带说明重画/AI 看图润色定位，支持展开状态记忆与错误/已勾/已填说明自动展开）。 |
 | `assets/js/publication.js` | 发布文案多候选生成、手工改写追加与标题/正文/标签自由混搭选用。 |
-| `assets/js/settings.js` | 本机 Codex 连接检测、可用模型查询、多页并行绘制数量（1–4，默认 3）、系统/个人默认说明、深度复核与明确文字差异自动修复开关、运行详情展示。 |
+| `assets/js/settings.js` | 本机 Codex 连接检测、可用模型查询、多页并行绘制数量（1–4，默认 3）、新建主题默认主/副标题显示方式、系统/个人默认说明、深度复核与明确文字差异自动修复开关、运行详情展示。 |
 | `assets/js/app.js` | 顶层应用协调器，统一连接 SSE、派发事件、管理窄屏视图切换、ZIP 导出与安全退出。 |
 | `assets/desktop_launcher.m`、`assets/launch.command` | 可选 macOS `.app` 原生 Cocoa 启动器源码与壳层启动脚本。 |
 | `scripts/` | `start.sh`（跨平台一键启动脚本）、`comic_studio.py`（兼容 CLI 脚本）、`package_desktop.py`（macOS 隔离打包器）、`test_all.py`（8 组离线回归总入口）。 |
@@ -110,8 +110,9 @@ flowchart LR
   1. **分镜可画性规范**：`storyboard_prompt` 与 `page_rewrite_prompt` 注入单格瞬时定格、单面屏/空白顶盖背面、机身侧边接口、跨格道具场景一致性与对白站位顺序约束；
   2. **绘制正向约束与带说明干净重画**：`full_page_draw_prompt` 与 `targeted_revision_prompt` 强化正向器物结构与空间关系描述；遇到顽固透视/双屏/接口错位时，支持通过 `redraw_page(..., note, refine_prompt, source_candidate_id)` 发起**带说明干净重画**（仅附冻结参考图，绝不传入破损旧图）；定向修订与带说明重画均可选开启 `refine_prompt`，先经只读 `review` 阶段看当前画稿产出结构化正向定位指令（`REVISION_REFINE_SCHEMA`），解析异常时安全降级沿用原说明，`policy_violation` 则严格中断；
   3. **5 维视觉复核强化与无参考图修正**：`visual_review_prompt` 明确要求核查双屏/反面显示、接口错插、手指穿模与跨格道具泄漏，并在未附外部参考图时传入 `has_references=False`，指示 `reference` 维度仅对照分镜角色与场景设定评估，避免因缺参考图误判 `uncertain`。
-- **审稿联动「带图发到讨论区」与一键动作卡**：画稿卡点击「发到讨论区诊断」后，`chat.js` 将候选缩略图挂载到输入区，发送时携带 `candidate_id` 与 `page_key` 调用 `POST /api/works/:id/messages`。`chat.py` 校验同作品候选及文件完整性，将候选原图、本页分镜与已发现核验问题送入 `discussion` 阶段；助手自然语言回复末尾可附 `[[ACTION: {...}]]` 动作标记（流式渲染时自动隐藏），后端提取并持久化到 `messages.meta_json`，前端在回复下渲染一键动作卡（按方案微调此页 / 更新本页分镜并重画 / 不改分镜，带说明干净重画）。
-- **画稿审阅交互稳定性**：`gallery.js` 在切换候选版本或刷新卡片时原地替换单页节点、继承上一帧图片占位尺寸并基于视口相对偏移恢复滚动锚点，减少切版跳动与闪烁。
+- **审稿联动「带图发到讨论区」、跨页历史隔离与一键动作卡**：画稿卡点击「发到讨论区诊断」后，`chat.js` 将候选缩略图挂载到输入区，发送时携带 `candidate_id` 与 `page_key` 调用 `POST /api/works/:id/messages`。`chat.py` 校验同作品候选及文件完整性，将候选原图、本页分镜与已发现核验问题送入 `discussion` 阶段，并对历史消息做跨页隔离（标注或过滤其他页面的诊断上下文，避免第 1 页的绘图问题串扰第 2 页诊断）；助手自然语言回复末尾可附 `[[ACTION: {...}]]` 动作标记（流式渲染时自动隐藏），后端提取并持久化到 `messages.meta_json`，前端在回复下渲染一键动作卡（按方案微调此页 / 更新本页分镜并重画 / 不改分镜，带说明干净重画）。
+- **三级页眉显示策略与兼容回落**：主标题显示（`first_page` / `every_page` / `none`）与副标题显示（`page_override` / `first_both` / `global_only` / `none`）按「项目设置覆盖（非空） > 全局创作设置 > 系统默认（`first_page` / `page_override`）」解析，通过 `GET /api/works/:id` 的 `header_defaults` 提供给前端空白分镜并在生成分镜时自动写入；单作品分镜可随时调整，历史缺失字段的旧分镜安全回落 `every_page` / `page_override`。绘图提示词与 `extract_page_text_requirements` 严格共用同一套页眉判定规则，避免“画面按设定不印标题，盲读却报漏字”。
+- **画稿审阅默认折叠抽屉与滚动锚定**：`gallery.js` 卡片默认常显抬头状态、版本条、画稿图、主操作栏、一行摘要（含文字/视觉问题计数）与错误重试区，将逐条核验勾选清单、5 维复核卡与手动修订区收纳至默认折叠的 `<details class="review-drawer">`（按 `page_key` 记忆手动展开/收起并在失败、已勾选或已填说明时自动展开，切作品复位）。切换候选版本或刷新卡片时原地替换单页节点、继承上一帧图片占位尺寸并基于视口相对偏移恢复滚动锚点，减少切版跳动与闪烁。
 
 ## SQLite 12 表与本地文件布局
 
