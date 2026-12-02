@@ -1127,8 +1127,8 @@ class PromptsAndSchemaTests(unittest.TestCase):
         # 1. storyboard_prompt: character age/proportions + ergonomic naturalness & no micro-routing
         sb_p = prompts.storyboard_prompt('素材', [], '保持自然动作')
         self.assertIn('characters[].appearance', sb_p)
-        self.assertIn('年龄段、体型/成年人头身比与核心外观辨识特征', sb_p)
-        self.assertIn('避免跨格或跨页人物忽大忽小或画成小孩', sb_p)
+        self.assertIn('年龄段、漫画语境下的成年人物比例（避免写真人写真头身数据诱发照片风，同时避免把成年人画成小孩）与核心外观辨识特征', sb_p)
+        self.assertIn('避免跨格或跨页人物忽大忽小或身份漂移', sb_p)
         self.assertIn('人体自然度与顺手机位优先（做减法）', sb_p)
         self.assertIn('严禁要求人物一边做另一动作、一边跨过机身前缘硬拗伸手去够对侧接口', sb_p)
         self.assertIn('严禁堆砌毫米级手臂绕行路线、避让小灯或次要道具压角次序等微操', sb_p)
@@ -1192,6 +1192,50 @@ class PromptsAndSchemaTests(unittest.TestCase):
             self.assertIn('次要装饰物的前后叠放或压角次序（如便签与杯垫谁压谁）', mapping['composition'])
             self.assertIn('未要求精确对齐的细微背景偏移判 change', mapping['composition'])
             self.assertIn('不因吹毛求疵的细枝末节判 change', mapping['intent'])
+
+    def test_comic_medium_guard_title_period_denoise_and_discussion_flow_prompts(self):
+        spec = _sample_storyboard()
+
+        # 1. storyboard_prompt: explicit 2D comic art_direction, anti-photo vague wording, no title trailing period, comic-context proportions
+        sb_p = prompts.storyboard_prompt('素材', [], '讲清投资边界')
+        self.assertIn('art_direction 开头必须明确写出具体的 2D 漫画插画画风与媒介', sb_p)
+        self.assertIn('自然日光 / 温暖木色 / 真实演示', sb_p)
+        self.assertIn('易被误解为真人实拍摄影的泛词', sb_p)
+        self.assertIn('主标题（title）与整篇/分页副标题（subtitle）末尾不要加句号「。」', sb_p)
+        self.assertIn('问号「？」或感叹号「！」仅在语气确实需要时保留', sb_p)
+        self.assertIn('漫画语境下的成年人物比例（避免写真人写真头身数据诱发照片风，同时避免把成年人画成小孩）', sb_p)
+
+        # 2. full_page_draw_prompt & targeted_revision_prompt: 2D comic medium iron rule & ban photorealistic photos
+        draw_p = prompts.full_page_draw_prompt(spec, 'p1')
+        rev_p = prompts.targeted_revision_prompt(spec, 'p1', [], user_note='修正第1格画风')
+        for p_text in (draw_p, rev_p):
+            self.assertIn('默认采用 2D 手绘漫画 / 叙事插画媒介', p_text)
+            self.assertIn('清晰手绘线条轮廓、漫画质感上色与生动表现力', p_text)
+            self.assertIn('严禁画成真人实拍摄影照片或剧照拼贴气泡', p_text)
+            self.assertIn('除非画风说明中作者明确指定写实摄影风格', p_text)
+
+        # 3. plain discussion_prompt (no attached_page): confirm art style + do not hand-write long storyboard after approval
+        disc_plain = prompts.discussion_prompt('素材', [], '好，开始做分镜吧', storyboard=None)
+        self.assertIn('漫画画风（未指定时可提议清晰墨线的手绘叙事漫画）', disc_plain)
+        self.assertIn('不要在聊天气泡里重复手打一整篇长文分镜', disc_plain)
+        self.assertIn('2～4 句简短确认核心要点', disc_plain)
+        self.assertIn('直接点击下方「生成分镜」按钮', disc_plain)
+
+        # Attached-page discussion mode must NOT include the pre-storyboard hint
+        attached = {'page_key': 'p1', 'display_mark': '1/4', 'page_spec': spec['pages'][0]}
+        disc_att = prompts.discussion_prompt('素材', [], '看看第1页', storyboard=spec, attached_page=attached)
+        self.assertNotIn('不要在聊天气泡里重复手打一整篇长文分镜', disc_att)
+        self.assertNotIn('漫画画风（未指定时可提议清晰墨线的手绘叙事漫画）', disc_att)
+
+        # 4. visual_review_prompt & text_check.REVIEW_CRITERIA: flag unintended photorealism & ignore title trailing period
+        vr_p = prompts.visual_review_prompt(spec, 'p1')
+        self.assertIn('未经作者要求却整页误画成真人实拍照片偏离漫画插画媒介', vr_p)
+        self.assertIn('主标题或分页副标题末尾句号等轻微标点省略（不得仅因标题/副标题少了末尾句号就把整页判为需改）', vr_p)
+        for mapping in (prompts._REVIEW_DIMENSIONS, text_check.REVIEW_CRITERIA):
+            self.assertIn('未经作者要求却整页误画成真人实拍照片偏离漫画插画媒介的实质画风问题判 change', mapping['reference'])
+            self.assertIn('忽略主标题或分页副标题末尾句号等轻微标点省略', mapping['intent'])
+        for dim in ('meaning', 'reference', 'composition', 'intent'):
+            self.assertEqual(prompts._REVIEW_DIMENSIONS[dim], text_check.REVIEW_CRITERIA[dim])
 
     def test_attached_page_discussion_prompt_and_extract_stream_action(self):
         spec = _sample_storyboard()

@@ -558,11 +558,16 @@ class TestChatAndExportServices(BaseServiceTest):
         self.assertIn("助手[针对页面 p2（2/2）]：第2页服务器回包的箭头的确偏歪了。", plain_prompt)
         self.assertIn("用户[针对页面 p1（1/2）]：P1历史诊断：第1格笔记本有点像双屏。", plain_prompt)
         self.assertIn("主标题/副标题显示方式（默认仅第 1 页印主标题、每页印本页副标题）", plain_prompt)
+        self.assertIn("漫画画风（未指定时可提议清晰墨线的手绘叙事漫画）", plain_prompt)
+        self.assertIn("不要在聊天气泡里重复手打一整篇长文分镜", plain_prompt)
+        self.assertIn("直接点击下方「生成分镜」按钮", plain_prompt)
 
         # Turn 6: generate_storyboard passes meta_json through to storyboard_prompt and tags page-specific history without dropping it
         chat.generate_storyboard(work["id"], "按最新讨论更新分镜")
         sb_prompt = backend.requests[5].prompt
-        self.assertIn("characters[].appearance 必须写清角色的年龄段、体型/成年人头身比与核心外观辨识特征", sb_prompt)
+        self.assertIn("art_direction 开头必须明确写出具体的 2D 漫画插画画风与媒介", sb_prompt)
+        self.assertIn("主标题（title）与整篇/分页副标题（subtitle）末尾不要加句号「。」", sb_prompt)
+        self.assertIn("characters[].appearance 必须写清角色的年龄段、漫画语境下的成年人物比例", sb_prompt)
         self.assertIn("人体自然度与顺手机位优先（做减法）", sb_prompt)
         self.assertIn("严禁堆砌毫米级手臂绕行路线、避让小灯或次要道具压角次序等微操", sb_prompt)
         self.assertIn("用户：整篇构思：用快递签收类比 TCP 三次握手。", sb_prompt)
