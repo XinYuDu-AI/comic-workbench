@@ -21,6 +21,7 @@ if str(PKG_ROOT) not in sys.path:
 
 from comic_workbench.backend import (
     ExecutionBackend,
+    ExecutionError,
     ExecutionRequest,
     ExecutionResult,
 )
@@ -163,6 +164,37 @@ class TestLibraryService(BaseServiceTest):
             self.library.create_project("坏数量", settings={"publication_counts": {"titles": 7}})
         with self.assertRaises(ValueError):
             self.library.create_project("布尔数量", settings={"publication_counts": {"titles": True}})
+        # Project header defaults: empty string (inherit) and valid enum values accepted; invalid rejected
+        self.assertEqual(proj["settings"]["default_title_display"], "")
+        self.assertEqual(proj["settings"]["default_subtitle_display"], "")
+        p_hdr = self.library.create_project(
+            "页眉配置项目",
+            settings={"default_title_display": "every_page", "default_subtitle_display": "first_both"},
+        )
+        self.assertEqual(p_hdr["settings"]["default_title_display"], "every_page")
+        self.assertEqual(p_hdr["settings"]["default_subtitle_display"], "first_both")
+        p_hdr_reset = self.library.update_project(
+            p_hdr["id"],
+            settings={"default_title_display": "", "default_subtitle_display": "none"},
+        )
+        self.assertEqual(p_hdr_reset["settings"]["default_title_display"], "")
+        self.assertEqual(p_hdr_reset["settings"]["default_subtitle_display"], "none")
+        for bad_val in ("invalid", " ", 123, True, None):
+            with self.assertRaises(ValueError):
+                self.library.create_project("坏页眉1", settings={"default_title_display": bad_val})
+            with self.assertRaises(ValueError):
+                self.library.update_project(p_hdr["id"], settings={"default_subtitle_display": bad_val})
+        # Corrupted stored value safely falls back to "" via _parse_ps
+        with self.db.transaction():
+            self.db.execute(
+                "UPDATE projects SET settings_json = ? WHERE id = ?",
+                (json.dumps({"default_title_display": "corrupted", "default_subtitle_display": 99}), p_hdr["id"]),
+            )
+        reloaded = self.library.get_project(p_hdr["id"])
+        self.assertEqual(reloaded["settings"]["default_title_display"], "")
+        self.assertEqual(reloaded["settings"]["default_subtitle_display"], "")
+        self.library.delete_project(p_hdr["id"])
+        self.library.empty_trash("project", p_hdr["id"])
 
         self.events.clear()
         updated_proj = self.library.update_project(proj["id"], name="网络核心", settings={"palette": "蓝白清爽"})
@@ -442,6 +474,8 @@ class TestChatAndExportServices(BaseServiceTest):
         sb1 = chat.generate_storyboard(work["id"], "请保持两页正文")
         self.assertEqual(sb1["revision"], 1)
         self.assertEqual(sb1["page_marks"], {"p1": "1/2", "p2": "2/2"})
+        self.assertEqual(sb1["spec"]["title_display"], "first_page")
+        self.assertEqual(sb1["spec"]["subtitle_display"], "page_override")
         self.assertIn("总结与互动附页", backend.requests[0].prompt)
 
         # Adopt candidates matching rev 1 manuscripts
@@ -450,7 +484,8 @@ class TestChatAndExportServices(BaseServiceTest):
         self.assertEqual(chat.get_storyboard(work["id"])["stale_pages"], [])
 
         # Adding appendix page must NOT mark main pages stale and must preserve adopted_candidate_id
-        sb2 = chat.save_storyboard(work["id"], _sample_spec(with_appendix=True))
+        hdr_keep = {"title_display": sb1["spec"]["title_display"], "subtitle_display": sb1["spec"]["subtitle_display"]}
+        sb2 = chat.save_storyboard(work["id"], {**_sample_spec(with_appendix=True), **hdr_keep})
         self.assertEqual(sb2["revision"], 2)
         self.assertEqual(sb2["page_marks"], {"p1": "1/2", "p2": "2/2", "a1": "附页"})
         self.assertEqual(sb2["stale_pages"], [])
@@ -458,7 +493,7 @@ class TestChatAndExportServices(BaseServiceTest):
         self.assertEqual(pages, {"p1": c1, "p2": c2, "a1": None})
 
         # Editing p1 marks ONLY p1 stale
-        sb3 = chat.save_storyboard(work["id"], _sample_spec(p1_text="改了第一页文案", with_appendix=True))
+        sb3 = chat.save_storyboard(work["id"], {**_sample_spec(p1_text="改了第一页文案", with_appendix=True), **hdr_keep})
         self.assertEqual(sb3["stale_pages"], ["p1"])
 
         # rewrite_page keeps page_key='p1' fixed and updates only target page
@@ -467,6 +502,83 @@ class TestChatAndExportServices(BaseServiceTest):
         self.assertEqual([p["page_key"] for p in rw["spec"]["pages"]], ["p1", "p2", "a1"])
         self.assertEqual(rw["spec"]["pages"][0]["panels"][0]["dialogue"][0]["text"], "改写后的 SYN 对白。")
         self.assertEqual(rw["spec"]["pages"][1]["panels"][0]["dialogue"][0]["text"], "收到，回你 SYN-ACK。")
+
+    def test_generate_storyboard_header_priority_and_preservation(self) -> None:
+        responses: list[dict[str, Any]] = []
+
+        def handle(_req: ExecutionRequest, _on_event: Callable[[dict], None]) -> ExecutionResult:
+            return ExecutionResult(text=json.dumps(responses.pop(0), ensure_ascii=False))
+
+        backend = FakeBackend(handle)
+        chat = ChatService(self.db, backend, emit=self.emit)
+
+        # 1. System default: standalone work with untouched global settings -> (first_page, page_override)
+        w_sys = self.library.create_work("系统默认作品")
+        responses.append(_sample_spec())
+        sb_sys = chat.generate_storyboard(w_sys["id"])
+        self.assertIn('title_display="first_page"', backend.requests[-1].prompt)
+        self.assertIn('subtitle_display="page_override"', backend.requests[-1].prompt)
+        self.assertEqual(sb_sys["spec"]["title_display"], "first_page")
+        self.assertEqual(sb_sys["spec"]["subtitle_display"], "page_override")
+
+        # 2. Global settings override system default (when project is absent or leaves fields empty)
+        s0 = self.library.get_settings()
+        self.library.update_settings(
+            {"default_title_display": "none", "default_subtitle_display": "global_only"},
+            expected_revision=s0["revision"],
+        )
+        proj_inherit = self.library.create_project("继承全局项目")
+        w_global = self.library.create_work("继承全局作品", proj_inherit["id"])
+        responses.append(_sample_spec())
+        sb_global = chat.generate_storyboard(w_global["id"])
+        self.assertIn('title_display="none"', backend.requests[-1].prompt)
+        self.assertIn('subtitle_display="global_only"', backend.requests[-1].prompt)
+        self.assertEqual(sb_global["spec"]["title_display"], "none")
+        self.assertEqual(sb_global["spec"]["subtitle_display"], "global_only")
+
+        # 3. Project setting overrides global (including partial override: title from project, subtitle from global)
+        proj_override = self.library.create_project(
+            "覆盖页眉项目",
+            settings={"default_title_display": "every_page", "default_subtitle_display": ""},
+        )
+        w_proj = self.library.create_work("项目覆盖作品", proj_override["id"])
+        responses.append(_sample_spec())
+        sb_proj = chat.generate_storyboard(w_proj["id"])
+        self.assertIn('title_display="every_page"', backend.requests[-1].prompt)
+        self.assertIn('subtitle_display="global_only"', backend.requests[-1].prompt)
+        self.assertEqual(sb_proj["spec"]["title_display"], "every_page")
+        self.assertEqual(sb_proj["spec"]["subtitle_display"], "global_only")
+
+        # 4. Updating existing storyboard preserves existing header modes if LLM omits them
+        chat.save_storyboard(
+            w_proj["id"],
+            {**_sample_spec(), "title_display": "none", "subtitle_display": "first_both"},
+        )
+        responses.append(_sample_spec(p1_text="更新第一页内容"))
+        sb_keep = chat.generate_storyboard(w_proj["id"], "微调第一页台词")
+        self.assertIn("保留现有分镜的 title_display 与 subtitle_display", backend.requests[-1].prompt)
+        self.assertEqual(sb_keep["spec"]["title_display"], "none")
+        self.assertEqual(sb_keep["spec"]["subtitle_display"], "first_both")
+
+        # 5. Updating existing storyboard applies explicit valid LLM change
+        responses.append({**_sample_spec(), "title_display": "first_page", "subtitle_display": "none"})
+        sb_explicit = chat.generate_storyboard(w_proj["id"], "改成首页显示主标题、不显示副标题")
+        self.assertEqual(sb_explicit["spec"]["title_display"], "first_page")
+        self.assertEqual(sb_explicit["spec"]["subtitle_display"], "none")
+
+        # 6. Invalid enum or explicit null returned by LLM fails closed (both new and update)
+        for bad_payload in (
+            {**_sample_spec(), "title_display": "bogus_mode"},
+            {**_sample_spec(), "title_display": None},
+            {**_sample_spec(), "subtitle_display": None},
+        ):
+            responses.append(bad_payload)
+            with self.assertRaises(ExecutionError):
+                chat.generate_storyboard(w_proj["id"])
+        w_fresh_null = self.library.create_work("新作品显式空值")
+        responses.append({**_sample_spec(), "title_display": None})
+        with self.assertRaises(ExecutionError):
+            chat.generate_storyboard(w_fresh_null["id"])
 
     def test_publication_mix_match_and_staleness(self) -> None:
         proj = self.library.create_project("发布测试", settings={"publication_counts": {"titles": 2, "bodies": 4, "hashtags": 2}})

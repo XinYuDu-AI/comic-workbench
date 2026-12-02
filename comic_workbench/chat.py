@@ -19,6 +19,8 @@ from .backend import (
 from .db import Database, NotFoundError, new_id, now_iso
 from .models import (
     DEFAULT_PROJECT_SETTINGS,
+    SUBTITLE_DISPLAY_MODES,
+    TITLE_DISPLAY_MODES,
     page_display_marks,
     page_manuscript_sha256,
     sha256_bytes,
@@ -50,12 +52,32 @@ def _parse_ps(raw_json: str | None) -> dict[str, Any]:
     if not isinstance(parsed, dict):
         return base
     out = {**base, **{k: v for k, v in parsed.items() if k in base and k != "publication_counts"}}
+    if not isinstance(out.get("default_title_display"), str) or out["default_title_display"] not in ("", *TITLE_DISPLAY_MODES):
+        out["default_title_display"] = ""
+    if not isinstance(out.get("default_subtitle_display"), str) or out["default_subtitle_display"] not in ("", *SUBTITLE_DISPLAY_MODES):
+        out["default_subtitle_display"] = ""
     if isinstance(counts := parsed.get("publication_counts"), dict):
         out["publication_counts"] = {
             k: counts[k] if type(counts.get(k)) is int and 1 <= counts[k] <= 6 else base["publication_counts"][k]
             for k in ("titles", "bodies", "hashtags")
         }
     return out
+
+
+def _resolve_header_defaults(ctx: dict[str, Any]) -> tuple[str, str]:
+    ps = ctx.get("project_settings") or {}
+    gs = ctx.get("settings") or {}
+    td = next(
+        (v for v in (ps.get("default_title_display"), gs.get("default_title_display"), "first_page")
+         if isinstance(v, str) and v in TITLE_DISPLAY_MODES),
+        "first_page",
+    )
+    sd = next(
+        (v for v in (ps.get("default_subtitle_display"), gs.get("default_subtitle_display"), "page_override")
+         if isinstance(v, str) and v in SUBTITLE_DISPLAY_MODES),
+        "page_override",
+    )
+    return td, sd
 
 
 def _parse_pub(row: dict[str, Any] | None) -> dict[str, Any]:
@@ -315,12 +337,28 @@ class ChatService:
         if not isinstance(instruction, str) or len(instruction) > 4000:
             _bad("整理要求必须是文字且不能超过 4000 字。")
         ctx = self._load_context(work_id)
+        default_td, default_sd = _resolve_header_defaults(ctx)
+        cur_norm = validate_storyboard(ctx["storyboard"]) if ctx["storyboard"] is not None else None
         prompt = prompts.storyboard_prompt(
             ctx["work"]["materials"], ctx["messages"], instruction=instruction.strip(),
-            current_storyboard=ctx["storyboard"],
+            current_storyboard=cur_norm,
             default_appendix=bool((ctx["project_settings"] or {}).get("default_appendix", False)),
+            default_title_display=default_td,
+            default_subtitle_display=default_sd,
         )
-        parsed = self._run_json(work_id, ctx, "storyboard", prompt, prompts.STORYBOARD_SCHEMA, task_id)
+        req = ExecutionRequest(
+            task_id=task_id or new_id(), operation="storyboard", prompt=prompt, instructions=self._instructions(ctx),
+            work_dir=self._work_tmp_dir(work_id), output_schema=prompts.STORYBOARD_SCHEMA, model=ctx["settings"]["model"] or None,
+            stage_policy=policy_for("storyboard"), limits=limits_for("storyboard"),
+        )
+        raw_obj = validate_json_output(self.backend.start(req, _noop).text, {"type": "object"})
+        fb_td = cur_norm["title_display"] if cur_norm is not None else default_td
+        fb_sd = cur_norm["subtitle_display"] if cur_norm is not None else default_sd
+        if "title_display" not in raw_obj:
+            raw_obj["title_display"] = fb_td
+        if "subtitle_display" not in raw_obj:
+            raw_obj["subtitle_display"] = fb_sd
+        parsed = validate_json_output(json.dumps(raw_obj, ensure_ascii=False, allow_nan=False), prompts.STORYBOARD_SCHEMA)
         return self.save_storyboard(work_id, validate_storyboard(parsed))
 
     def rewrite_page(self, work_id: str, page_key: str, instruction: str, task_id: str | None = None) -> dict[str, Any]:

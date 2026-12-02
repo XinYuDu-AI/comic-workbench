@@ -14,7 +14,12 @@ from typing import Any, NoReturn
 from PIL import Image, UnidentifiedImageError
 
 from .db import Database, NotFoundError, atomic_write_bytes, new_id, now_iso
-from .models import DEFAULT_PROJECT_SETTINGS, sha256_bytes
+from .models import (
+    DEFAULT_PROJECT_SETTINGS,
+    SUBTITLE_DISPLAY_MODES,
+    TITLE_DISPLAY_MODES,
+    sha256_bytes,
+)
 
 MAX_REF_BYTES = 8_000_000
 REF_USE_MODES = ("appearance", "style", "composition")
@@ -54,6 +59,10 @@ def _parse_ps(raw_json: str) -> dict[str, Any]:
     if not isinstance(parsed, dict):
         return base
     out = {**base, **{k: v for k, v in parsed.items() if k in base and k != "publication_counts"}}
+    if not isinstance(out.get("default_title_display"), str) or out["default_title_display"] not in ("", *TITLE_DISPLAY_MODES):
+        out["default_title_display"] = ""
+    if not isinstance(out.get("default_subtitle_display"), str) or out["default_subtitle_display"] not in ("", *SUBTITLE_DISPLAY_MODES):
+        out["default_subtitle_display"] = ""
     if isinstance(c := parsed.get("publication_counts"), dict):
         out["publication_counts"] = {k: c[k] if type(c.get(k)) is int and 1 <= c[k] <= 6 else base["publication_counts"][k] for k in _PUB_KEYS}
     return out
@@ -74,6 +83,16 @@ def _validate_ps(patch: dict[str, Any] | None, base: dict[str, Any] | None = Non
         if not isinstance(patch["default_appendix"], bool):
             _bad("default_appendix 必须是布尔值。")
         merged["default_appendix"] = patch["default_appendix"]
+    if "default_title_display" in patch:
+        val = patch["default_title_display"]
+        if not isinstance(val, str) or val not in ("", *TITLE_DISPLAY_MODES):
+            _bad("项目默认主标题显示方式只能留空，或选择 first_page、every_page、none。")
+        merged["default_title_display"] = val
+    if "default_subtitle_display" in patch:
+        val = patch["default_subtitle_display"]
+        if not isinstance(val, str) or val not in ("", *SUBTITLE_DISPLAY_MODES):
+            _bad("项目默认副标题显示方式只能留空，或选择 page_override、first_both、global_only、none。")
+        merged["default_subtitle_display"] = val
     if "publication_counts" in patch:
         counts = patch["publication_counts"]
         if not isinstance(counts, dict) or any(k not in _PUB_KEYS for k in counts):

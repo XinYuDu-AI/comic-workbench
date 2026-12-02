@@ -28,6 +28,11 @@ from comic_workbench.models import (
     DEFAULT_PROJECT_SETTINGS,
     DEFAULT_SETTINGS,
     DEFAULT_SYSTEM_PROMPT,
+    LEGACY_SUBTITLE_DISPLAY,
+    LEGACY_TITLE_DISPLAY,
+    SUBTITLE_DISPLAY_MODES,
+    TITLE_DISPLAY_MODES,
+    effective_page_header,
     effective_subtitle,
     extract_page_text_requirements,
     page_display_marks,
@@ -104,6 +109,14 @@ class TestModels(unittest.TestCase):
         self.assertFalse(DEFAULT_SETTINGS["enable_visual_review"])
         self.assertFalse(DEFAULT_SETTINGS["enable_auto_repair"])
         self.assertEqual(DEFAULT_SETTINGS["draw_concurrency"], 3)
+        self.assertEqual(DEFAULT_SETTINGS["default_title_display"], "first_page")
+        self.assertEqual(DEFAULT_SETTINGS["default_subtitle_display"], "page_override")
+        self.assertEqual(DEFAULT_PROJECT_SETTINGS["default_title_display"], "")
+        self.assertEqual(DEFAULT_PROJECT_SETTINGS["default_subtitle_display"], "")
+        self.assertEqual(TITLE_DISPLAY_MODES, ("first_page", "every_page", "none"))
+        self.assertEqual(SUBTITLE_DISPLAY_MODES, ("page_override", "first_both", "global_only", "none"))
+        self.assertEqual(LEGACY_TITLE_DISPLAY, "every_page")
+        self.assertEqual(LEGACY_SUBTITLE_DISPLAY, "page_override")
         self.assertEqual(
             DEFAULT_PROJECT_SETTINGS["publication_counts"],
             {"titles": 3, "bodies": 3, "hashtags": 3},
@@ -288,6 +301,167 @@ class TestModels(unittest.TestCase):
         self.assertEqual(p2_by_id["subtitle"]["text"], "两种常见解法对比")
         self.assertNotIn("p1_interface", p2_by_id)
         self.assertNotIn("p1_screen", p2_by_id)
+
+    def test_header_display_modes_matrix_and_legacy_hash_compatibility(self) -> None:
+        # 1. Legacy spec without title_display / subtitle_display falls back cleanly
+        legacy = _sample_spec()
+        norm_legacy = validate_storyboard(legacy)
+        self.assertEqual(norm_legacy["title_display"], "every_page")
+        self.assertEqual(norm_legacy["subtitle_display"], "page_override")
+        # Byte-for-byte identical to pre-change golden hashes
+        self.assertEqual(
+            page_manuscript_sha256(legacy, "p1"),
+            "169dab4bd39b0a99367f63237326673ebce3253d8fcb4897c4844b4b6f8fc994",
+        )
+        self.assertEqual(
+            page_manuscript_sha256(legacy, "p2"),
+            "77648d1d8719069653d45e78ee74d377ca946ec178177c74138a18643f0e747f",
+        )
+
+        # Invalid enum values rejected with plain Chinese ValueError
+        for field in ("title_display", "subtitle_display"):
+            for bad_val in ("", "invalid", 123, True, []):
+                bad_spec = {**_sample_spec(), field: bad_val}
+                with self.assertRaises(ValueError, msg=f"{field}={bad_val!r}"):
+                    validate_storyboard(bad_spec)
+
+        # 2. Full 3 x 4 matrix across p1 (both subtitles), p2 (empty page subtitle),
+        #    p3 (page subtitle), and a1 (appendix with empty page subtitle)
+        base_matrix = {
+            "title": "整篇主标题",
+            "subtitle": "整篇副标题",
+            "footer": "页脚",
+            "pages": [
+                {"page_key": "p1", "role": "main", "subtitle": "首页副标题", "panels": [{"scene": "场景1"}]},
+                {"page_key": "p2", "role": "main", "subtitle": "", "panels": [{"scene": "场景2"}]},
+                {"page_key": "p3", "role": "main", "subtitle": "第三页副标题", "panels": [{"scene": "场景3"}]},
+                {"page_key": "a1", "role": "appendix", "subtitle": "", "panels": [{"scene": "附页场景"}]},
+            ],
+        }
+        expected_titles = {
+            "first_page": {"p1": "整篇主标题", "p2": "", "p3": "", "a1": ""},
+            "every_page": {"p1": "整篇主标题", "p2": "整篇主标题", "p3": "整篇主标题", "a1": "整篇主标题"},
+            "none": {"p1": "", "p2": "", "p3": "", "a1": ""},
+        }
+        expected_subs = {
+            "page_override": {
+                "p1": ["首页副标题"],
+                "p2": ["整篇副标题"],
+                "p3": ["第三页副标题"],
+                "a1": ["整篇副标题"],
+            },
+            "first_both": {
+                "p1": ["整篇副标题", "首页副标题"],
+                "p2": [],
+                "p3": ["第三页副标题"],
+                "a1": [],
+            },
+            "global_only": {
+                "p1": ["整篇副标题"],
+                "p2": ["整篇副标题"],
+                "p3": ["整篇副标题"],
+                "a1": ["整篇副标题"],
+            },
+            "none": {"p1": [], "p2": [], "p3": [], "a1": []},
+        }
+        for td in TITLE_DISPLAY_MODES:
+            for sd in SUBTITLE_DISPLAY_MODES:
+                spec = {**base_matrix, "title_display": td, "subtitle_display": sd}
+                for pk in ("p1", "p2", "p3", "a1"):
+                    hdr = effective_page_header(spec, pk)
+                    self.assertEqual(hdr["title"], expected_titles[td][pk], (td, sd, pk))
+                    self.assertEqual(hdr["subtitles"], expected_subs[sd][pk], (td, sd, pk))
+                    self.assertEqual(hdr["title_display"], td)
+                    self.assertEqual(hdr["subtitle_display"], sd)
+                    self.assertEqual(hdr["is_first"], pk == "p1")
+
+                    reqs = extract_page_text_requirements(spec, pk)
+                    by_id = {r["id"]: r for r in reqs}
+                    if expected_titles[td][pk]:
+                        self.assertEqual(by_id["title"]["text"], expected_titles[td][pk])
+                    else:
+                        self.assertNotIn("title", by_id)
+                    exp_s = expected_subs[sd][pk]
+                    if len(exp_s) == 0:
+                        self.assertNotIn("subtitle", by_id)
+                        self.assertNotIn("global_subtitle", by_id)
+                    elif len(exp_s) == 1:
+                        self.assertNotIn("global_subtitle", by_id)
+                        self.assertEqual(by_id["subtitle"]["text"], exp_s[0])
+                        self.assertEqual(by_id["subtitle"]["source"], "subtitle")
+                        self.assertEqual(by_id["subtitle"]["role"], "subtitle")
+                    else:
+                        self.assertEqual(by_id["global_subtitle"]["text"], exp_s[0])
+                        self.assertEqual(by_id["global_subtitle"]["source"], "global_subtitle")
+                        self.assertEqual(by_id["global_subtitle"]["role"], "subtitle")
+                        self.assertEqual(by_id["subtitle"]["text"], exp_s[1])
+                        self.assertEqual(by_id["subtitle"]["source"], "subtitle")
+                        self.assertEqual(by_id["subtitle"]["role"], "subtitle")
+
+        # 3. first_both deduplicates identical global & page subtitles
+        dedup_spec = {
+            **base_matrix,
+            "title_display": "first_page",
+            "subtitle_display": "first_both",
+            "pages": [
+                {"page_key": "p1", "role": "main", "subtitle": "整篇副标题", "panels": [{"scene": "场景1"}]},
+            ],
+        }
+        self.assertEqual(effective_page_header(dedup_spec, "p1")["subtitles"], ["整篇副标题"])
+        self.assertNotIn("global_subtitle", {r["id"] for r in extract_page_text_requirements(dedup_spec, "p1")})
+
+        # 4. first_main_key edge cases: appendix before main & all-appendix fallback
+        app_first = {
+            "title": "标题",
+            "title_display": "first_page",
+            "pages": [
+                {"page_key": "a0", "role": "appendix", "panels": [{"scene": "前附页"}]},
+                {"page_key": "m1", "role": "main", "panels": [{"scene": "首正文"}]},
+            ],
+        }
+        self.assertFalse(effective_page_header(app_first, "a0")["is_first"])
+        self.assertEqual(effective_page_header(app_first, "a0")["title"], "")
+        self.assertTrue(effective_page_header(app_first, "m1")["is_first"])
+        self.assertEqual(effective_page_header(app_first, "m1")["title"], "标题")
+
+        all_app = {
+            "title": "标题",
+            "title_display": "first_page",
+            "pages": [
+                {"page_key": "a1", "role": "appendix", "panels": [{"scene": "附页1"}]},
+                {"page_key": "a2", "role": "appendix", "panels": [{"scene": "附页2"}]},
+            ],
+        }
+        self.assertTrue(effective_page_header(all_app, "a1")["is_first"])
+        self.assertEqual(effective_page_header(all_app, "a1")["title"], "标题")
+        self.assertFalse(effective_page_header(all_app, "a2")["is_first"])
+        self.assertEqual(effective_page_header(all_app, "a2")["title"], "")
+
+        # 5. Hash sensitivity when switching modes
+        h_leg_p1 = page_manuscript_sha256(legacy, "p1")
+        h_leg_p2 = page_manuscript_sha256(legacy, "p2")
+        spec_first = {**legacy, "title_display": "first_page"}
+        self.assertEqual(page_manuscript_sha256(spec_first, "p1"), h_leg_p1)
+        self.assertNotEqual(page_manuscript_sha256(spec_first, "p2"), h_leg_p2)
+
+        spec_none_t = {**legacy, "title_display": "none"}
+        self.assertNotEqual(page_manuscript_sha256(spec_none_t, "p1"), h_leg_p1)
+
+        # first_both affects p1 (when both subtitles present) and p2 (when page subtitle empty)
+        h_bm_p1_ov = page_manuscript_sha256({**base_matrix, "subtitle_display": "page_override"}, "p1")
+        h_bm_p2_ov = page_manuscript_sha256({**base_matrix, "subtitle_display": "page_override"}, "p2")
+        h_bm_p1_fb = page_manuscript_sha256({**base_matrix, "subtitle_display": "first_both"}, "p1")
+        h_bm_p2_fb = page_manuscript_sha256({**base_matrix, "subtitle_display": "first_both"}, "p2")
+        self.assertNotEqual(h_bm_p1_fb, h_bm_p1_ov)
+        self.assertNotEqual(h_bm_p2_fb, h_bm_p2_ov)
+        self.assertNotEqual(
+            page_manuscript_sha256({**base_matrix, "subtitle_display": "none"}, "p1"),
+            h_bm_p1_ov,
+        )
+        self.assertNotEqual(
+            page_manuscript_sha256({**base_matrix, "subtitle_display": "global_only"}, "p3"),
+            page_manuscript_sha256({**base_matrix, "subtitle_display": "page_override"}, "p3"),
+        )
 
 
 class TestDatabase(unittest.TestCase):
@@ -584,14 +758,63 @@ class TestDatabase(unittest.TestCase):
             self.assertEqual(db.get_settings()["revision"], rev)
             self.assertEqual(db.get_settings()["draw_concurrency"], 4)
 
-            # Legacy DB row missing draw_concurrency backfills default 3 on get_settings()
-            legacy_val = {k: v for k, v in DEFAULT_SETTINGS.items() if k != "draw_concurrency"}
+            # Legacy DB row missing draw_concurrency & header defaults backfills cleanly on get_settings()
+            legacy_val = {
+                k: v for k, v in DEFAULT_SETTINGS.items()
+                if k not in ("draw_concurrency", "default_title_display", "default_subtitle_display")
+            }
             with db.transaction():
                 db.execute(
                     "UPDATE settings SET value_json = ? WHERE key = 'app'",
                     (json.dumps(legacy_val, ensure_ascii=False),),
                 )
-            self.assertEqual(db.get_settings()["draw_concurrency"], 3)
+            st_backfill = db.get_settings()
+            self.assertEqual(st_backfill["draw_concurrency"], 3)
+            self.assertEqual(st_backfill["default_title_display"], "first_page")
+            self.assertEqual(st_backfill["default_subtitle_display"], "page_override")
+
+            # default_title_display & default_subtitle_display accept valid modes and reject invalid values
+            rev = st_backfill["revision"]
+            for mode in TITLE_DISPLAY_MODES:
+                res = db.update_settings({"default_title_display": mode}, expected_revision=rev)
+                rev = res["revision"]
+                self.assertEqual(db.get_settings()["default_title_display"], mode)
+            for mode in SUBTITLE_DISPLAY_MODES:
+                res = db.update_settings({"default_subtitle_display": mode}, expected_revision=rev)
+                rev = res["revision"]
+                self.assertEqual(db.get_settings()["default_subtitle_display"], mode)
+            for bad_td in ("", "invalid", None, True, 1):
+                with self.assertRaises(ValueError, msg=f"bad default_title_display={bad_td!r}"):
+                    db.update_settings({"default_title_display": bad_td}, expected_revision=rev)
+            for bad_sd in ("", "invalid", None, False, 2):
+                with self.assertRaises(ValueError, msg=f"bad default_subtitle_display={bad_sd!r}"):
+                    db.update_settings({"default_subtitle_display": bad_sd}, expected_revision=rev)
+            self.assertEqual(db.get_settings()["revision"], rev)
+
+            # Corrupted stored header defaults fall back cleanly on read AND auto-heal on unrelated update
+            for bad_td, bad_sd in (("corrupted", ""), (None, 99)):
+                corrupted = {
+                    **DEFAULT_SETTINGS,
+                    "default_title_display": bad_td,
+                    "default_subtitle_display": bad_sd,
+                }
+                with db.transaction():
+                    db.execute(
+                        "UPDATE settings SET value_json = ? WHERE key = 'app'",
+                        (json.dumps(corrupted, ensure_ascii=False),),
+                    )
+                st_read = db.get_settings()
+                self.assertEqual(st_read["default_title_display"], "first_page")
+                self.assertEqual(st_read["default_subtitle_display"], "page_override")
+                healed = db.update_settings({"model": "gpt-5-healed"}, expected_revision=rev)
+                rev = healed["revision"]
+                self.assertEqual(healed["default_title_display"], "first_page")
+                self.assertEqual(healed["default_subtitle_display"], "page_override")
+                stored_raw = json.loads(
+                    (db.query_one("SELECT value_json FROM settings WHERE key = 'app'") or {})["value_json"]
+                )
+                self.assertEqual(stored_raw["default_title_display"], "first_page")
+                self.assertEqual(stored_raw["default_subtitle_display"], "page_override")
         finally:
             db.close()
 

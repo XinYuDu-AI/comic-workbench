@@ -759,16 +759,34 @@ class TestFullRESTFlowAndSSE(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertEqual(settings["revision"], 1)
         self.assertEqual(settings["draw_concurrency"], 3)
+        self.assertEqual(settings["default_title_display"], "first_page")
+        self.assertEqual(settings["default_subtitle_display"], "page_override")
         st, updated_settings = self.h.json_req(
-            "PUT", "/api/settings", {"revision": 1, "personal_prompt": "偏好紧凑镜头", "draw_concurrency": 2}
+            "PUT",
+            "/api/settings",
+            {
+                "revision": 1,
+                "personal_prompt": "偏好紧凑镜头",
+                "draw_concurrency": 2,
+                "default_title_display": "every_page",
+                "default_subtitle_display": "first_both",
+            },
         )
         self.assertEqual(st, 200)
         self.assertEqual(updated_settings["revision"], 2)
         self.assertEqual(updated_settings["draw_concurrency"], 2)
+        self.assertEqual(updated_settings["default_title_display"], "every_page")
+        self.assertEqual(updated_settings["default_subtitle_display"], "first_both")
         for bad_conc in (0, 5, True, "3"):
             st, bad_body = self.h.json_req("PUT", "/api/settings", {"revision": 2, "draw_concurrency": bad_conc})
             self.assertEqual(st, 422, f"should reject draw_concurrency={bad_conc!r}")
             self.assertIn("并行绘制页数", bad_body["error"])
+        st, bad_td = self.h.json_req("PUT", "/api/settings", {"revision": 2, "default_title_display": "bad"})
+        self.assertEqual(st, 422)
+        self.assertIn("主标题显示方式", bad_td["error"])
+        st, bad_sd = self.h.json_req("PUT", "/api/settings", {"revision": 2, "default_subtitle_display": ""})
+        self.assertEqual(st, 422)
+        self.assertIn("副标题显示方式", bad_sd["error"])
         st, _ = self.h.json_req(
             "PUT", "/api/settings", {"revision": 1, "personal_prompt": "过期修改"}
         )
@@ -805,12 +823,23 @@ class TestFullRESTFlowAndSSE(unittest.TestCase):
             "POST", "/api/projects", {"name": "系列项目", "description": "初版说明"}
         )
         self.assertEqual(st, 200)
+        self.assertEqual(proj["settings"]["default_title_display"], "")
+        self.assertEqual(proj["settings"]["default_subtitle_display"], "")
         pid = proj["id"]
         st, proj = self.h.json_req(
-            "PATCH", f"/api/projects/{pid}", {"description": "更新说明"}
+            "PATCH",
+            f"/api/projects/{pid}",
+            {"description": "更新说明", "settings": {"default_title_display": "first_page", "default_subtitle_display": ""}},
         )
         self.assertEqual(st, 200)
         self.assertEqual(proj["description"], "更新说明")
+        self.assertEqual(proj["settings"]["default_title_display"], "first_page")
+        self.assertEqual(proj["settings"]["default_subtitle_display"], "")
+        st, bad_proj = self.h.json_req(
+            "PATCH", f"/api/projects/{pid}", {"settings": {"default_title_display": "invalid"}}
+        )
+        self.assertEqual(st, 422)
+        self.assertIn("主标题显示方式", bad_proj["error"])
 
         png_b64 = base64.b64encode(make_png_bytes()).decode("ascii")
         st, pref = self.h.json_req(

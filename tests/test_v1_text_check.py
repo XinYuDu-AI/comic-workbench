@@ -296,6 +296,7 @@ class ComparePageTextRegressionTests(unittest.TestCase):
     def test_human_location_translates_internal_keys_and_preserves_chinese(self):
         cases = {
             'title': '主标题',
+            'global_subtitle': '整篇副标题',
             'subtitle': '副标题',
             'footer': '页脚',
             'page_mark': '页码',
@@ -688,6 +689,109 @@ class ComparePageTextRegressionTests(unittest.TestCase):
         self.assertEqual([(i['id'], i['kind']) for i in res_same['issues']], [('text-missing-p1_s3', 'missing')])
         self.assertEqual({m['requirement'] for m in res_same['matches']}, {'p1_s1', 'p1_s2'})
 
+    def test_first_both_dual_subtitle_blind_read_and_header_mode_text_check(self):
+        spec = {
+            **_sample_storyboard(),
+            'title_display': 'first_page',
+            'subtitle_display': 'first_both',
+        }
+        # Page 1 has BOTH global_subtitle ('系列副标题') and subtitle ('第一页专属副标题')
+        reqs_p1 = models.extract_page_text_requirements(spec, 'p1')
+        ids_p1 = [r['id'] for r in reqs_p1]
+        self.assertIn('title', ids_p1)
+        self.assertIn('global_subtitle', ids_p1)
+        self.assertIn('subtitle', ids_p1)
+
+        # 1. Two separate blocks in normal order -> pass
+        obs_p1 = _obs_from_reqs(reqs_p1)
+        res_ok = text_check.compare_page_text(reqs_p1, obs_p1)
+        self.assertEqual(res_ok['decision'], 'pass')
+        self.assertEqual(res_ok['issues'], [])
+        self.assertEqual(len(res_ok['matches']), len(reqs_p1))
+
+        # 2. Two separate blocks in REVERSED order -> pass without stealing
+        obs_rev = list(obs_p1)
+        gi = next(i for i, b in enumerate(obs_rev) if b['text'] == '系列副标题')
+        si = next(i for i, b in enumerate(obs_rev) if b['text'] == '第一页专属副标题')
+        obs_rev[gi], obs_rev[si] = obs_rev[si], obs_rev[gi]
+        self.assertEqual(text_check.compare_page_text(reqs_p1, obs_rev)['decision'], 'pass')
+
+        # 3. Single merged multiline block "系列副标题\n第一页专属副标题" -> splits cleanly and passes
+        obs_merged = [b for b in obs_p1 if b['text'] not in ('系列副标题', '第一页专属副标题')] + [{
+            'id': 'sub_both', 'text': '系列副标题\n第一页专属副标题', 'order': 2,
+            'readable': 'readable', 'speaker': '', 'object_id': 'sub-box', 'panel': 0, 'region': 'subtitle',
+        }]
+        res_merged = text_check.compare_page_text(reqs_p1, obs_merged)
+        self.assertEqual(res_merged['decision'], 'pass')
+        self.assertEqual(res_merged['issues'], [])
+
+        # 4. One wrapped subtitle alongside the other subtitle -> passes
+        obs_wrap = [
+            {**b, 'text': '第一页专属\n副标题'} if b['text'] == '第一页专属副标题' else b
+            for b in obs_p1
+        ]
+        self.assertEqual(text_check.compare_page_text(reqs_p1, obs_wrap)['decision'], 'pass')
+
+        # 5. Similar global/page subtitles where global is missing -> exact page subtitle is NOT stolen
+        sim_reqs = [
+            {'id': 'global_subtitle', 'kind': 'prose', 'text': '缓存原理解析', 'source': 'global_subtitle', 'speaker': '', 'panel': 0, 'role': 'subtitle', 'line': 0},
+            {'id': 'subtitle', 'kind': 'prose', 'text': '缓存原理入门', 'source': 'subtitle', 'speaker': '', 'panel': 0, 'role': 'subtitle', 'line': 0},
+        ]
+        sim_obs = [
+            {'id': 'b1', 'text': '缓存原理入门', 'order': 1, 'readable': 'readable', 'speaker': '', 'object_id': 's1', 'panel': 0, 'region': 'subtitle'},
+        ]
+        res_miss_g = text_check.compare_page_text(sim_reqs, sim_obs)
+        self.assertEqual(res_miss_g['decision'], 'differ')
+        self.assertEqual([m['requirement'] for m in res_miss_g['matches']], ['subtitle'])
+        self.assertEqual(len(res_miss_g['issues']), 1)
+        self.assertEqual(res_miss_g['issues'][0]['kind'], 'missing')
+        self.assertEqual(res_miss_g['issues'][0]['location'], '整篇副标题')
+        self.assertEqual(res_miss_g['issues'][0]['expected'], '缓存原理解析')
+
+        # 6. One exact + one typo -> single difference with exact location, zero missing/extra
+        obs_g_typo = [
+            {**b, 'text': '系列副标体'} if b['text'] == '系列副标题' else b
+            for b in obs_p1
+        ]
+        res_g_typo = text_check.compare_page_text(reqs_p1, obs_g_typo)
+        self.assertEqual(res_g_typo['decision'], 'differ')
+        self.assertEqual([(i['id'], i['kind'], i['location']) for i in res_g_typo['issues']], [
+            ('text-difference-global_subtitle', 'difference', '整篇副标题'),
+        ])
+
+        # 7. Both subtitles have typos -> paired cleanly without missing/extra
+        obs_both_typo = [
+            {**b, 'text': '系列副标体'} if b['text'] == '系列副标题' else (
+                {**b, 'text': '第一页专属副标体'} if b['text'] == '第一页专属副标题' else b
+            )
+            for b in obs_p1
+        ]
+        res_bt = text_check.compare_page_text(reqs_p1, obs_both_typo)
+        self.assertEqual(res_bt['decision'], 'differ')
+        self.assertEqual({(i['id'], i['kind'], i['location']) for i in res_bt['issues']}, {
+            ('text-difference-global_subtitle', 'difference', '整篇副标题'),
+            ('text-difference-subtitle', 'difference', '副标题'),
+        })
+
+        # 8. Page 2 under (first_page, first_both) with empty page subtitle expects NEITHER title NOR subtitle;
+        #    unexpectedly drawn title/subtitle are flagged as extra with clear static locations
+        reqs_p2 = models.extract_page_text_requirements(spec, 'p2')
+        self.assertNotIn('title', {r['id'] for r in reqs_p2})
+        self.assertNotIn('subtitle', {r['id'] for r in reqs_p2})
+        obs_p2_clean = _obs_from_reqs(reqs_p2)
+        self.assertEqual(text_check.compare_page_text(reqs_p2, obs_p2_clean)['decision'], 'pass')
+
+        obs_p2_extra = obs_p2_clean + [
+            {'id': 'xt', 'text': '04｜缓存抽屉怎么省时间', 'order': 0, 'readable': 'readable', 'speaker': '', 'object_id': 't0', 'panel': 0, 'region': 'title'},
+            {'id': 'xs', 'text': '系列副标题', 'order': 1, 'readable': 'readable', 'speaker': '', 'object_id': 's0', 'panel': 0, 'region': 'subtitle'},
+        ]
+        res_p2_extra = text_check.compare_page_text(reqs_p2, obs_p2_extra)
+        self.assertEqual(res_p2_extra['decision'], 'differ')
+        self.assertEqual({(i['kind'], i['location']) for i in res_p2_extra['issues']}, {
+            ('extra', '主标题'),
+            ('extra', '副标题'),
+        })
+
 
 class BindingAndVisualReviewTests(unittest.TestCase):
     def test_binding_and_reuse_invalidation(self):
@@ -872,6 +976,83 @@ class PromptsAndSchemaTests(unittest.TestCase):
         self.assertIn('bodies 恰好 2 条', pub_p)
         self.assertIn('hashtags 恰好 5 组', pub_p)
         self.assertIn('不要按分格逐格复述', pub_p)
+
+    def test_header_modes_across_storyboard_draw_revision_and_review_prompts(self):
+        base = _sample_storyboard()
+
+        # 1. STORYBOARD_SCHEMA enforces title_display & subtitle_display enums
+        for bad_patch in ({'title_display': 'bad'}, {'subtitle_display': 'bad'}, {'title_display': ''}):
+            with self.assertRaises(ExecutionError):
+                validate_json_output(json.dumps({**base, **bad_patch}, ensure_ascii=False), prompts.STORYBOARD_SCHEMA)
+
+        # 2. storyboard_prompt injects defaults, explains modes, and forbids conflicting art_direction / diagram misuse
+        sb_new = prompts.storyboard_prompt(
+            '资料', [], '保持清晰', default_title_display='none', default_subtitle_display='first_both',
+        )
+        self.assertIn('title_display="none"', sb_new)
+        self.assertIn('subtitle_display="first_both"', sb_new)
+        self.assertIn('严禁在 art_direction 中写入与 title_display / subtitle_display 冲突的页眉规则', sb_new)
+        self.assertIn('严禁把整篇主标题、整篇副标题或本页副标题塞进分格的 diagram 中充当页眉', sb_new)
+        sb_upd = prompts.storyboard_prompt('资料', [], '微调第2页', current_storyboard=base)
+        self.assertIn('保留现有分镜的 title_display 与 subtitle_display', sb_upd)
+
+        # 3. Exhaustive 3 x 4 matrix across full_page_draw_prompt, targeted_revision_prompt, visual_review_prompt
+        for td in models.TITLE_DISPLAY_MODES:
+            for sd in models.SUBTITLE_DISPLAY_MODES:
+                spec = {**base, 'title_display': td, 'subtitle_display': sd}
+                for pk in ('p1', 'p2', 'appendix'):
+                    hdr = models.effective_page_header(spec, pk)
+                    subs = hdr['subtitles']
+                    draw_p = prompts.full_page_draw_prompt(spec, pk)
+                    rev_p = prompts.targeted_revision_prompt(spec, pk, [])
+                    vr_p = prompts.visual_review_prompt(spec, pk)
+
+                    # Title expectations
+                    if hdr['title']:
+                        self.assertIn(f'精确主标题：{hdr["title"]}', draw_p, (td, sd, pk))
+                        self.assertIn(f'精确主标题：{hdr["title"]}', rev_p, (td, sd, pk))
+                        self.assertIn(f'精确主标题：{hdr["title"]}', vr_p, (td, sd, pk))
+                    else:
+                        self.assertIn('本页不印整篇主标题', draw_p, (td, sd, pk))
+                        self.assertNotIn(base['title'], draw_p, (td, sd, pk))
+                        self.assertIn('主标题：本页不印整篇主标题', rev_p, (td, sd, pk))
+                        self.assertNotIn(base['title'], rev_p, (td, sd, pk))
+                        self.assertIn('主标题：本页不印整篇主标题', vr_p, (td, sd, pk))
+                        self.assertNotIn(base['title'], vr_p, (td, sd, pk))
+
+                    # Subtitle expectations (0 / 1 / 2)
+                    if len(subs) == 0:
+                        self.assertIn('本页不印副标题', draw_p, (td, sd, pk))
+                        self.assertIn('副标题：本页不印副标题', rev_p, (td, sd, pk))
+                        self.assertIn('副标题：本页不印副标题', vr_p, (td, sd, pk))
+                    elif len(subs) == 1:
+                        self.assertIn(f'精确副标题：{subs[0]}', draw_p, (td, sd, pk))
+                        self.assertIn(f'精确副标题：{subs[0]}', rev_p, (td, sd, pk))
+                        self.assertIn(f'精确副标题：{subs[0]}', vr_p, (td, sd, pk))
+                    else:
+                        self.assertIn(f'精确整篇副标题：{subs[0]}', draw_p, (td, sd, pk))
+                        self.assertIn(f'精确本页副标题：{subs[1]}', draw_p, (td, sd, pk))
+                        self.assertIn(f'精确整篇副标题：{subs[0]}', rev_p, (td, sd, pk))
+                        self.assertIn(f'精确本页副标题：{subs[1]}', rev_p, (td, sd, pk))
+                        self.assertIn(f'精确整篇副标题：{subs[0]}', vr_p, (td, sd, pk))
+                        self.assertIn(f'精确本页副标题：{subs[1]}', vr_p, (td, sd, pk))
+
+                    # visual_review_prompt ctx JSON carries effective title, subtitles, compat subtitle, and header_mode
+                    ctx_marker = '【当前页原稿】\n'
+                    ctx_start = vr_p.index(ctx_marker) + len(ctx_marker)
+                    ctx_end = vr_p.index('\n\n', ctx_start)
+                    ctx_obj = json.loads(vr_p[ctx_start:ctx_end])
+                    self.assertEqual(ctx_obj['title'], hdr['title'])
+                    self.assertEqual(ctx_obj['subtitles'], subs)
+                    self.assertEqual(
+                        ctx_obj['subtitle'],
+                        subs[0] if len(subs) == 1 else (' / '.join(subs) if subs else ''),
+                    )
+                    self.assertEqual(ctx_obj['header_mode'], {
+                        'title_display': td,
+                        'subtitle_display': sd,
+                        'is_first': hdr['is_first'],
+                    })
 
     def test_three_layer_physical_common_sense_and_revision_refine_contract(self):
         spec = _sample_storyboard()

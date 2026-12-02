@@ -10,6 +10,11 @@ from typing import Any, NoReturn
 PAGE_KEY_RE = re.compile(r"\A[a-z0-9][a-z0-9_-]{0,23}\Z")
 _CODE_TOKENS = ("def ", "class ", "function ", "=>", "{", "};", "#!/")
 
+TITLE_DISPLAY_MODES = ("first_page", "every_page", "none")
+SUBTITLE_DISPLAY_MODES = ("page_override", "first_both", "global_only", "none")
+LEGACY_TITLE_DISPLAY = "every_page"
+LEGACY_SUBTITLE_DISPLAY = "page_override"
+
 DEFAULT_SYSTEM_PROMPT = (
     "你是知识漫画创作伙伴，只走原生整页绘制路线。"
     "先通过具体场景与最小例子解释核心机制，由人物动作、环境与软件界面共同推进叙事，"
@@ -22,10 +27,13 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "codex_path": "", "model": "", "system_prompt": DEFAULT_SYSTEM_PROMPT,
     "personal_prompt": "", "enable_visual_review": False, "enable_auto_repair": False,
     "draw_concurrency": 3,
+    "default_title_display": "first_page",
+    "default_subtitle_display": "page_override",
 }
 
 DEFAULT_PROJECT_SETTINGS: dict[str, Any] = {
     "characters": "", "palette": "", "text_style": "", "default_appendix": False,
+    "default_title_display": "", "default_subtitle_display": "",
     "publication_counts": {"titles": 3, "bodies": 3, "hashtags": 3},
 }
 
@@ -166,6 +174,18 @@ def _resolve_page_keys(raw_pages: list[Any]) -> list[str]:
     return keys
 
 
+def _enum_opt(
+    obj: dict[str, Any], key: str, allowed: tuple[str, ...], default: str, label: str,
+) -> str:
+    val = obj.get(key)
+    if val is None:
+        return default
+    if not isinstance(val, str) or val not in allowed:
+        opts = "、".join(allowed)
+        _bad(f"{label}只能是 {opts}。")
+    return val
+
+
 def validate_storyboard(spec: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(spec, dict):
         _bad("分镜必须是对象。")
@@ -190,6 +210,12 @@ def validate_storyboard(spec: dict[str, Any]) -> dict[str, Any]:
     return {
         "title": _str(spec, "title", 120, "标题", req=True),
         "subtitle": _str(spec, "subtitle", 160, "副标题"),
+        "title_display": _enum_opt(
+            spec, "title_display", TITLE_DISPLAY_MODES, LEGACY_TITLE_DISPLAY, "主标题显示方式",
+        ),
+        "subtitle_display": _enum_opt(
+            spec, "subtitle_display", SUBTITLE_DISPLAY_MODES, LEGACY_SUBTITLE_DISPLAY, "副标题显示方式",
+        ),
         "footer": _str(spec, "footer", 160, "页脚"),
         "core_question": _str(spec, "core_question", 400, "核心问题"),
         "art_direction": _str(spec, "art_direction", 1000, "画面风格"),
@@ -201,6 +227,46 @@ def validate_storyboard(spec: dict[str, Any]) -> dict[str, Any]:
 def effective_subtitle(spec: dict[str, Any], page: dict[str, Any]) -> str:
     p_sub = str(page.get("subtitle") or "").strip()
     return p_sub or str(spec.get("subtitle") or "").strip()
+
+
+def effective_page_header(spec: dict[str, Any], page_key: str) -> dict[str, Any]:
+    norm = validate_storyboard(spec)
+    page = _find_page(norm, page_key)
+    first_main_key = next(
+        (p["page_key"] for p in norm["pages"] if p["role"] == "main"),
+        norm["pages"][0]["page_key"],
+    )
+    is_first = page_key == first_main_key
+    td, sd = norm["title_display"], norm["subtitle_display"]
+    if td == "every_page":
+        title = norm["title"]
+    elif td == "first_page":
+        title = norm["title"] if is_first else ""
+    else:
+        title = ""
+
+    g_sub, p_sub = norm["subtitle"], page["subtitle"]
+    subtitles: list[str] = []
+    if sd == "page_override":
+        if s := (p_sub or g_sub):
+            subtitles = [s]
+    elif sd == "first_both":
+        if is_first:
+            for s in (g_sub, p_sub):
+                if s and s not in subtitles:
+                    subtitles.append(s)
+        elif p_sub:
+            subtitles = [p_sub]
+    elif sd == "global_only" and g_sub:
+        subtitles = [g_sub]
+
+    return {
+        "title": title,
+        "subtitles": subtitles,
+        "title_display": td,
+        "subtitle_display": sd,
+        "is_first": is_first,
+    }
 
 
 def page_display_marks(spec: dict[str, Any]) -> dict[str, str]:
@@ -230,13 +296,19 @@ def _find_page(norm: dict[str, Any], page_key: str) -> dict[str, Any]:
 def page_manuscript_sha256(spec: dict[str, Any], page_key: str) -> str:
     norm = validate_storyboard(spec)
     page = _find_page(norm, page_key)
+    hdr = effective_page_header(norm, page_key)
     fields = ("role", "subtitle", "page_label", "purpose", "panels")
-    payload = {
-        "title": norm["title"], "subtitle": effective_subtitle(norm, page),
-        "footer": norm["footer"], "art_direction": norm["art_direction"],
-        "characters": norm["characters"], "page_mark": page_display_marks(norm)[page_key],
+    payload: dict[str, Any] = {
+        "title": hdr["title"],
+        "subtitle": hdr["subtitles"][0] if len(hdr["subtitles"]) == 1 else "",
+        "footer": norm["footer"],
+        "art_direction": norm["art_direction"],
+        "characters": norm["characters"],
+        "page_mark": page_display_marks(norm)[page_key],
         "page": {k: page[k] for k in fields},
     }
+    if len(hdr["subtitles"]) > 1:
+        payload["subtitles"] = hdr["subtitles"]
     return sha256_text(stable_json(payload))
 
 
@@ -244,6 +316,7 @@ def extract_page_text_requirements(spec: dict[str, Any], page_key: str) -> list[
     norm = validate_storyboard(spec)
     page = _find_page(norm, page_key)
     mark = page_display_marks(norm)[page_key]
+    hdr = effective_page_header(norm, page_key)
     items: list[dict[str, Any]] = []
 
     def add(iid: str, kind: str, text: str, src: str,
@@ -252,10 +325,16 @@ def extract_page_text_requirements(spec: dict[str, Any], page_key: str) -> list[
             items.append({"id": iid, "kind": kind, "text": clean, "source": src,
                           "speaker": speaker, "panel": panel, "role": role, "line": line})
 
-    add("title", "prose", norm["title"], "title", role="title")
+    if hdr["title"]:
+        add("title", "prose", hdr["title"], "title", role="title")
     add("footer", "prose", norm["footer"], "footer", role="footer")
     add("page_mark", "data", mark, "page_mark", role="page_mark")
-    add("subtitle", "prose", effective_subtitle(norm, page), "subtitle", role="subtitle")
+    subs = hdr["subtitles"]
+    if len(subs) == 1:
+        add("subtitle", "prose", subs[0], "subtitle", role="subtitle")
+    elif len(subs) == 2:
+        add("global_subtitle", "prose", subs[0], "global_subtitle", role="subtitle")
+        add("subtitle", "prose", subs[1], "subtitle", role="subtitle")
     for pi, panel in enumerate(page["panels"], 1):
         for li, dlg in enumerate(panel["dialogue"], 1):
             add(f"p{pi}_d{li}", "prose", dlg["text"], f"panel_{pi}.dialogue_{li}",

@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, NoReturn
 
-from .models import DEFAULT_SETTINGS
+from .models import DEFAULT_SETTINGS, SUBTITLE_DISPLAY_MODES, TITLE_DISPLAY_MODES
 
 
 class ConflictError(ValueError):
@@ -58,6 +58,16 @@ def atomic_write_bytes(path: Path, data: bytes) -> None:
 
 def atomic_write_text(path: Path, text: str) -> None:
     atomic_write_bytes(path, text.encode("utf-8"))
+
+
+def _normalize_settings_data(raw_json: str | None) -> dict[str, Any]:
+    parsed = json.loads(raw_json) if raw_json else {}
+    data = {**DEFAULT_SETTINGS, **(parsed if isinstance(parsed, dict) else {})}
+    if not isinstance(data.get("default_title_display"), str) or data["default_title_display"] not in TITLE_DISPLAY_MODES:
+        data["default_title_display"] = DEFAULT_SETTINGS["default_title_display"]
+    if not isinstance(data.get("default_subtitle_display"), str) or data["default_subtitle_display"] not in SUBTITLE_DISPLAY_MODES:
+        data["default_subtitle_display"] = DEFAULT_SETTINGS["default_subtitle_display"]
+    return data
 
 
 def _bad(msg: str) -> NoReturn:
@@ -333,7 +343,7 @@ class Database:
         row = self.query_one("SELECT revision, value_json FROM settings WHERE key = 'app'")
         if row is None:
             return {**DEFAULT_SETTINGS, "revision": 1}
-        return {**DEFAULT_SETTINGS, **json.loads(row["value_json"]), "revision": int(row["revision"])}
+        return {**_normalize_settings_data(row["value_json"]), "revision": int(row["revision"])}
 
     def update_settings(
         self, patch: dict[str, Any], expected_revision: int | None = None
@@ -353,7 +363,7 @@ class Database:
             exp = expected_revision if expected_revision is not None else patch.get("revision")
             if exp is not None and exp != current_rev:
                 raise ConflictError("设置已被其他操作修改，请刷新后再保存。")
-            data = {**DEFAULT_SETTINGS, **(json.loads(row["value_json"]) if row else {})}
+            data = _normalize_settings_data(row["value_json"] if row else None)
             for key, cap in _STR_SETTING_LIMITS.items():
                 if key in patch:
                     val = patch[key]
@@ -371,6 +381,16 @@ class Database:
                 if type(val) is not int or not (1 <= val <= 4):
                     _bad("并行绘制页数必须是 1 到 4 之间的整数。")
                 data["draw_concurrency"] = val
+            if "default_title_display" in patch:
+                val = patch["default_title_display"]
+                if not isinstance(val, str) or val not in TITLE_DISPLAY_MODES:
+                    _bad("默认主标题显示方式只能是 first_page、every_page 或 none。")
+                data["default_title_display"] = val
+            if "default_subtitle_display" in patch:
+                val = patch["default_subtitle_display"]
+                if not isinstance(val, str) or val not in SUBTITLE_DISPLAY_MODES:
+                    _bad("默认副标题显示方式只能是 page_override、first_both、global_only 或 none。")
+                data["default_subtitle_display"] = val
             if "reset_system" in patch:
                 if not isinstance(patch["reset_system"], bool):
                     _bad("reset_system 必须是布尔值。")

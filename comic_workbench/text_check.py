@@ -19,7 +19,13 @@ _DECORATIVE_REGIONS = frozenset({'screen', 'interface', 'diagram', 'unknown'})
 _PROSE_WRAP_REGIONS = frozenset({'title', 'subtitle', 'footer', 'dialogue'})
 _ALL_REGIONS = ['title', 'subtitle', 'footer', 'page_mark', 'dialogue', 'screen', 'interface', 'diagram', 'unknown']
 _ISSUE_FIELDS = ('id', 'requirement', 'location', 'observed', 'expected', 'instruction')
-_STATIC_LOCATIONS = {'title': '主标题', 'subtitle': '副标题', 'footer': '页脚', 'page_mark': '页码'}
+_STATIC_LOCATIONS = {
+    'title': '主标题',
+    'global_subtitle': '整篇副标题',
+    'subtitle': '副标题',
+    'footer': '页脚',
+    'page_mark': '页码',
+}
 _OBS_REGION_LABELS = {'dialogue': '对白', 'interface': '界面标签', 'screen': '屏幕文字', 'diagram': '示意图'}
 _PANEL_SOURCE_RE = re.compile(r'\Apanel_(\d+)(?:\.([a-z0-9_.-]+))?\Z')
 _DIALOGUE_PART_RE = re.compile(r'\Adialogue_(\d+)\Z')
@@ -949,8 +955,9 @@ def compare_page_text(requirements: list[dict[str, Any]], observations: list[dic
                 nearest = min(same_panel_orders, key=lambda p: abs(p[0] - blk_ord))[1] if type(blk_ord) is int and same_panel_orders else ''
                 loc = human_location(nearest) if nearest else _obs_location(blk)
             else:
-                nearest = min(matched_orders, key=lambda p: abs(p[0] - blk_ord))[1] if type(blk_ord) is int and matched_orders else ''
-                loc = human_location(nearest) if nearest else '画面中多出的文字'
+                reg_loc = _STATIC_LOCATIONS.get(blk.get('region') or '')
+                nearest = min(matched_orders, key=lambda p: abs(p[0] - blk_ord))[1] if not reg_loc and type(blk_ord) is int and matched_orders else ''
+                loc = reg_loc or (human_location(nearest) if nearest else '画面中多出的文字')
             issues.append(_issue(
                 'text-extra-' + sid, loc, blk['text'], '',
                 kind='extra', severity='major',

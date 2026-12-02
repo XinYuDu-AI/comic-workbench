@@ -8,7 +8,9 @@ from typing import Any
 
 from .models import (
     DEFAULT_SYSTEM_PROMPT,
-    effective_subtitle,
+    SUBTITLE_DISPLAY_MODES,
+    TITLE_DISPLAY_MODES,
+    effective_page_header,
     page_display_marks,
     stable_json,
 )
@@ -54,6 +56,18 @@ def _arr(item: dict[str, Any], lo: int = 0, hi: int = 20) -> dict[str, Any]:
     return {**out, 'minItems': lo} if lo else out
 
 
+_TITLE_DISPLAY_DESC = {
+    'first_page': '仅第 1 页（首正文页）印整篇主标题，后续页与附页不印主标题',
+    'every_page': '每页都印整篇主标题',
+    'none': '全篇各页都不印主标题',
+}
+_SUBTITLE_DISPLAY_DESC = {
+    'page_override': '每页有本页副标题时印本页副标题，留空时回落到整篇副标题',
+    'first_both': '第 1 页同时印整篇副标题与本页副标题（去重），后续页仅印本页副标题（留空则不印）',
+    'global_only': '每页统一印整篇副标题（忽略单页副标题）',
+    'none': '全篇各页都不印副标题',
+}
+
 _DIAGRAM_SCHEMA: dict[str, Any] = {'anyOf': [_obj({}), _obj({'rows': {'type': 'array', 'items': _obj({'items': {'type': 'array', 'items': _STR}})}})]}
 _PANEL_SCHEMA: dict[str, Any] = _obj({
     'scene': _s(1000, True), 'shot_focus': _s(300),
@@ -66,7 +80,10 @@ _PAGE_SCHEMA: dict[str, Any] = _obj({
     'panels': _arr(_PANEL_SCHEMA, lo=1, hi=12),
 })
 STORYBOARD_SCHEMA: dict[str, Any] = _obj({
-    'title': _s(120, True), 'subtitle': _s(160), 'footer': _s(160),
+    'title': _s(120, True), 'subtitle': _s(160),
+    'title_display': {'type': 'string', 'enum': list(TITLE_DISPLAY_MODES)},
+    'subtitle_display': {'type': 'string', 'enum': list(SUBTITLE_DISPLAY_MODES)},
+    'footer': _s(160),
     'core_question': _s(400), 'art_direction': _s(1000),
     'characters': _arr(_obj({'name': _s(60, True), 'appearance': _s(300)}), hi=20),
     'pages': _arr(_PAGE_SCHEMA, lo=1, hi=6),
@@ -314,12 +331,35 @@ def extract_stream_title(text: str) -> tuple[str, str]:
 def storyboard_prompt(
     materials: str, history: list[dict[str, Any]], instruction: str = '',
     current_storyboard: dict[str, Any] | None = None, default_appendix: bool = False,
+    default_title_display: str = 'first_page', default_subtitle_display: str = 'page_override',
 ) -> str:
     """Build strict JSON storyboard generation or update prompt."""
+    td_def = default_title_display if default_title_display in TITLE_DISPLAY_MODES else 'first_page'
+    sd_def = default_subtitle_display if default_subtitle_display in SUBTITLE_DISPLAY_MODES else 'page_override'
+    header_guidance = (
+        '【页眉标题与副标题规则（必须通过结构化字段控制）】\n'
+        '- title_display（主标题显示方式）：\n'
+        '  * "first_page"：仅第 1 页（首正文页）印整篇主标题，后续页与附页不印主标题；\n'
+        '  * "every_page"：每页都印整篇主标题；\n'
+        '  * "none"：全篇各页都不印主标题。\n'
+        '- subtitle_display（副标题显示方式）：\n'
+        '  * "page_override"：每页有本页副标题时印本页副标题，留空时回落到整篇副标题；\n'
+        '  * "first_both"：第 1 页同时印整篇副标题与本页副标题（去重），后续页仅印本页副标题（留空则不印）；\n'
+        '  * "global_only"：每页统一印整篇副标题；\n'
+        '  * "none"：全篇各页都不印副标题。\n'
+        + (
+            '- 当前是基于现有分镜更新：若作者未在讨论或整理要求中明确要求改动页眉规则，请保留现有分镜的 title_display 与 subtitle_display；若作者明确要求改动，请按作者要求更新。\n'
+            if current_storyboard else
+            f'- 本篇默认设置：title_display="{td_def}"（{_TITLE_DISPLAY_DESC[td_def]}）、subtitle_display="{sd_def}"（{_SUBTITLE_DISPLAY_DESC[sd_def]}）。若作者在讨论或整理要求中确认了其他页眉方式，请按作者要求填写；否则直接采用上述默认值。\n'
+        )
+        + '- 严禁在 art_direction 中写入与 title_display / subtitle_display 冲突的页眉规则。\n'
+        '- 严禁把整篇主标题、整篇副标题或本页副标题塞进分格的 diagram 中充当页眉。'
+    )
     return _join([
         ('请整理一份可直接用于原生整页绘制的知识漫画分镜，只返回符合给定 Schema 的严格 JSON（1 到 6 页，每页 1 到 12 格）。'
          '用具体场景、人物动作、环境和软件界面解释核心机制，不画空洞头像配文字卡片。所有可见文案均为最终入画权威文案，不得占位。'
          '正文页 role 填 "main"（程序按 1/N 编号）；总结或互动附页 role 填 "appendix"（page_label 默认填 "附页"）。'),
+        header_guidance,
         _STORYBOARD_PHYSICAL_RULES,
         '本篇需要包含一页总结与互动附页（role="appendix"，page_label="附页"），与正文分开编号。' if default_appendix else '',
         f'【参考资料】\n{m}' if (m := (materials or '').strip()) else '',
@@ -332,7 +372,9 @@ def storyboard_prompt(
 def page_rewrite_prompt(storyboard: dict[str, Any], page_key: str, instruction: str) -> str:
     """Build single-page rewrite prompt returning PAGE_REWRITE_SCHEMA JSON."""
     page, marks = _find_page(storyboard, page_key), page_display_marks(storyboard)
+    hdr = effective_page_header(storyboard, page_key)
     ctx = {k: storyboard.get(k, '') for k in ('title', 'subtitle', 'footer', 'core_question', 'art_direction')}
+    ctx['title_display'], ctx['subtitle_display'] = hdr['title_display'], hdr['subtitle_display']
     ctx['characters'] = storyboard.get('characters', [])
     ctx['pages_overview'] = [{'page_key': p['page_key'], 'role': p.get('role', 'main'), 'mark': marks[p['page_key']], 'purpose': p.get('purpose', '')} for p in storyboard.get('pages') or []]
     return _join([
@@ -351,11 +393,25 @@ def full_page_draw_prompt(
 ) -> str:
     """Build native full-page drawing prompt with exact copy, computed page mark, and references."""
     page = _find_page(storyboard, page_key)
-    mark, sub = page_display_marks(storyboard)[page_key], effective_subtitle(storyboard, page)
+    mark = page_display_marks(storyboard)[page_key]
+    hdr = effective_page_header(storyboard, page_key)
     role_desc = '正文页（按 1/N 编号）' if page.get('role', 'main') == 'main' else '总结附页（独立编号，不要改成正文页码）'
-    header = [f'- 页面：{page_key} · {role_desc}', f'- 精确页码标识：{mark}', f'- 精确主标题：{storyboard.get("title", "")}'] + [
-        f'- {lbl}：{c}' for lbl, v in (('精确副标题', sub), ('精确页脚', storyboard.get('footer')), ('本页叙事目标', page.get('purpose'))) if (c := str(v or '').strip())
-    ]
+    header = [f'- 页面：{page_key} · {role_desc}', f'- 精确页码标识：{mark}']
+    if hdr['title']:
+        header.append(f'- 精确主标题：{hdr["title"]}')
+    else:
+        header.append('- 主标题：本页不印整篇主标题（请勿在页眉或画面顶部额外添加整篇主标题）')
+    subs = hdr['subtitles']
+    if not subs:
+        header.append('- 副标题：本页不印副标题（请勿额外添加副标题）')
+    elif len(subs) == 1:
+        header.append(f'- 精确副标题：{subs[0]}')
+    else:
+        header.append(f'- 精确整篇副标题：{subs[0]}')
+        header.append(f'- 精确本页副标题：{subs[1]}')
+    for lbl, v in (('精确页脚', storyboard.get('footer')), ('本页叙事目标', page.get('purpose'))):
+        if c := str(v or '').strip():
+            header.append(f'- {lbl}：{c}')
     chars = '\n'.join(f"- {c['name']}" + (f"：{c['appearance']}" if c.get('appearance') else '') for c in (storyboard.get('characters') or []) if isinstance(c, dict) and c.get('name'))
     return _join([
         '第一项动作必须立即调用内置 image_gen 工具绘制这一整页知识漫画并保存图片。不要先输出计划、表格或分镜复述，不要写代码排版替代，没有图像工具时直接说明。',
@@ -382,12 +438,28 @@ def targeted_revision_prompt(
 ) -> str:
     """Build native image-edit revision prompt targeting selected issues while preserving the rest."""
     page = _find_page(storyboard, page_key)
-    mark, sub = page_display_marks(storyboard)[page_key], effective_subtitle(storyboard, page)
+    mark = page_display_marks(storyboard)[page_key]
+    hdr = effective_page_header(storyboard, page_key)
     issue_lines = [
         f'- [{i.get("id", "issue")}] 位置：{i.get("location", "当前页")}｜当前：{i.get("observed", "")}｜应为：{i.get("expected", "")}｜要求：{i.get("instruction", "")}'
         for i in selected_issues or [] if isinstance(i, dict)
     ]
-    meta = f'页面 {page_key}｜页码标识：{mark}｜主标题：{storyboard.get("title", "")}' + (f'｜副标题：{sub}' if sub else '') + (f'｜页脚：{storyboard.get("footer", "")}' if storyboard.get('footer') else '')
+    meta_parts = [
+        f'页面 {page_key}',
+        f'页码标识：{mark}',
+        f'精确主标题：{hdr["title"]}' if hdr['title'] else '主标题：本页不印整篇主标题',
+    ]
+    subs = hdr['subtitles']
+    if not subs:
+        meta_parts.append('副标题：本页不印副标题')
+    elif len(subs) == 1:
+        meta_parts.append(f'精确副标题：{subs[0]}')
+    else:
+        meta_parts.append(f'精确整篇副标题：{subs[0]}')
+        meta_parts.append(f'精确本页副标题：{subs[1]}')
+    if footer := str(storyboard.get('footer') or '').strip():
+        meta_parts.append(f'精确页脚：{footer}')
+    meta = '｜'.join(meta_parts)
     return _join([
         '第一项动作必须调用内置图像编辑 / image_gen 工具修订第 1 张附图并保存结果。不要先输出文字计划或分镜复述。',
         _NO_SHELL_RULE,
@@ -433,8 +505,32 @@ def visual_review_prompt(
 ) -> str:
     """Build optional 5-dimension visual review prompt returning REVIEW_SCHEMA JSON."""
     page, mark = _find_page(storyboard, page_key), page_display_marks(storyboard)[page_key]
-    ctx = {'page_key': page_key, 'page_mark': mark, 'title': storyboard.get('title', ''), 'subtitle': effective_subtitle(storyboard, page),
-           'footer': storyboard.get('footer', ''), 'art_direction': storyboard.get('art_direction', ''), 'characters': storyboard.get('characters', []), 'page': page}
+    hdr = effective_page_header(storyboard, page_key)
+    subs = hdr['subtitles']
+    header_parts = [
+        f'精确主标题：{hdr["title"]}' if hdr['title'] else '主标题：本页不印整篇主标题',
+        (
+            '副标题：本页不印副标题' if not subs else
+            f'精确副标题：{subs[0]}' if len(subs) == 1 else
+            f'精确整篇副标题：{subs[0]}；精确本页副标题：{subs[1]}'
+        ),
+    ]
+    ctx = {
+        'page_key': page_key,
+        'page_mark': mark,
+        'title': hdr['title'],
+        'subtitle': subs[0] if len(subs) == 1 else (' / '.join(subs) if subs else ''),
+        'subtitles': subs,
+        'header_mode': {
+            'title_display': hdr['title_display'],
+            'subtitle_display': hdr['subtitle_display'],
+            'is_first': hdr['is_first'],
+        },
+        'footer': storyboard.get('footer', ''),
+        'art_direction': storyboard.get('art_direction', ''),
+        'characters': storyboard.get('characters', []),
+        'page': page,
+    }
     no_ref_note = (
         '【参考图说明】本轮未附外部参考图，`reference` 维度请仅依据角色文字设定与跨格服装/道具一致性评估，不要因缺少参考图而标为 uncertain。'
     ) if not has_references else ''
@@ -442,6 +538,7 @@ def visual_review_prompt(
         ('请对照分镜原稿，对附图中的当前整页做五维度严格视觉复核，只返回符合 Schema 的严格 JSON。不要调用工具、不要绘图、不要写代码。'
          '只判断当前这一页；请重点核查物理结构与常识错误（双屏/顶盖反面屏幕、充电或 USB 接口错插掌托前缘、手指与器物穿模、不合场景的跨格道具泄漏如室内背书包）及对白阅读顺序。'
          '看不清或证据不足必须标为 uncertain，不得猜测通过。'),
+        '【本页页眉核对要求】' + '；'.join(header_parts) + '。',
         no_ref_note,
         '【五维度评估标准（checks 必须恰好覆盖这 5 项，每项 change 须配具体 issues）】\n' + stable_json(_REVIEW_DIMENSIONS),
         '【当前页原稿】\n' + stable_json(ctx),
