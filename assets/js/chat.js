@@ -110,7 +110,7 @@ export function createChat(cb) {
         cb.onStoryboardResetDirty?.();
         try {
           await api('POST', `/api/works/${encodeURIComponent(targetId)}/pages/${encodeURIComponent(pk)}/redraw`, {
-            note: posNote, source_candidate_id: cid, request_id: reqId(),
+            source_candidate_id: cid, request_id: reqId(),
           });
         } catch (err) {
           cb.onNotify(`本页分镜已更新，但发起重画失败：${err.message}`, 'error');

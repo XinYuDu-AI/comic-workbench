@@ -22,9 +22,9 @@ const LINE_CAPS = {
   'js/sidebar.js': 280,
   'js/chat.js': 470,
   'js/storyboard.js': 440,
-  'js/gallery.js': 490,
+  'js/gallery.js': 550,
   'js/publication.js': 240,
-  'js/settings.js': 245,
+  'js/settings.js': 280,
   'js/app.js': 370,
 };
 
@@ -3237,7 +3237,7 @@ test('chat.js supports attached candidate preview/remove/blank-send/failure-rest
     assert.ok(afterB[0].body.request_id);
     assert.equal(switchedTabs.at(-1), 'gallery');
 
-    // 5c. Click 更新本页分镜并重画 -> POST /storyboard/pages/p1/rewrite, resetDirty, then POST /pages/p1/redraw
+    // 5c. Click 更新本页分镜并重画 -> POST /storyboard/pages/p1/rewrite, resetDirty, then clean POST /pages/p1/redraw without duplicated note
     const beforeC = calls.length;
     const beforeResetC = counts().resetDirtyCount;
     await getActionBtn('更新本页分镜并重画').trigger('click');
@@ -3247,8 +3247,9 @@ test('chat.js supports attached candidate preview/remove/blank-send/failure-rest
       '/api/works/w1/pages/p1/redraw',
     ]);
     assert.deepEqual(afterC[0].body, { instruction: actionMeta.storyboard_rewrite_instruction });
-    assert.equal(afterC[1].body.note, actionMeta.positive_instruction);
+    assert.equal('note' in afterC[1].body, false, 'rewrite_and_redraw must not stack duplicated long note onto updated storyboard');
     assert.equal(afterC[1].body.source_candidate_id, 'c4');
+    assert.ok(afterC[1].body.request_id);
     assert.equal(counts().resetDirtyCount, beforeResetC + 1);
     assert.equal(switchedTabs.at(-1), 'gallery');
 
@@ -3983,5 +3984,365 @@ test('storyboard.js echoes legacy header defaults, edits & saves header display 
   } finally {
     globalThis.document = prevDoc;
     globalThis.fetch = prevFetch;
+  }
+});
+
+test('settings.js renders model descriptions and loads/normalizes/saves reasoning_effort', async () => {
+  class SetEl {
+    constructor(nodeType, tagOrText) {
+      this.nodeType = nodeType;
+      this.tag = nodeType === 1 ? tagOrText.toLowerCase() : null;
+      this.data = nodeType === 3 ? String(tagOrText) : null;
+      this.className = '';
+      this.dataset = {};
+      this.attrs = {};
+      this.childNodes = [];
+      this.listeners = {};
+      this.value = '';
+      this.checked = false;
+      this.disabled = false;
+      this.hidden = false;
+      this.open = false;
+    }
+    get firstChild() { return this.childNodes[0] || null; }
+    append(...nodes) { for (const n of nodes) this.childNodes.push(typeof n === 'string' ? new SetEl(3, n) : n); }
+    removeChild(child) { const i = this.childNodes.indexOf(child); if (i !== -1) this.childNodes.splice(i, 1); return child; }
+    setAttribute(k, v) { this.attrs[k] = String(v); }
+    addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
+    async trigger(type, ev = {}) { for (const fn of this.listeners[type] || []) await fn({ target: this, preventDefault() {}, ...ev }); }
+    showModal() { this.open = true; }
+    close() { this.open = false; }
+    get textContent() { return this.nodeType === 3 ? this.data : this.childNodes.map((c) => c.textContent).join(''); }
+    set textContent(v) { this.childNodes = v === '' ? [] : [new SetEl(3, String(v))]; }
+  }
+
+  const dlg = new SetEl(1, 'dialog');
+  const prevDoc = globalThis.document;
+  const prevFetch = globalThis.fetch;
+  const putPayloads = [];
+  let serverSettings = {
+    revision: 6, model: 'gpt-6.2-sol', reasoning_effort: 'invalid_legacy',
+    system_prompt: 'sys', personal_prompt: '', enable_visual_review: false, enable_auto_repair: false,
+    draw_concurrency: 3, default_title_display: 'first_page', default_subtitle_display: 'page_override', codex_path: '',
+  };
+  const longDesc = '专为复杂多步推理、长篇结构规划与精细视觉构图设计的旗舰模型，适合高难度专业知识漫画创作任务与深度校对场景。';
+
+  globalThis.document = {
+    getElementById: (id) => (id === 'settingsDialog' ? dlg : null),
+    createElement: (tag) => new SetEl(1, tag),
+    createTextNode: (text) => new SetEl(3, text),
+  };
+  globalThis.fetch = async (url, opts = {}) => {
+    const method = opts.method || 'GET';
+    if (method === 'GET' && url === '/api/settings') return jsonResp(serverSettings);
+    if (method === 'GET' && url === '/api/runtime') return jsonResp({ build: { label: 'test' } });
+    if (method === 'GET' && url === '/api/connection') {
+      return jsonResp({
+        ready: true,
+        models: [
+          { id: 'gpt-6.2-sol', name: 'GPT-6.2 Sol', description: '快捷日常模型' },
+          { id: 'gpt-6.2-astra', name: 'GPT-6.2 Astra', description: longDesc },
+          { id: 'plain-model', name: 'plain-model', description: '' },
+        ],
+      });
+    }
+    if (method === 'PUT' && url === '/api/settings') {
+      const body = JSON.parse(opts.body);
+      putPayloads.push(body);
+      serverSettings = { ...serverSettings, ...body, revision: serverSettings.revision + 1 };
+      return jsonResp(serverSettings);
+    }
+    return jsonResp({});
+  };
+
+  try {
+    const { createSettings } = await import(buildModuleDataUrl('settings.js', new Map(), `set-eff-${Date.now()}`));
+    const settings = createSettings({ onNotify: () => {}, onConnectionLoaded: () => {}, onConnectionUpdated: async () => {} });
+    await settings.open();
+
+    const modelSel = findElements(dlg, 'select').find((s) => s.attrs.id === 'settingsModelSelect');
+    const modelDesc = findElements(dlg, 'p').find((p) => p.attrs.id === 'settingsModelDesc');
+    const effortSel = findElements(dlg, 'select').find((s) => s.attrs.id === 'settingsReasoningEffort');
+    assert.ok(modelSel && modelDesc && effortSel);
+
+    // Model option text includes description & truncates long description cleanly
+    const modelOpts = findElements(modelSel, 'option').map((o) => [o.value, o.textContent]);
+    assert.equal(modelOpts[1][0], 'gpt-6.2-sol');
+    assert.equal(modelOpts[1][1], 'GPT-6.2 Sol (gpt-6.2-sol) — 快捷日常模型');
+    assert.equal(modelOpts[2][0], 'gpt-6.2-astra');
+    assert.ok(modelOpts[2][1].startsWith('GPT-6.2 Astra (gpt-6.2-astra) — '));
+    assert.ok(modelOpts[2][1].endsWith('…'), 'overly long model description in <option> should truncate');
+    assert.equal(modelOpts[3][1], 'plain-model', 'same name/id without description should not duplicate');
+
+    // Current model description shows below select and updates dynamically on change
+    assert.equal(modelDesc.hidden, false);
+    assert.equal(modelDesc.textContent, '快捷日常模型');
+    modelSel.value = 'gpt-6.2-astra';
+    await modelSel.trigger('change');
+    assert.equal(modelDesc.hidden, false);
+    assert.equal(modelDesc.textContent, longDesc);
+    modelSel.value = '';
+    await modelSel.trigger('change');
+    assert.equal(modelDesc.hidden, true);
+    modelSel.value = 'gpt-6.2-astra';
+    await modelSel.trigger('change');
+
+    // Reasoning effort select options, aria-label, fallback for invalid value, and plain-Chinese hint
+    assert.equal(effortSel.attrs['aria-label'], '推理深度');
+    assert.equal(effortSel.value, 'high', 'invalid reasoning_effort must safely fall back to high');
+    assert.deepEqual(findElements(effortSel, 'option').map((o) => [o.value, o.textContent]), [
+      ['low', '快速（low）'],
+      ['medium', '均衡（medium）'],
+      ['high', '深度思考（high，推荐）'],
+      ['xhigh', '极深思考（xhigh）'],
+    ]);
+    assert.ok(dlg.textContent.includes('讨论、分镜、绘图与视觉复核使用所选深度；轻量盲读核文字固定保持均衡档兼顾速度。'));
+
+    // Edit reasoning_effort -> submit -> persisted & echoed on reopen
+    effortSel.value = 'xhigh';
+    await effortSel.trigger('change');
+    await findElements(dlg, 'form')[0].trigger('submit');
+    assert.equal(putPayloads.length, 1);
+    assert.equal(putPayloads[0].reasoning_effort, 'xhigh');
+    assert.equal(putPayloads[0].model, 'gpt-6.2-astra');
+
+    await settings.open();
+    assert.equal(findElements(dlg, 'select').find((s) => s.attrs.id === 'settingsReasoningEffort').value, 'xhigh');
+
+    // Missing reasoning_effort also safely defaults to high
+    delete serverSettings.reasoning_effort;
+    await settings.open();
+    assert.equal(findElements(dlg, 'select').find((s) => s.attrs.id === 'settingsReasoningEffort').value, 'high');
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test('gallery.js ref-guide banner visibility, one-click add (work vs project), anti-double-click, dismiss memory, and in-place scroll anchor preservation', async () => {
+  let paneRemoveCount = 0;
+  const cardHeight = (node) => (node?.dataset?.refGuide ? 80 : 600);
+  const paneMaxScroll = () => Math.max(0, paneGallery.children.reduce((sum, c) => sum + cardHeight(c), 0) - 600);
+
+  class BannerEl {
+    constructor(nodeType, tagOrText) {
+      this.nodeType = nodeType;
+      this.tag = nodeType === 1 ? tagOrText.toLowerCase() : null;
+      this.data = nodeType === 3 ? String(tagOrText) : null;
+      this.className = '';
+      this.dataset = {};
+      this.attrs = {};
+      this.childNodes = [];
+      this.parentNode = null;
+      this.listeners = {};
+      this.value = '';
+      this.checked = false;
+      this.disabled = false;
+      this.hidden = false;
+      this.open = false;
+      this._src = '';
+      this.naturalWidth = 0;
+      this.naturalHeight = 0;
+      this._scrollTop = 0;
+    }
+    get scrollTop() { return this._scrollTop; }
+    set scrollTop(v) {
+      const n = Math.max(0, Number(v) || 0);
+      this._scrollTop = this === paneGallery ? Math.min(n, paneMaxScroll()) : n;
+    }
+    get src() { return this._src; }
+    set src(v) { this._src = String(v || ''); if (this._src.startsWith('blob:')) { this.naturalWidth = 640; this.naturalHeight = 860; } }
+    get children() { return this.childNodes.filter((c) => c.nodeType === 1); }
+    get firstChild() { return this.childNodes[0] || null; }
+    append(...nodes) { for (const r of nodes) this.appendChild(typeof r === 'string' ? new BannerEl(3, r) : r); }
+    prepend(node) { if (node.parentNode) node.parentNode.removeChild(node); node.parentNode = this; this.childNodes.unshift(node); }
+    appendChild(child) { if (child.parentNode) child.parentNode.removeChild(child); child.parentNode = this; this.childNodes.push(child); return child; }
+    removeChild(child) {
+      if (this === paneGallery) paneRemoveCount += 1;
+      const idx = this.childNodes.indexOf(child);
+      if (idx !== -1) { this.childNodes.splice(idx, 1); child.parentNode = null; }
+      return child;
+    }
+    remove() { if (this.parentNode) this.parentNode.removeChild(this); }
+    replaceWith(newNode) {
+      if (!this.parentNode) return;
+      const idx = this.parentNode.childNodes.indexOf(this);
+      if (idx === -1) return;
+      newNode.parentNode = this.parentNode;
+      this.parentNode.childNodes[idx] = newNode;
+      this.parentNode = null;
+    }
+    querySelector(sel) {
+      const cls = sel.startsWith('.') ? sel.slice(1) : '';
+      if (!cls) return null;
+      for (const c of this.childNodes) {
+        if (c.nodeType !== 1) continue;
+        if (c.className.split(/\s+/).includes(cls)) return c;
+        const found = c.querySelector(sel);
+        if (found) return found;
+      }
+      return null;
+    }
+    getBoundingClientRect() {
+      if (this === paneGallery) return { top: 100, bottom: 700, height: 600 };
+      if (this.parentNode === paneGallery) {
+        let y = 100 - paneGallery.scrollTop;
+        for (const sibling of paneGallery.children) {
+          const h = cardHeight(sibling);
+          if (sibling === this) return { top: y, bottom: y + h, height: h };
+          y += h;
+        }
+      }
+      return { top: 0, bottom: 0, height: 0 };
+    }
+    setAttribute(k, v) { this.attrs[k] = String(v); }
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+    addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
+    async trigger(type, ev = {}) { for (const fn of this.listeners[type] || []) await fn({ target: this, ...ev }); }
+    get textContent() { return this.nodeType === 3 ? this.data : this.childNodes.map((c) => c.textContent).join(''); }
+    set textContent(v) { this.childNodes = v === '' ? [] : [new BannerEl(3, String(v))]; }
+  }
+
+  const paneGallery = new BannerEl(1, 'div');
+  const prevDoc = globalThis.document;
+  const prevFetch = globalThis.fetch;
+  const prevCreate = URL.createObjectURL;
+  const prevRevoke = URL.revokeObjectURL;
+  const postCalls = [];
+  const notices = [];
+  let postGate = null;
+  let currentDetail = null;
+
+  globalThis.document = {
+    getElementById: (id) => (id === 'paneGallery' ? paneGallery : null),
+    createElement: (tag) => new BannerEl(1, tag),
+    createTextNode: (text) => new BannerEl(3, text),
+  };
+  globalThis.fetch = async (url, opts = {}) => {
+    if (opts.method === 'POST') {
+      postCalls.push({ url, body: JSON.parse(opts.body) });
+      if (postGate) await postGate.promise;
+      return jsonResp({ id: `ref-${postCalls.length}` });
+    }
+    return { ok: true, status: 200, headers: { get: () => 'image/png' }, blob: async () => ({ url }) };
+  };
+  URL.createObjectURL = (blob) => `blob:${blob.url}`;
+  URL.revokeObjectURL = () => {};
+
+  const mkPages = (adopted = true) => [
+    {
+      page_key: 'p1', display_mark: '1/2', role: 'main', image_attempts: 1,
+      adopted_candidate_id: adopted ? 'c1' : null,
+      candidates: [{ id: 'c2', text_check: null, review: null }, { id: 'c1', text_check: null, review: null }],
+    },
+    {
+      page_key: 'p2', display_mark: '2/2', role: 'main', image_attempts: 1,
+      adopted_candidate_id: null,
+      candidates: [{ id: 'c3', text_check: null, review: null }],
+    },
+  ];
+  const findBanner = () => paneGallery.children.find((c) => c.className.split(/\s+/).includes('ref-guide-banner')) || null;
+
+  try {
+    const { createGallery } = await import(buildModuleDataUrl('gallery.js', new Map(), `gal-ref-${Date.now()}`));
+    const gallery = createGallery({
+      onNotify: (msg, kind) => notices.push({ msg, kind }),
+      onRefreshWork: async () => {
+        if (currentDetail) gallery.render({ ...currentDetail, references: [{ id: 'ref-new' }] });
+      },
+      onOpenLightbox: () => {},
+    });
+
+    // 1. No adopted pages -> banner hidden
+    gallery.render({ work: { id: 'w1', project_id: null }, references: [], pages: mkPages(false) });
+    assert.equal(findBanner(), null);
+
+    // 2. Existing work ref or project ref -> banner hidden
+    gallery.render({ work: { id: 'w1', project_id: null }, references: [{ id: 'r1' }], pages: mkPages(true) });
+    assert.equal(findBanner(), null);
+    gallery.render({ work: { id: 'w1', project_id: 'proj-1' }, project: { id: 'proj-1', references: [{ id: 'pr1' }] }, references: [], pages: mkPages(true) });
+    assert.equal(findBanner(), null);
+
+    // 3. Standalone work with adopted page & 0 refs -> banner appears at top of #paneGallery
+    currentDetail = { work: { id: 'w-ind', project_id: null }, references: [], pages: mkPages(true) };
+    gallery.render(currentDetail);
+    const banner1 = findBanner();
+    assert.ok(banner1);
+    assert.strictEqual(paneGallery.children[0], banner1);
+    assert.ok(banner1.textContent.includes('当前尚未设置角色参考图'));
+    assert.ok(banner1.textContent.includes('「1/2 · p1」'));
+
+    // 4. With banner present, chip switch & SSE refresh stay in-place (paneRemoveCount === 0) and keep scroll anchor!
+    paneGallery.scrollTop = 680; // p2 top is 100 + 80 + 600 - 680 = 100
+    const p2Before = paneGallery.children[2];
+    assert.equal(p2Before.dataset.pageKey, 'p2');
+    assert.equal(p2Before.getBoundingClientRect().top, 100);
+    paneRemoveCount = 0;
+
+    // Switch candidate chip on p1 -> only p1 replaced, banner & p2 untouched, zero clear()
+    const p1Card = paneGallery.children[1];
+    await findElements(p1Card, 'button').find((b) => b.textContent === '版本 2').trigger('click');
+    assert.equal(paneRemoveCount, 0, 'chip switch with ref-guide banner must not clear paneGallery');
+    assert.strictEqual(paneGallery.children[0], banner1);
+    assert.strictEqual(paneGallery.children[2], p2Before);
+
+    // Same-work SSE refresh -> cards and banner updated in-place, zero clear(), scroll anchor preserved
+    gallery.render(currentDetail);
+    assert.equal(paneRemoveCount, 0, 'SSE refresh with ref-guide banner must update in-place without clear()');
+    assert.equal(paneGallery.scrollTop, 680);
+    assert.equal(paneGallery.children[2].getBoundingClientRect().top, 100);
+
+    // 5. One-click add reference on standalone work -> anti-double-click + POST /api/works/:id/references + hides on refresh
+    postGate = deferred();
+    const addBtn = findElements(findBanner(), 'button').find((b) => b.textContent === '一键加入角色参考图');
+    const clickP1 = addBtn.trigger('click');
+    const busyBtn = findElements(findBanner(), 'button').find((b) => b.textContent === '加入中…');
+    assert.ok(busyBtn && busyBtn.disabled);
+    await busyBtn.trigger('click'); // double-click blocked
+    assert.equal(postCalls.length, 1);
+    assert.equal(postCalls[0].url, '/api/works/w-ind/references');
+    assert.deepEqual(postCalls[0].body, { adopt: true, source_work_id: 'w-ind', source_page_key: 'p1', use_mode: 'appearance' });
+    postGate.resolve();
+    await clickP1;
+    postGate = null;
+    assert.equal(findBanner(), null, 'banner must hide after reference is added');
+    assert.ok(notices.some((n) => n.kind === 'good' && n.msg.includes('本篇参考图')));
+
+    // 6. Project work with 0 work refs & 0 project refs -> posts to /api/projects/:pid/references
+    currentDetail = { work: { id: 'w-proj', project_id: 'proj-9' }, project: { id: 'proj-9', references: [] }, references: [], pages: mkPages(true) };
+    gallery.render(currentDetail);
+    assert.ok(findBanner());
+    await findElements(findBanner(), 'button').find((b) => b.textContent === '一键加入角色参考图').trigger('click');
+    assert.equal(postCalls.length, 2);
+    assert.equal(postCalls[1].url, '/api/projects/proj-9/references');
+    assert.deepEqual(postCalls[1].body, { adopt: true, source_work_id: 'w-proj', source_page_key: 'p1', use_mode: 'appearance' });
+    assert.ok(notices.some((n) => n.kind === 'good' && n.msg.includes('所属项目的共享参考图')));
+
+    // 7. Dismiss ("暂不需要") removes banner immediately without scroll jump and remembers per workId across work switches
+    const wDismiss = { work: { id: 'w-dis', project_id: null }, references: [], pages: mkPages(true) };
+    const wOther = { work: { id: 'w-other', project_id: null }, references: [], pages: mkPages(true) };
+    gallery.render(wDismiss);
+    assert.ok(findBanner());
+    paneGallery.scrollTop = 680; // p2 top = 100
+    assert.equal(paneGallery.children[2].getBoundingClientRect().top, 100);
+    await findElements(findBanner(), 'button').find((b) => b.textContent === '暂不需要').trigger('click');
+    assert.equal(findBanner(), null);
+    assert.equal(paneGallery.scrollTop, 600, 'dismissing banner must adjust scrollTop by -80px so p2 stays anchored');
+    assert.equal(paneGallery.children[1].getBoundingClientRect().top, 100);
+
+    // Same-work refresh keeps dismissed
+    gallery.render(wDismiss);
+    assert.equal(findBanner(), null);
+    // Another work still shows its own banner
+    gallery.render(wOther);
+    assert.ok(findBanner());
+    // Switching back to dismissed work remembers dismissal
+    gallery.render(wDismiss);
+    assert.equal(findBanner(), null);
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.fetch = prevFetch;
+    URL.createObjectURL = prevCreate;
+    URL.revokeObjectURL = prevRevoke;
   }
 });

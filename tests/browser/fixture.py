@@ -107,8 +107,8 @@ class FixtureBackend(ExecutionBackend):
             "category": "ready",
             "message": "合成 Codex 已连接",
             "models": [
-                {"id": "fixture-a", "name": "合成模型 A", "default": True},
-                {"id": "fixture-b", "name": "合成模型 B", "default": False},
+                {"id": "fixture-a", "name": "合成模型 A", "description": "快捷日常模型", "default": True},
+                {"id": "fixture-b", "name": "合成模型 B", "description": "复杂任务最强模型", "default": False},
             ],
         }
 

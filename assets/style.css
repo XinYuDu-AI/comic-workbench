@@ -291,6 +291,13 @@ legend { font-weight: 600; padding: 0 6px; font-size: 13px; }
 
 .gallery-img-wrap { position: relative; margin: 10px 0; background: var(--shelf); border-radius: 8px; overflow: hidden; border: 1px solid var(--line); }
 .gallery-img { display: block; width: 100%; height: auto; cursor: zoom-in; }
+.ref-guide-banner {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+  padding: 10px 13px; margin-bottom: 14px; border-radius: var(--radius);
+  background: var(--accent-soft); border: 1px solid #e4c7be; font-size: 13px; color: var(--ink);
+}
+.ref-guide-text { flex: 1; min-width: 220px; line-height: 1.55; overflow-wrap: anywhere; }
+.ref-guide-actions { display: flex; align-items: center; gap: 6px; flex: none; flex-wrap: wrap; }
 .cand-strip { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin: 8px 0; }
 .cand-chip { font-size: 12px; padding: 4px 9px; }
 .cand-chip.selected { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); font-weight: 600; }

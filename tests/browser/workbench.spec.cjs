@@ -253,7 +253,13 @@ test('desktop projects, trash restore, and settings persistence', async ({ page 
   const dlg = page.locator('#settingsDialog');
   await expect(dlg).toBeVisible();
   await dlg.getByRole('button', { name: '检查可用模型' }).click();
+  await expect(dlg.locator('#settingsModelSelect')).toContainText('快捷日常模型');
+  await expect(dlg.locator('#settingsModelSelect')).toContainText('复杂任务最强模型');
   await dlg.getByLabel('Codex 模型').selectOption('fixture-b');
+  await expect(dlg.locator('#settingsModelDesc')).toHaveText('复杂任务最强模型');
+  await expect(dlg.getByLabel('推理深度')).toHaveValue('high');
+  await expect(dlg).toContainText('讨论、分镜、绘图与视觉复核使用所选深度；轻量盲读核文字固定保持均衡档兼顾速度。');
+  await dlg.getByLabel('推理深度').selectOption('xhigh');
   await expect(dlg.getByLabel('多页并行绘制数量')).toHaveValue('3');
   await dlg.getByLabel('多页并行绘制数量').selectOption('2');
   await expect(dlg).toContainText('发现明确文字差异时自动发起一次定向修复（视觉复核建议留待人工审阅）');
@@ -264,11 +270,19 @@ test('desktop projects, trash restore, and settings persistence', async ({ page 
 
   const saved = await (await page.request.get(`${session.base}/api/settings`, { headers })).json();
   expect(saved.model).toBe('fixture-b');
+  expect(saved.reasoning_effort).toBe('xhigh');
   expect(saved.draw_concurrency).toBe(2);
+
+  await page.locator('#settingsBtn').click();
+  await expect(dlg).toBeVisible();
+  await expect(dlg.getByLabel('推理深度')).toHaveValue('xhigh');
+  await dlg.getByRole('button', { name: '取消' }).click();
+  await expect(dlg).toBeHidden();
+
   if (writable) {
     const restoreRes = await page.request.put(`${session.base}/api/settings`, {
       headers,
-      data: { revision: saved.revision, draw_concurrency: 3 },
+      data: { revision: saved.revision, reasoning_effort: 'high', draw_concurrency: 3 },
     });
     expect(restoreRes.ok()).toBeTruthy();
   }
@@ -927,7 +941,14 @@ test('desktop gallery discuss-with-image diagnosis and one-click rewrite-and-red
     await expect(rewriteRedrawBtn).toHaveClass(/primary/);
     await expect(cleanRedrawBtn).toBeVisible();
 
-    await rewriteRedrawBtn.click();
+    const [redrawReq] = await Promise.all([
+      page.waitForRequest((r) => r.url().includes(`/api/works/${workId}/pages/p1/redraw`) && r.method() === 'POST'),
+      rewriteRedrawBtn.click(),
+    ]);
+    const redrawBody = redrawReq.postDataJSON();
+    expect(redrawBody.note).toBeUndefined();
+    expect(redrawBody.source_candidate_id).toBeTruthy();
+    expect(redrawBody.request_id).toBeTruthy();
     await expect(page.getByRole('tab', { name: '画稿与审阅' })).toHaveAttribute('aria-selected', 'true');
     await expect(p1Card.getByRole('button', { name: '版本 2', exact: true })).toBeVisible({ timeout: 20000 });
 
@@ -1173,6 +1194,79 @@ test('desktop gallery review drawer defaults collapsed, remembers toggle across 
   } finally {
     await page.request.delete(`${session.base}/api/works/${encodeURIComponent(workId)}`, { headers });
     await page.request.post(`${session.base}/api/trash/empty`, { headers, data: { kind: 'work', id: workId } });
+  }
+});
+
+test('desktop gallery ref-guide banner appears after first adopt, supports one-click add and dismiss memory', async ({ page }) => {
+  test.skip(!writable, 'Only mutate isolated fixture library');
+  const createDrawnWork = async (title) => {
+    const res = await page.request.post(`${session.base}/api/works`, { headers, data: { title, project_id: null } });
+    expect(res.ok()).toBeTruthy();
+    const id = (await res.json()).id;
+    const spec = {
+      title,
+      subtitle: '参考图轻提示引导验证',
+      footer: '知识漫画工坊',
+      core_question: '首次采用后如何一键锁定人物外观？',
+      art_direction: '暖白纸面手绘线稿',
+      characters: [{ name: '馆长', appearance: '蓝色围巾的图书管理员' }],
+      pages: [{
+        page_key: 'p1', role: 'main', subtitle: '', page_label: '', purpose: '首图定稿',
+        panels: [{ scene: '馆长手持目录卡片微笑', shot_focus: '中景', dialogue: [{ speaker: '馆长', text: '先定形象再画下一页' }], interface_label: '目录柜', screen_text: 'O(log N)', diagram: {} }],
+      }],
+    };
+    expect((await page.request.put(`${session.base}/api/works/${encodeURIComponent(id)}/storyboard`, { headers, data: { spec } })).ok()).toBeTruthy();
+    expect((await page.request.post(`${session.base}/api/works/${encodeURIComponent(id)}/draw`, { headers, data: { request_id: `ref-guide-${id}` } })).ok()).toBeTruthy();
+    await expect.poll(async () => {
+      const d = await apiGet(page.request, `/api/works/${encodeURIComponent(id)}`);
+      return !d.active_job && (d.pages.find((p) => p.page_key === 'p1')?.candidates.length || 0) >= 1;
+    }, { timeout: 20000 }).toBeTruthy();
+    return id;
+  };
+
+  const workA = await createDrawnWork('参考图引导-一键加入');
+  const workB = await createDrawnWork('参考图引导-暂不需要');
+  try {
+    const errors = await openWorkbench(page);
+    const pane = page.locator('#paneGallery');
+    const banner = pane.locator('.ref-guide-banner');
+
+    // 1. Work A: hidden before adopt -> appears after adopt -> one-click add hides banner & persists reference
+    await page.locator(`#libraryNav button[data-work-id="${workA}"]`).click();
+    await page.getByRole('tab', { name: '画稿与审阅' }).click();
+    await expect(banner).toHaveCount(0);
+
+    await pane.locator('article[data-page-key="p1"]').getByRole('button', { name: '设为采用' }).click();
+    await expect(banner).toBeVisible();
+    await expect(banner).toContainText('当前尚未设置角色参考图');
+    await expect(banner).toContainText('「1/1 · p1」');
+
+    const [refReq] = await Promise.all([
+      page.waitForRequest((r) => r.url().includes(`/api/works/${workA}/references`) && r.method() === 'POST'),
+      banner.getByRole('button', { name: '一键加入角色参考图' }).click(),
+    ]);
+    expect(refReq.postDataJSON()).toEqual({ adopt: true, source_work_id: workA, source_page_key: 'p1', use_mode: 'appearance' });
+    await expect(banner).toHaveCount(0);
+    const detailA = await apiGet(page.request, `/api/works/${encodeURIComponent(workA)}`);
+    expect(detailA.references).toHaveLength(1);
+
+    // 2. Work B: appears after adopt -> dismiss hides immediately & stays hidden across work switches
+    await page.locator(`#libraryNav button[data-work-id="${workB}"]`).click();
+    await expect(banner).toHaveCount(0);
+    await pane.locator('article[data-page-key="p1"]').getByRole('button', { name: '设为采用' }).click();
+    await expect(banner).toBeVisible();
+    await banner.getByRole('button', { name: '暂不需要' }).click();
+    await expect(banner).toHaveCount(0);
+
+    await page.locator(`#libraryNav button[data-work-id="${workA}"]`).click();
+    await page.locator(`#libraryNav button[data-work-id="${workB}"]`).click();
+    await expect(banner).toHaveCount(0);
+    expect(errors).toEqual([]);
+  } finally {
+    for (const id of [workA, workB]) {
+      await page.request.delete(`${session.base}/api/works/${encodeURIComponent(id)}`, { headers });
+      await page.request.post(`${session.base}/api/trash/empty`, { headers, data: { kind: 'work', id } });
+    }
   }
 });
 
