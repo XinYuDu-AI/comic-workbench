@@ -1,10 +1,10 @@
 import { api, clear, el } from './api.js';
 
 const EFFORT_OPTS = [
-  ['low', '快速（low）'],
-  ['medium', '均衡（medium）'],
-  ['high', '深度思考（high，推荐）'],
-  ['xhigh', '极深思考（xhigh）'],
+  ['low', 'low'],
+  ['medium', 'medium'],
+  ['high', 'high (recommended)'],
+  ['xhigh', 'xhigh'],
 ];
 const TITLE_OPTS = [
   ['first_page', '仅第 1 页印主标题（推荐）'],
@@ -18,10 +18,6 @@ const SUBTITLE_OPTS = [
   ['none', '不印副标题'],
 ];
 const normOpt = (val, opts, fallback) => (opts.some(([v]) => v === val) ? val : fallback);
-const trimDesc = (raw) => {
-  const s = String(raw || '').trim().replace(/\s+/g, ' ');
-  return s.length > 48 ? `${s.slice(0, 47)}…` : s;
-};
 
 export function createSettings(cb) {
   const dlg = document.getElementById('settingsDialog');
@@ -41,36 +37,21 @@ export function createSettings(cb) {
     };
   };
 
-  const modelDescOf = (id) => {
-    const found = models.find((m) => m?.id === id);
-    return String(found?.description || '').trim();
-  };
-
-  function renderModelSelect(selectedModel, descEl) {
+  function renderModelSelect(selectedModel) {
     const sel = el('select', {
       id: 'settingsModelSelect', className: 'field', 'aria-label': 'Codex 模型',
-      onChange: (e) => {
-        if (draft) draft.model = e.target.value;
-        const d = modelDescOf(e.target.value);
-        descEl.textContent = d;
-        descEl.hidden = !d;
-      },
+      onChange: (e) => { if (draft) draft.model = e.target.value; },
     }, el('option', { value: '', text: '跟随 Codex 默认模型' }));
     const seen = new Set(['']);
     for (const m of models) {
       if (!m?.id || seen.has(m.id)) continue;
       seen.add(m.id);
-      const base = m.name && m.name !== m.id ? `${m.name} (${m.id})` : m.id;
-      const shortDesc = trimDesc(m.description);
-      sel.append(el('option', { value: m.id, text: shortDesc ? `${base} — ${shortDesc}` : base }));
+      sel.append(el('option', { value: m.id, text: m.name || m.id }));
     }
     if (selectedModel && !seen.has(selectedModel)) {
-      sel.append(el('option', { value: selectedModel, text: `${selectedModel}（当前已保存）` }));
+      sel.append(el('option', { value: selectedModel, text: selectedModel }));
     }
     sel.value = selectedModel || '';
-    const curDesc = modelDescOf(sel.value);
-    descEl.textContent = curDesc;
-    descEl.hidden = !curDesc;
     return sel;
   }
 
@@ -78,8 +59,7 @@ export function createSettings(cb) {
     clear(dlg);
     const s = draft || toDraft(currentSettings || {});
     const ok = Boolean(currentConn && (currentConn.ready ?? currentConn.available));
-    const modelDescEl = el('p', { id: 'settingsModelDesc', className: 'hint', hidden: true });
-    const modelSel = renderModelSelect(s.model, modelDescEl);
+    const modelSel = renderModelSelect(s.model);
     const effortSel = el('select', {
       id: 'settingsReasoningEffort', className: 'field', 'aria-label': '推理深度',
       onChange: (e) => { if (draft) draft.reasoning_effort = e.target.value; },
@@ -91,6 +71,7 @@ export function createSettings(cb) {
     });
     const perInput = el('textarea', {
       id: 'settingsPersonalPrompt', rows: 4, className: 'field', value: s.personal_prompt, 'aria-label': '我的创作默认',
+      placeholder: '可填写常用漫画画风与创作偏好，例如：默认清新叙事手绘漫画，清晰墨线与柔和上色，避免真人摄影风…',
       onInput: (e) => { if (draft) draft.personal_prompt = e.target.value; },
     });
     const reviewChk = el('input', {
@@ -160,7 +141,7 @@ export function createSettings(cb) {
         } catch (err) { errMsg = err.message; }
         finally {
           saving = false;
-          if (saved) { dlg.close(); cb.onNotify('创作设置已保存。', 'good'); await cb.onConnectionUpdated(); await cb.onSettingsSaved?.(); }
+          if (saved) { dlg.close(); cb.onNotify('创作设置已保存。', 'good'); await cb.onSettingsSaved?.(currentSettings); await cb.onConnectionUpdated(); }
           else if (dlg.open) draw();
         }
       },
@@ -188,7 +169,6 @@ export function createSettings(cb) {
         ),
         el('label', { for: 'settingsModelSelect', text: 'Codex 模型' }),
         modelSel,
-        modelDescEl,
         el('label', { for: 'settingsReasoningEffort', text: '推理深度' }),
         effortSel,
         el('p', { className: 'hint', text: '讨论、分镜、绘图与视觉复核使用所选深度；轻量盲读核文字固定保持均衡档兼顾速度。' }),
@@ -219,6 +199,7 @@ export function createSettings(cb) {
                 currentSettings = await api('PUT', '/api/settings', { revision: currentSettings?.revision, reset_system: true });
                 if (draft) draft.system_prompt = currentSettings.system_prompt;
                 else draft = toDraft(currentSettings);
+                cb.onSettingsLoaded?.(currentSettings);
                 cb.onNotify('已恢复系统默认创作说明。', 'good');
               } catch (err) { errMsg = err.message; }
               finally { saving = false; if (dlg.open) draw(); }
@@ -264,6 +245,7 @@ export function createSettings(cb) {
       currentRuntime = rt;
       currentConn = conn;
       models = conn.models || [];
+      cb.onSettingsLoaded?.(settings);
       cb.onConnectionLoaded(conn);
     } catch (err) { errMsg = err.message; }
     if (dlg.open) draw();

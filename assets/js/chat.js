@@ -9,6 +9,8 @@ const ACTION_MODE_LABELS = {
   clean_redraw: '建议：不改分镜，带说明干净重画',
   rewrite_and_redraw: '建议：更新本页分镜并干净重画',
 };
+const EFFORT_OPTS = [['low', 'low'], ['medium', 'medium'], ['high', 'high (recommended)'], ['xhigh', 'xhigh']];
+const normEffort = (v) => (EFFORT_OPTS.some(([k]) => k === v) ? v : 'high');
 const emptyBox = (h, p) => el('div', { className: 'empty-state' }, el('h2', { text: h }), el('p', { text: p }));
 const attLabel = (att) => {
   const mark = att.display_mark || att.displayMark || att.page_key || att.pageKey || '';
@@ -27,7 +29,7 @@ const stripStreamMarkers = (raw) => String(raw || '')
 
 export function createChat(cb) {
   const messagesEl = $('messages'), composerEl = $('composerInput'), projectBadge = $('composerProject');
-  const attachEl = $('composerAttachment');
+  const attachEl = $('composerAttachment'), modelSel = $('composerModelSelect'), effortSel = $('composerEffortSelect');
   const draftStatus = $('draftStatus'), sendBtn = $('sendDiscussBtn'), sbBtn = $('generateStoryboardBtn');
   const matInput = $('materialsInput'), matStatus = $('materialsStatus'), saveMatBtn = $('saveMaterialsBtn');
   const refsList = $('workRefsList'), refFile = $('workRefFile'), uploadRefBtn = $('uploadWorkRefBtn');
@@ -36,8 +38,71 @@ export function createChat(cb) {
   let workId = null, sending = false, acting = false, streamText = '', streamNode = null, streamRaf = null, draftTimer = null;
   let lastSavedDraft = '', lastSavedMaterials = '', activeJobs = [], allPagesBusy = false;
   let draftDirty = false, matDirty = false, pendingUserText = '', pendingAttachment = null, attachedCand = null, lastMsgCount = 0;
+  let currentSettings = null, availableModels = [], desiredConfig = null, saveSeq = 0, pendingSettingsSave = null;
   const busyPages = new Set(), progressByJob = new Map(), actionButtons = [];
   const isPageBusy = (pk) => allPagesBusy || (pk ? busyPages.has(pk) : activeJobs.length > 0);
+
+  function renderModelConfig({ settings, models } = {}) {
+    if (settings && typeof settings === 'object') currentSettings = { ...settings };
+    if (Array.isArray(models)) availableModels = models.slice();
+    const eff = desiredConfig || currentSettings || {};
+    const selectedModel = String(eff.model || '');
+    if (modelSel) {
+      clear(modelSel);
+      modelSel.append(el('option', { value: '', text: '跟随默认模型' }));
+      const seen = new Set(['']);
+      for (const m of availableModels) {
+        if (!m?.id || seen.has(m.id)) continue;
+        seen.add(m.id);
+        modelSel.append(el('option', { value: m.id, text: m.name || m.id }));
+      }
+      if (selectedModel && !seen.has(selectedModel)) modelSel.append(el('option', { value: selectedModel, text: selectedModel }));
+      modelSel.value = selectedModel;
+    }
+    if (effortSel) {
+      clear(effortSel);
+      effortSel.append(...EFFORT_OPTS.map(([v, text]) => el('option', { value: v, text })));
+      effortSel.value = normEffort(eff.reasoning_effort);
+    }
+  }
+
+  async function putSettingsWithRetry(patch) {
+    const mkBody = () => (currentSettings?.revision != null ? { revision: currentSettings.revision, ...patch } : { ...patch });
+    try { return await api('PUT', '/api/settings', mkBody()); }
+    catch (err) {
+      if (err?.status !== 409) throw err;
+      currentSettings = await api('GET', '/api/settings');
+      return api('PUT', '/api/settings', mkBody());
+    }
+  }
+
+  function saveSettingsPatch(patch) {
+    const seq = ++saveSeq;
+    desiredConfig = { model: String(currentSettings?.model || ''), reasoning_effort: normEffort(currentSettings?.reasoning_effort), ...(desiredConfig || {}), ...patch };
+    const run = async () => {
+      try {
+        const saved = await putSettingsWithRetry(patch);
+        currentSettings = saved;
+        if (seq === saveSeq) desiredConfig = null;
+        renderModelConfig();
+        cb.onSettingsUpdated?.(saved);
+      } catch (err) {
+        if (seq === saveSeq) desiredConfig = null;
+        else if (desiredConfig) {
+          for (const k of Object.keys(patch)) {
+            if (desiredConfig[k] === patch[k]) desiredConfig[k] = k === 'reasoning_effort' ? normEffort(currentSettings?.reasoning_effort) : String(currentSettings?.model || '');
+          }
+        }
+        renderModelConfig();
+        cb.onNotify(err.message, 'error');
+      }
+    };
+    const prev = pendingSettingsSave || Promise.resolve();
+    const next = prev.then(run, run);
+    pendingSettingsSave = next;
+    next.finally(() => { if (pendingSettingsSave === next) pendingSettingsSave = null; });
+    return next;
+  }
 
   const clearDraftTimer = () => { if (draftTimer) { clearTimeout(draftTimer); draftTimer = null; } };
   const cancelStreamFrame = () => { if (streamRaf !== null) { (typeof cancelAnimationFrame === 'function' ? cancelAnimationFrame : clearTimeout)(streamRaf); streamRaf = null; } };
@@ -92,6 +157,7 @@ export function createChat(cb) {
     const rwInst = String(act.storyboard_rewrite_instruction || '').trim() || posNote;
     acting = true; syncButtons(); renderAttachment();
     try {
+      if (pendingSettingsSave) await pendingSettingsSave.catch(() => {});
       if (mode === 'revise') {
         await api('POST', `/api/works/${encodeURIComponent(targetId)}/pages/${encodeURIComponent(pk)}/revise`, {
           candidate_id: cid, selected_issue_ids: [], note: posNote, request_id: reqId(),
@@ -372,6 +438,8 @@ export function createChat(cb) {
   refFile?.addEventListener('change', syncButtons);
   composerEl.addEventListener('blur', () => { if (draftTimer) { clearDraftTimer(); saveDraftNow(); } });
   composerEl.addEventListener('keydown', (e) => { if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !sendBtn.disabled) { e.preventDefault(); handleDiscuss(); } });
+  modelSel?.addEventListener('change', () => saveSettingsPatch({ model: modelSel.value }));
+  effortSel?.addEventListener('change', () => saveSettingsPatch({ reasoning_effort: normEffort(effortSel.value) }));
 
   async function handleDiscuss() {
     const rawText = composerEl.value.trim(), hadWork = Boolean(workId), sentAtt = attachedCand;
@@ -380,6 +448,7 @@ export function createChat(cb) {
     clearDraftTimer(); sending = true; clearStream(); syncButtons(); renderAttachment();
     let optimisticShown = false;
     try {
+      if (pendingSettingsSave) await pendingSettingsSave.catch(() => {});
       const targetId = await ensureWorkReady();
       await flushMaterialsIfNeeded(hadWork, targetId);
       draftDirty = false; pendingUserText = text; pendingAttachment = sentAtt; optimisticShown = true;
@@ -410,6 +479,7 @@ export function createChat(cb) {
     if (sending || (!hadWork && !instruction && !matInput.value.trim())) return;
     clearDraftTimer(); sending = true; syncButtons();
     try {
+      if (pendingSettingsSave) await pendingSettingsSave.catch(() => {});
       const targetId = await ensureWorkReady();
       await flushMaterialsIfNeeded(hadWork, targetId);
       cb.onNotify('正在根据讨论内容整理分镜与文案…', 'info');
@@ -456,5 +526,5 @@ export function createChat(cb) {
   });
 
   syncButtons();
-  return { render, appendDelta, clearStream, updateProgress, attachCandidate, flushDraft: saveDraftNow, focusComposer: () => composerEl.focus() };
+  return { render, renderModelConfig, appendDelta, clearStream, updateProgress, attachCandidate, flushDraft: saveDraftNow, focusComposer: () => composerEl.focus() };
 }

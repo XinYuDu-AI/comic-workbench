@@ -15,17 +15,17 @@ const SERVER_PY = path.join(ROOT, 'comic_workbench', 'server.py');
 
 const EXPECTED_JS = ['api.js', 'markdown.js', 'sidebar.js', 'chat.js', 'storyboard.js', 'gallery.js', 'publication.js', 'settings.js', 'app.js'];
 const LINE_CAPS = {
-  'index.html': 225,
+  'index.html': 235,
   'style.css': 440,
   'js/api.js': 240,
   'js/markdown.js': 240,
   'js/sidebar.js': 280,
-  'js/chat.js': 470,
+  'js/chat.js': 540,
   'js/storyboard.js': 440,
   'js/gallery.js': 550,
   'js/publication.js': 240,
   'js/settings.js': 280,
-  'js/app.js': 370,
+  'js/app.js': 390,
 };
 
 async function loadJsModule(filename) {
@@ -1002,6 +1002,10 @@ async function withChatHarness(opts, fn) {
     'workRefsList', 'workRefFile', 'uploadWorkRefBtn', 'workRefMode', 'activeJobBanner', 'interactionsBox',
   ];
   const els = Object.fromEntries(ids.map((id) => [id, new ChatEl(1, id.endsWith('Btn') ? 'button' : 'div')]));
+  if (opts.withModelControls) {
+    els.composerModelSelect = new ChatEl(1, 'select');
+    els.composerEffortSelect = new ChatEl(1, 'select');
+  }
   els.workRefMode.value = 'appearance';
 
   const doc = {
@@ -1018,6 +1022,7 @@ async function withChatHarness(opts, fn) {
   const calls = [];
   const notices = [];
   const switchedTabs = [];
+  const updatedSettings = [];
   let ensureCount = 0, refreshWorkCount = 0, refreshLibCount = 0, storyboardReadyCount = 0, resetDirtyCount = 0;
 
   globalThis.document = doc;
@@ -1062,10 +1067,11 @@ async function withChatHarness(opts, fn) {
       onSwitchTab: (tab) => { switchedTabs.push(tab); opts.onSwitchTab?.(tab); },
       onStoryboardResetDirty: () => { resetDirtyCount += 1; opts.onStoryboardResetDirty?.(); },
       onOpenLightbox: () => {},
+      onSettingsUpdated: (saved) => { updatedSettings.push(saved); opts.onSettingsUpdated?.(saved); },
     });
     const byClass = (root, cls) => findElements(root).filter((n) => n.className.split(/\s+/).includes(cls));
     await fn({
-      chat, els, calls, notices, byClass, switchedTabs,
+      chat, els, calls, notices, byClass, switchedTabs, updatedSettings,
       counts: () => ({ ensureCount, refreshWorkCount, refreshLibCount, storyboardReadyCount, resetDirtyCount }),
     });
   } finally {
@@ -3987,7 +3993,7 @@ test('storyboard.js echoes legacy header defaults, edits & saves header display 
   }
 });
 
-test('settings.js renders model descriptions and loads/normalizes/saves reasoning_effort', async () => {
+test('settings.js renders clean model names without descriptions, English reasoning_effort options, style placeholder, and sync callbacks', async () => {
   class SetEl {
     constructor(nodeType, tagOrText) {
       this.nodeType = nodeType;
@@ -4020,12 +4026,13 @@ test('settings.js renders model descriptions and loads/normalizes/saves reasonin
   const prevDoc = globalThis.document;
   const prevFetch = globalThis.fetch;
   const putPayloads = [];
+  const loadedSnapshots = [];
+  const savedSnapshots = [];
   let serverSettings = {
-    revision: 6, model: 'gpt-6.2-sol', reasoning_effort: 'invalid_legacy',
+    revision: 6, model: 'custom-saved-model', reasoning_effort: 'invalid_legacy',
     system_prompt: 'sys', personal_prompt: '', enable_visual_review: false, enable_auto_repair: false,
     draw_concurrency: 3, default_title_display: 'first_page', default_subtitle_display: 'page_override', codex_path: '',
   };
-  const longDesc = '专为复杂多步推理、长篇结构规划与精细视觉构图设计的旗舰模型，适合高难度专业知识漫画创作任务与深度校对场景。';
 
   globalThis.document = {
     getElementById: (id) => (id === 'settingsDialog' ? dlg : null),
@@ -4040,9 +4047,9 @@ test('settings.js renders model descriptions and loads/normalizes/saves reasonin
       return jsonResp({
         ready: true,
         models: [
-          { id: 'gpt-6.2-sol', name: 'GPT-6.2 Sol', description: '快捷日常模型' },
-          { id: 'gpt-6.2-astra', name: 'GPT-6.2 Astra', description: longDesc },
-          { id: 'plain-model', name: 'plain-model', description: '' },
+          { id: 'gpt-6.2-sol', name: 'GPT-6.2-Sol', description: 'Fast, go-to model for daily tasks' },
+          { id: 'gpt-6.2-astra', name: 'GPT-6.2-Astra', description: 'Deep reasoning model for complex work' },
+          { id: 'plain-model', name: '', description: 'Verbose English blurb' },
         ],
       });
     }
@@ -4057,54 +4064,62 @@ test('settings.js renders model descriptions and loads/normalizes/saves reasonin
 
   try {
     const { createSettings } = await import(buildModuleDataUrl('settings.js', new Map(), `set-eff-${Date.now()}`));
-    const settings = createSettings({ onNotify: () => {}, onConnectionLoaded: () => {}, onConnectionUpdated: async () => {} });
+    const callbackOrder = [];
+    const settings = createSettings({
+      onNotify: () => {},
+      onConnectionLoaded: () => {},
+      onConnectionUpdated: async () => { callbackOrder.push('connUpdated'); },
+      onSettingsLoaded: (s) => loadedSnapshots.push(s),
+      onSettingsSaved: async (s) => { callbackOrder.push('saved'); savedSnapshots.push(s); },
+    });
     await settings.open();
 
     const modelSel = findElements(dlg, 'select').find((s) => s.attrs.id === 'settingsModelSelect');
     const modelDesc = findElements(dlg, 'p').find((p) => p.attrs.id === 'settingsModelDesc');
     const effortSel = findElements(dlg, 'select').find((s) => s.attrs.id === 'settingsReasoningEffort');
-    assert.ok(modelSel && modelDesc && effortSel);
+    const perInput = findElements(dlg, 'textarea').find((t) => t.attrs.id === 'settingsPersonalPrompt');
+    assert.ok(modelSel && effortSel && perInput);
+    assert.equal(modelDesc, undefined, '#settingsModelDesc must be removed');
+    assert.ok(String(perInput.attrs.placeholder || '').includes('画风'), 'personal_prompt placeholder should guide comic style writing');
+    assert.equal(loadedSnapshots.length, 1);
+    assert.equal(loadedSnapshots[0].revision, 6);
 
-    // Model option text includes description & truncates long description cleanly
+    // Model option text shows clean names only (no English description, no parenthesized id, no extra suffix)
     const modelOpts = findElements(modelSel, 'option').map((o) => [o.value, o.textContent]);
-    assert.equal(modelOpts[1][0], 'gpt-6.2-sol');
-    assert.equal(modelOpts[1][1], 'GPT-6.2 Sol (gpt-6.2-sol) — 快捷日常模型');
-    assert.equal(modelOpts[2][0], 'gpt-6.2-astra');
-    assert.ok(modelOpts[2][1].startsWith('GPT-6.2 Astra (gpt-6.2-astra) — '));
-    assert.ok(modelOpts[2][1].endsWith('…'), 'overly long model description in <option> should truncate');
-    assert.equal(modelOpts[3][1], 'plain-model', 'same name/id without description should not duplicate');
+    assert.deepEqual(modelOpts, [
+      ['', '跟随 Codex 默认模型'],
+      ['gpt-6.2-sol', 'GPT-6.2-Sol'],
+      ['gpt-6.2-astra', 'GPT-6.2-Astra'],
+      ['plain-model', 'plain-model'],
+      ['custom-saved-model', 'custom-saved-model'],
+    ]);
+    assert.equal(modelSel.value, 'custom-saved-model');
 
-    // Current model description shows below select and updates dynamically on change
-    assert.equal(modelDesc.hidden, false);
-    assert.equal(modelDesc.textContent, '快捷日常模型');
-    modelSel.value = 'gpt-6.2-astra';
-    await modelSel.trigger('change');
-    assert.equal(modelDesc.hidden, false);
-    assert.equal(modelDesc.textContent, longDesc);
-    modelSel.value = '';
-    await modelSel.trigger('change');
-    assert.equal(modelDesc.hidden, true);
-    modelSel.value = 'gpt-6.2-astra';
-    await modelSel.trigger('change');
-
-    // Reasoning effort select options, aria-label, fallback for invalid value, and plain-Chinese hint
+    // Reasoning effort select options are pure English, fallback for invalid value, and plain-Chinese hint remains
     assert.equal(effortSel.attrs['aria-label'], '推理深度');
     assert.equal(effortSel.value, 'high', 'invalid reasoning_effort must safely fall back to high');
     assert.deepEqual(findElements(effortSel, 'option').map((o) => [o.value, o.textContent]), [
-      ['low', '快速（low）'],
-      ['medium', '均衡（medium）'],
-      ['high', '深度思考（high，推荐）'],
-      ['xhigh', '极深思考（xhigh）'],
+      ['low', 'low'],
+      ['medium', 'medium'],
+      ['high', 'high (recommended)'],
+      ['xhigh', 'xhigh'],
     ]);
     assert.ok(dlg.textContent.includes('讨论、分镜、绘图与视觉复核使用所选深度；轻量盲读核文字固定保持均衡档兼顾速度。'));
 
-    // Edit reasoning_effort -> submit -> persisted & echoed on reopen
+    // Edit model & reasoning_effort -> submit -> persisted, synced via onSettingsSaved(currentSettings), and echoed on reopen
+    modelSel.value = 'gpt-6.2-astra';
+    await modelSel.trigger('change');
     effortSel.value = 'xhigh';
     await effortSel.trigger('change');
     await findElements(dlg, 'form')[0].trigger('submit');
     assert.equal(putPayloads.length, 1);
     assert.equal(putPayloads[0].reasoning_effort, 'xhigh');
     assert.equal(putPayloads[0].model, 'gpt-6.2-astra');
+    assert.equal(savedSnapshots.length, 1);
+    assert.equal(savedSnapshots[0].model, 'gpt-6.2-astra');
+    assert.equal(savedSnapshots[0].reasoning_effort, 'xhigh');
+    assert.equal(savedSnapshots[0].revision, 7);
+    assert.deepEqual(callbackOrder, ['saved', 'connUpdated'], 'onSettingsSaved must run before onConnectionUpdated');
 
     await settings.open();
     assert.equal(findElements(dlg, 'select').find((s) => s.attrs.id === 'settingsReasoningEffort').value, 'xhigh');
@@ -4344,5 +4359,372 @@ test('gallery.js ref-guide banner visibility, one-click add (work vs project), a
     globalThis.fetch = prevFetch;
     URL.createObjectURL = prevCreate;
     URL.revokeObjectURL = prevRevoke;
+  }
+});
+
+test('chat.js composer model/effort quick switch renders clean options, serializes saves, retries 409, rolls back on error, and awaits before submit', async () => {
+  let serverSettings = { revision: 1, model: 'custom-m', reasoning_effort: 'invalid_val' };
+  let firstPutGate = null;
+  let forceConflictOnce = false;
+  let failNextPut = false;
+  const order = [];
+
+  await withChatHarness({
+    withModelControls: true,
+    onFetch: async (method, url, body) => {
+      order.push(`${method} ${url}`);
+      if (method === 'GET' && url === '/api/settings') return jsonResp(serverSettings);
+      if (method === 'PUT' && url === '/api/settings') {
+        if (firstPutGate) {
+          const g = firstPutGate;
+          firstPutGate = null;
+          await g.promise;
+        }
+        if (forceConflictOnce) {
+          forceConflictOnce = false;
+          serverSettings = { ...serverSettings, revision: serverSettings.revision + 5 };
+          return jsonResp({ error: '设置已更新，请重试。' }, 409);
+        }
+        if (failNextPut) {
+          failNextPut = false;
+          return jsonResp({ error: '保存设置失败' }, 500);
+        }
+        serverSettings = { ...serverSettings, ...body, revision: serverSettings.revision + 1 };
+        return jsonResp(serverSettings);
+      }
+      if (method === 'POST' && url.endsWith('/messages')) return jsonResp({ title: '测试主题' });
+      if (method === 'POST' && url.endsWith('/storyboard/generate')) return jsonResp({ revision: 1 });
+      if (method === 'POST' && url.endsWith('/revise')) return jsonResp({ id: 'job-r1', status: 'running' });
+      return jsonResp({ ok: true });
+    },
+  }, async ({ chat, els, calls, notices, updatedSettings }) => {
+    const modelSel = els.composerModelSelect;
+    const effortSel = els.composerEffortSelect;
+
+    // 1. renderModelConfig before models arrive preserves saved custom model & normalizes invalid effort to high
+    chat.renderModelConfig({ settings: serverSettings });
+    assert.deepEqual(findElements(modelSel, 'option').map((o) => [o.value, o.textContent]), [
+      ['', '跟随默认模型'],
+      ['custom-m', 'custom-m'],
+    ]);
+    assert.equal(modelSel.value, 'custom-m');
+    assert.deepEqual(findElements(effortSel, 'option').map((o) => [o.value, o.textContent]), [
+      ['low', 'low'],
+      ['medium', 'medium'],
+      ['high', 'high (recommended)'],
+      ['xhigh', 'xhigh'],
+    ]);
+    assert.equal(effortSel.value, 'high');
+
+    // 2. Models arrive later -> clean names only (no English description), custom model still preserved
+    chat.renderModelConfig({
+      models: [
+        { id: 'gpt-6.2-sol', name: 'GPT-6.2-Sol', description: 'Fast go-to model' },
+        { id: 'gpt-6.2-astra', name: 'GPT-6.2-Astra', description: 'Flagship deep model' },
+      ],
+    });
+    assert.deepEqual(findElements(modelSel, 'option').map((o) => [o.value, o.textContent]), [
+      ['', '跟随默认模型'],
+      ['gpt-6.2-sol', 'GPT-6.2-Sol'],
+      ['gpt-6.2-astra', 'GPT-6.2-Astra'],
+      ['custom-m', 'custom-m'],
+    ]);
+    assert.equal(modelSel.value, 'custom-m');
+
+    // 3. Rapid sequential switch (model then effort) serializes PUTs using updated revision without flicker
+    const gate0 = deferred();
+    firstPutGate = gate0;
+    modelSel.value = 'gpt-6.2-sol';
+    const pModel = modelSel.trigger('change');
+    effortSel.value = 'xhigh';
+    const pEffort = effortSel.trigger('change');
+    gate0.resolve();
+    await Promise.all([pModel, pEffort]);
+
+    const putCalls = calls.filter((c) => c.method === 'PUT' && c.url === '/api/settings');
+    assert.equal(putCalls.length, 2);
+    assert.deepEqual(putCalls[0].body, { revision: 1, model: 'gpt-6.2-sol' });
+    assert.deepEqual(putCalls[1].body, { revision: 2, reasoning_effort: 'xhigh' });
+    assert.equal(modelSel.value, 'gpt-6.2-sol');
+    assert.equal(effortSel.value, 'xhigh');
+    assert.equal(updatedSettings.length, 2);
+    assert.equal(updatedSettings[1].revision, 3);
+
+    // 4. 409 conflict automatically GETs latest revision and retries PUT once
+    forceConflictOnce = true;
+    modelSel.value = 'gpt-6.2-astra';
+    await modelSel.trigger('change');
+    const getSettingsCalls = calls.filter((c) => c.method === 'GET' && c.url === '/api/settings');
+    assert.equal(getSettingsCalls.length, 1);
+    assert.equal(modelSel.value, 'gpt-6.2-astra');
+    assert.equal(serverSettings.model, 'gpt-6.2-astra');
+    assert.equal(serverSettings.revision, 9);
+
+    // 5. PUT failure rolls dropdown back to currentSettings and notifies error
+    failNextPut = true;
+    effortSel.value = 'low';
+    await effortSel.trigger('change');
+    assert.equal(effortSel.value, 'xhigh', 'failed PUT must roll back dropdown');
+    assert.ok(notices.some((n) => n.kind === 'error' && n.msg.includes('保存设置失败')));
+
+    // 6. Zero-race submit guard: discuss, generateStoryboard, and runProposalAction all await pendingSettingsSave
+    chat.render({
+      work: { id: 'w-sync', title: '同步测试', materials: '', composer_draft: '' },
+      messages: [{
+        role: 'assistant',
+        content: '建议按方案微调',
+        meta: { action: { page_key: 'p1', candidate_id: 'c1', recommended_mode: 'revise', positive_instruction: '调大标题字号' } },
+      }],
+      active_jobs: [],
+      pending_interactions: [],
+    });
+
+    // 6a. sendMessage awaits pendingSettingsSave
+    order.length = 0;
+    const gate1 = deferred();
+    firstPutGate = gate1;
+    effortSel.value = 'medium';
+    const save1 = effortSel.trigger('change');
+    els.composerInput.value = '马上发送讨论';
+    await els.composerInput.trigger('input');
+    const sendP = els.sendDiscussBtn.trigger('click');
+    await new Promise((r) => setTimeout(r, 10));
+    assert.deepEqual(order, ['PUT /api/settings'], 'POST /messages must wait until PUT /api/settings finishes');
+    gate1.resolve();
+    await Promise.all([save1, sendP]);
+    assert.ok(order.indexOf('PUT /api/settings') < order.indexOf('POST /api/works/w-sync/messages'));
+
+    // 6b. generateStoryboard awaits pendingSettingsSave
+    order.length = 0;
+    const gate2 = deferred();
+    firstPutGate = gate2;
+    modelSel.value = 'gpt-6.2-sol';
+    const save2 = modelSel.trigger('change');
+    const sbP = els.generateStoryboardBtn.trigger('click');
+    await new Promise((r) => setTimeout(r, 10));
+    assert.deepEqual(order, ['PUT /api/settings'], 'POST /storyboard/generate must wait until PUT /api/settings finishes');
+    gate2.resolve();
+    await Promise.all([save2, sbP]);
+    assert.ok(order.indexOf('PUT /api/settings') < order.indexOf('POST /api/works/w-sync/storyboard/generate'));
+
+    // 6c. runProposalAction awaits pendingSettingsSave
+    order.length = 0;
+    const gate3 = deferred();
+    firstPutGate = gate3;
+    effortSel.value = 'high';
+    const save3 = effortSel.trigger('change');
+    const reviseBtn = findElements(els.messages, 'button').find((b) => b.textContent === '按方案微调此页');
+    assert.ok(reviseBtn);
+    const actP = reviseBtn.trigger('click');
+    await new Promise((r) => setTimeout(r, 10));
+    assert.deepEqual(order, ['PUT /api/settings'], 'proposal action must wait until PUT /api/settings finishes');
+    gate3.resolve();
+    await Promise.all([save3, actP]);
+    assert.ok(order.indexOf('PUT /api/settings') < order.indexOf('POST /api/works/w-sync/pages/p1/revise'));
+  });
+});
+
+test('app.js boots with parallel settings/connection fetch and keeps composer and settings dialog bidirectionally synced', async () => {
+  class SyncEl {
+    constructor(nodeType, tagOrText) {
+      this.nodeType = nodeType;
+      this.tag = nodeType === 1 ? tagOrText.toLowerCase() : null;
+      this.data = nodeType === 3 ? String(tagOrText) : null;
+      this.className = '';
+      this.dataset = {};
+      this.attrs = {};
+      this.style = {};
+      this.childNodes = [];
+      this.parentNode = null;
+      this.listeners = {};
+      this._value = '';
+      this.checked = false;
+      this.disabled = false;
+      this.hidden = false;
+      this.open = false;
+      this.files = [];
+      this.scrollTop = 0;
+      this.scrollHeight = 120;
+    }
+    get value() { return this._value; }
+    set value(v) { this._value = String(v); if (this._value === '') this.files = []; }
+    get parentElement() { return this.parentNode; }
+    get firstChild() { return this.childNodes[0] || null; }
+    get firstElementChild() { return this.childNodes.find((c) => c.nodeType === 1) || null; }
+    append(...nodes) {
+      for (const raw of nodes) {
+        const n = typeof raw === 'string' ? new SyncEl(3, raw) : raw;
+        if (n.nodeType === 11) { while (n.childNodes.length) this.appendChild(n.childNodes.shift()); }
+        else this.appendChild(n);
+      }
+    }
+    appendChild(child) {
+      if (child.nodeType === 11) { while (child.childNodes.length) this.appendChild(child.childNodes.shift()); return child; }
+      if (child.parentNode) child.parentNode.removeChild(child);
+      child.parentNode = this;
+      this.childNodes.push(child);
+      return child;
+    }
+    removeChild(child) {
+      const idx = this.childNodes.indexOf(child);
+      if (idx !== -1) { this.childNodes.splice(idx, 1); child.parentNode = null; }
+      return child;
+    }
+    remove() { if (this.parentNode) this.parentNode.removeChild(this); }
+    contains(target) { return target === this || this.childNodes.some((c) => c === target || (c.nodeType === 1 && c.contains(target))); }
+    querySelector(sel) {
+      if (!sel.startsWith('.')) return null;
+      const cls = sel.slice(1);
+      for (const c of this.childNodes) {
+        if (c.nodeType !== 1) continue;
+        if (c.className.split(/\s+/).includes(cls)) return c;
+        const found = c.querySelector(sel);
+        if (found) return found;
+      }
+      return null;
+    }
+    querySelectorAll(tag) { return findElements(this, tag); }
+    setAttribute(k, v) { this.attrs[k] = String(v); }
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+    removeAttribute(k) { delete this.attrs[k]; }
+    addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
+    removeEventListener(type, fn) { this.listeners[type] = (this.listeners[type] || []).filter((f) => f !== fn); }
+    async trigger(type, ev = {}) {
+      for (const fn of this.listeners[type] || []) await fn({ target: this, preventDefault() {}, stopPropagation() {}, ...ev });
+    }
+    showModal() { this.open = true; }
+    close() { this.open = false; }
+    focus() { doc.activeElement = this; }
+    get textContent() { return this.nodeType === 3 ? this.data : this.childNodes.map((c) => c.textContent).join(''); }
+    set textContent(v) { this.childNodes = v === '' ? [] : [new SyncEl(3, String(v))]; }
+  }
+
+  const byId = new Map();
+  const getEl = (id) => {
+    if (!byId.has(id)) byId.set(id, new SyncEl(1, id.endsWith('Btn') ? 'button' : (id.endsWith('Select') ? 'select' : 'div')));
+    return byId.get(id);
+  };
+  getEl('workRefMode').value = 'appearance';
+  getEl('workTitle').textContent = '漫画工作台';
+  const doc = {
+    body: new SyncEl(1, 'body'),
+    activeElement: null,
+    getElementById: getEl,
+    addEventListener() {},
+    createDocumentFragment: () => new SyncEl(11, '#fragment'),
+    createElement: (tag) => { const n = new SyncEl(1, tag); n.ownerDocument = doc; return n; },
+    createTextNode: (text) => new SyncEl(3, text),
+  };
+
+  let sseClosed = false;
+  let sseWaiter = null;
+  const closeSse = () => {
+    sseClosed = true;
+    if (sseWaiter) { const w = sseWaiter; sseWaiter = null; const e = new Error('aborted'); e.name = 'AbortError'; w.reject(e); }
+  };
+
+  let serverSettings = {
+    revision: 1, model: 'gpt-6.2-sol', reasoning_effort: 'medium',
+    system_prompt: 'sys', personal_prompt: '', enable_visual_review: false, enable_auto_repair: false,
+    draw_concurrency: 3, default_title_display: 'first_page', default_subtitle_display: 'page_override', codex_path: '',
+  };
+  const models = [
+    { id: 'gpt-6.2-sol', name: 'GPT-6.2-Sol', description: 'Fast model' },
+    { id: 'gpt-6.2-astra', name: 'GPT-6.2-Astra', description: 'Deep model' },
+  ];
+  let workRefreshCalls = 0;
+
+  const prev = {
+    document: globalThis.document, window: globalThis.window, location: globalThis.location,
+    history: globalThis.history, sessionStorage: globalThis.sessionStorage, fetch: globalThis.fetch,
+  };
+  const store = new Map();
+  globalThis.document = doc;
+  globalThis.window = { matchMedia: () => ({ matches: false, addEventListener() {} }), innerWidth: 1280, innerHeight: 800 };
+  globalThis.location = { hash: '', pathname: '/', search: '' };
+  globalThis.history = { replaceState() {} };
+  globalThis.sessionStorage = {
+    getItem: (k) => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => { store.set(k, String(v)); },
+    removeItem: (k) => { store.delete(k); },
+  };
+  globalThis.fetch = async (url, opts = {}) => {
+    const method = opts.method || 'GET';
+    const body = opts.body ? JSON.parse(opts.body) : null;
+    if (url === '/api/events') {
+      if (sseClosed) { const e = new Error('aborted'); e.name = 'AbortError'; throw e; }
+      return {
+        ok: true, status: 200, headers: { get: () => 'text/event-stream' },
+        body: { getReader: () => ({ read: () => new Promise((resolve, reject) => { sseWaiter = { resolve, reject }; }) }) },
+      };
+    }
+    if (method === 'GET' && url === '/api/connection') return jsonResp({ ready: true, models });
+    if (method === 'GET' && url === '/api/runtime') return jsonResp({ build: { label: 'test' } });
+    if (method === 'GET' && url === '/api/settings') return jsonResp(serverSettings);
+    if (method === 'PUT' && url === '/api/settings') {
+      serverSettings = { ...serverSettings, ...body, revision: serverSettings.revision + 1 };
+      return jsonResp(serverSettings);
+    }
+    if (method === 'GET' && url === '/api/library') {
+      return jsonResp({ projects: [], standalone_works: [{ id: 'w1', title: '双向同步作品', project_id: null }], trash_count: 0 });
+    }
+    if (method === 'GET' && url === '/api/works/w1') {
+      workRefreshCalls += 1;
+      return jsonResp({
+        work: { id: 'w1', title: '双向同步作品', materials: '', composer_draft: '' },
+        project: null, messages: [], storyboard: null, pages: [], references: [], publication: null, active_jobs: [], pending_interactions: [],
+      });
+    }
+    return jsonResp({ ok: true });
+  };
+
+  try {
+    await import(buildModuleDataUrl('app.js', new Map(), `sync-${Date.now()}`));
+    await new Promise((r) => setTimeout(r, 30));
+
+    // 1. Boot synced settings & models into composer selects
+    const cModel = getEl('composerModelSelect');
+    const cEffort = getEl('composerEffortSelect');
+    assert.equal(cModel.value, 'gpt-6.2-sol');
+    assert.equal(cEffort.value, 'medium');
+    assert.deepEqual(findElements(cModel, 'option').map((o) => [o.value, o.textContent]), [
+      ['', '跟随默认模型'],
+      ['gpt-6.2-sol', 'GPT-6.2-Sol'],
+      ['gpt-6.2-astra', 'GPT-6.2-Astra'],
+    ]);
+
+    // 2. Composer change persists, triggers refreshWork, and reflects immediately when opening settings dialog
+    const refreshesBefore = workRefreshCalls;
+    cModel.value = 'gpt-6.2-astra';
+    await cModel.trigger('change');
+    cEffort.value = 'xhigh';
+    await cEffort.trigger('change');
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(workRefreshCalls > refreshesBefore, 'composer settings update must trigger refreshWork');
+    assert.equal(serverSettings.model, 'gpt-6.2-astra');
+    assert.equal(serverSettings.reasoning_effort, 'xhigh');
+
+    await getEl('settingsBtn').trigger('click');
+    await new Promise((r) => setTimeout(r, 20));
+    const dlg = getEl('settingsDialog');
+    const sModel = findElements(dlg, 'select').find((s) => s.attrs.id === 'settingsModelSelect');
+    const sEffort = findElements(dlg, 'select').find((s) => s.attrs.id === 'settingsReasoningEffort');
+    assert.equal(sModel.value, 'gpt-6.2-astra');
+    assert.equal(sEffort.value, 'xhigh');
+
+    // 3. Editing & saving inside settings dialog immediately syncs back to composer selects
+    sModel.value = '';
+    await sModel.trigger('change');
+    sEffort.value = 'low';
+    await sEffort.trigger('change');
+    await findElements(dlg, 'form')[0].trigger('submit');
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(cModel.value, '');
+    assert.equal(cEffort.value, 'low');
+    await findElements(getEl('notice'), 'button').find((b) => b.textContent === '关闭')?.trigger('click');
+  } finally {
+    closeSse();
+    await new Promise((r) => setTimeout(r, 10));
+    Object.assign(globalThis, prev);
   }
 });

@@ -82,6 +82,15 @@
               <div id="composerAttachment" class="composer-attachment" hidden></div>
               <textarea id="composerInput" rows="3" aria-label="给创作助手的消息" placeholder="输入想画的知识主题、修改意见或分镜想法…"></textarea>
               <div class="compose-actions">
+                <div class="compose-controls">
+                  <select id="composerModelSelect" aria-label="当前模型"><option value="">跟随默认模型</option></select>
+                  <select id="composerEffortSelect" aria-label="当前推理深度">
+                    <option value="low">low</option>
+                    <option value="medium">medium</option>
+                    <option value="high" selected>high (recommended)</option>
+                    <option value="xhigh">xhigh</option>
+                  </select>
+                </div>
                 <span id="draftStatus" class="hint"></span>
                 <div class="submit-actions">
                   <button id="sendDiscussBtn" type="button" class="primary">发送讨论</button>

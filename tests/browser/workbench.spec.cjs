@@ -253,10 +253,13 @@ test('desktop projects, trash restore, and settings persistence', async ({ page 
   const dlg = page.locator('#settingsDialog');
   await expect(dlg).toBeVisible();
   await dlg.getByRole('button', { name: '检查可用模型' }).click();
-  await expect(dlg.locator('#settingsModelSelect')).toContainText('快捷日常模型');
-  await expect(dlg.locator('#settingsModelSelect')).toContainText('复杂任务最强模型');
+  await expect(dlg.locator('#settingsModelSelect option')).toHaveText(['跟随 Codex 默认模型', '合成模型 A', '合成模型 B']);
+  await expect(dlg.locator('#settingsModelSelect')).not.toContainText('快捷日常模型');
+  await expect(dlg.locator('#settingsModelSelect')).not.toContainText('复杂任务最强模型');
+  await expect(dlg.locator('#settingsModelDesc')).toHaveCount(0);
+  await expect(dlg.locator('#settingsPersonalPrompt')).toHaveAttribute('placeholder', /画风/);
   await dlg.getByLabel('Codex 模型').selectOption('fixture-b');
-  await expect(dlg.locator('#settingsModelDesc')).toHaveText('复杂任务最强模型');
+  await expect(dlg.locator('#settingsReasoningEffort option')).toHaveText(['low', 'medium', 'high (recommended)', 'xhigh']);
   await expect(dlg.getByLabel('推理深度')).toHaveValue('high');
   await expect(dlg).toContainText('讨论、分镜、绘图与视觉复核使用所选深度；轻量盲读核文字固定保持均衡档兼顾速度。');
   await dlg.getByLabel('推理深度').selectOption('xhigh');
@@ -273,16 +276,41 @@ test('desktop projects, trash restore, and settings persistence', async ({ page 
   expect(saved.reasoning_effort).toBe('xhigh');
   expect(saved.draw_concurrency).toBe(2);
 
+  // Settings dialog -> composer dropdowns sync immediately with clean names & English effort options
+  const cModel = page.locator('#composerModelSelect');
+  const cEffort = page.locator('#composerEffortSelect');
+  await expect(cModel).toHaveValue('fixture-b');
+  await expect(cEffort).toHaveValue('xhigh');
+  await expect(cModel.locator('option')).toHaveText(['跟随默认模型', '合成模型 A', '合成模型 B']);
+  await expect(cEffort.locator('option')).toHaveText(['low', 'medium', 'high (recommended)', 'xhigh']);
+
+  // Composer dropdowns -> persist immediately, survive reload, and sync back into settings dialog
+  await Promise.all([
+    page.waitForResponse((r) => r.url().endsWith('/api/settings') && r.request().method() === 'PUT' && r.ok()),
+    cModel.selectOption('fixture-a'),
+  ]);
+  await Promise.all([
+    page.waitForResponse((r) => r.url().endsWith('/api/settings') && r.request().method() === 'PUT' && r.ok()),
+    cEffort.selectOption('medium'),
+  ]);
+
+  await page.reload();
+  await expect(page.locator('#connectionStatus')).toContainText('Codex 已连接');
+  await expect(cModel).toHaveValue('fixture-a');
+  await expect(cEffort).toHaveValue('medium');
+
   await page.locator('#settingsBtn').click();
   await expect(dlg).toBeVisible();
-  await expect(dlg.getByLabel('推理深度')).toHaveValue('xhigh');
+  await expect(dlg.getByLabel('Codex 模型')).toHaveValue('fixture-a');
+  await expect(dlg.getByLabel('推理深度')).toHaveValue('medium');
   await dlg.getByRole('button', { name: '取消' }).click();
   await expect(dlg).toBeHidden();
 
   if (writable) {
+    const latest = await (await page.request.get(`${session.base}/api/settings`, { headers })).json();
     const restoreRes = await page.request.put(`${session.base}/api/settings`, {
       headers,
-      data: { revision: saved.revision, reasoning_effort: 'high', draw_concurrency: 3 },
+      data: { revision: latest.revision, model: '', reasoning_effort: 'high', draw_concurrency: 3 },
     });
     expect(restoreRes.ok()).toBeTruthy();
   }
@@ -306,7 +334,10 @@ test('narrow mobile 390x844 has zero horizontal overflow and preserves state', a
   await checkOverflow();
 
   const composer = page.locator('#composerInput');
+  await expect(page.locator('#composerModelSelect')).toBeVisible();
+  await expect(page.locator('#composerEffortSelect')).toBeVisible();
   await composer.fill('移动端正在输入的草稿');
+  await checkOverflow();
   await page.locator('#paneStudio').click();
   await page.getByRole('tab', { name: '画稿与审阅' }).click();
   await expect(page.locator('#paneGallery img.gallery-img').first()).toBeVisible();

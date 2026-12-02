@@ -254,8 +254,17 @@ legend { font-weight: 600; padding: 0 6px; font-size: 13px; }
 .composer-att-thumb { width: 38px; height: 48px; object-fit: cover; border-radius: 5px; border: 1px solid var(--line-strong); flex: none; cursor: zoom-in; background: var(--paper); }
 .composer-att-label { flex: 1; min-width: 0; color: var(--accent); font-weight: 600; overflow-wrap: anywhere; }
 .compose-box textarea { display: block; width: 100%; border: 0; background: transparent; resize: vertical; min-height: 58px; max-height: 150px; padding: 4px; }
-.compose-actions { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-top: 6px; }
-.submit-actions { display: flex; align-items: center; gap: 6px; margin-left: auto; }
+.compose-actions { display: flex; align-items: center; justify-content: space-between; gap: 6px 8px; flex-wrap: wrap; margin-top: 6px; }
+.compose-controls { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; max-width: 100%; }
+.compose-controls select {
+  padding: 3px 8px; font-size: 12px; border-radius: 999px; border-color: var(--line);
+  background: var(--paper); color: var(--muted); min-width: 0; max-width: 180px;
+  text-overflow: ellipsis; overflow: hidden; white-space: nowrap;
+}
+.compose-controls select:hover { border-color: var(--line-strong); color: var(--ink); }
+.compose-controls select:focus { border-color: var(--accent); color: var(--ink); }
+#draftStatus:empty { display: none; }
+.submit-actions { display: flex; align-items: center; gap: 6px; margin-left: auto; flex-wrap: wrap; }
 
 .studio-pane { display: flex; flex-direction: column; background: var(--surface); }
 .studio-tabs { display: flex; gap: 4px; padding: 0 16px; background: var(--paper); border-bottom: 1px solid var(--line); }
@@ -399,5 +408,6 @@ dialog.lightbox:not([open]) { display: none; }
   .studio-body { padding: 12px 12px 24px; }
   .dialogue-row, .char-row { grid-template-columns: minmax(0, 1fr); }
   .counts-row { grid-template-columns: minmax(0, 1fr); }
+  .compose-controls select { max-width: min(170px, 100%); }
   .more-btn { opacity: 1; }
 }

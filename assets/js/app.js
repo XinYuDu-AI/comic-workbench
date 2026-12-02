@@ -17,6 +17,7 @@ const TABS = {
 let library = { projects: [], standalone_works: [], trash_count: 0 };
 let activeWorkId = null, workDetail = null, sse = null, isShutdown = false;
 let noticeTimer = null, refreshWorkTimer = null, refreshLibTimer = null, libSeq = 0;
+let appSettings = null, connModels = [];
 
 function allWorks(lib) {
   return [...(lib.projects || []).flatMap((p) => p.works || []), ...(lib.standalone_works || [])];
@@ -139,6 +140,7 @@ const chat = createChat({
   onSwitchTab: (tab) => switchTab(tab, true),
   onStoryboardResetDirty: () => storyboard.resetDirty(),
   onOpenLightbox: openLightbox,
+  onSettingsUpdated: (saved) => { syncModelConfig({ settings: saved }); refreshWork(); },
 });
 
 const storyboard = createStoryboard({
@@ -161,10 +163,17 @@ const publication = createPublication({
 
 const settings = createSettings({
   onNotify: notify,
-  onConnectionLoaded: (conn) => sidebar.renderConnection(conn),
+  onSettingsLoaded: (s) => syncModelConfig({ settings: s }),
+  onConnectionLoaded: (conn) => { sidebar.renderConnection(conn); syncModelConfig({ models: conn?.models }); },
   onConnectionUpdated: () => refreshConnection(),
-  onSettingsSaved: () => refreshWork(),
+  onSettingsSaved: async (saved) => { if (saved) syncModelConfig({ settings: saved }); await refreshWork(); },
 });
+
+function syncModelConfig({ settings: s, models } = {}) {
+  if (s && typeof s === 'object') appSettings = s;
+  if (Array.isArray(models)) connModels = models;
+  chat.renderModelConfig({ settings: appSettings, models: connModels });
+}
 
 function renderWorkViews() {
   updateTopbar();
@@ -175,8 +184,16 @@ function renderWorkViews() {
 }
 
 async function refreshConnection() {
-  try { sidebar.renderConnection(await api('GET', '/api/connection')); }
-  catch (err) { sidebar.renderConnection({ ready: false, message: err.message }); }
+  try {
+    const conn = await api('GET', '/api/connection');
+    sidebar.renderConnection(conn);
+    syncModelConfig({ models: conn?.models });
+  } catch (err) { sidebar.renderConnection({ ready: false, message: err.message }); }
+}
+
+async function refreshSettings() {
+  try { syncModelConfig({ settings: await api('GET', '/api/settings') }); }
+  catch { /* ignore transient settings load failure */ }
 }
 
 async function refreshLibrary() {
@@ -353,7 +370,7 @@ async function boot() {
     if (status === 'reconnecting' && !isShutdown) notify('实时连接已断开，正在尝试重新连接…', 'info');
     else if (status === 'connected' && $('notice').textContent.includes('正在尝试重新连接')) notify('');
   });
-  await Promise.all([refreshLibrary(), refreshConnection()]);
+  await Promise.all([refreshLibrary(), refreshConnection(), refreshSettings()]);
   const works = allWorks(library);
   let initialId = null;
   try { initialId = sessionStorage.getItem('cw_active_work'); } catch { /* ignore */ }
