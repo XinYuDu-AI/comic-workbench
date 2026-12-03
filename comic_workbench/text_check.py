@@ -14,6 +14,7 @@ from .backend import ExecutionError, validate_json_output
 POLICIES = {'prose': 'prose_layout_breaks', 'screen': 'exact', 'code': 'exact', 'data': 'exact'}
 STATUS_WORDS = ('已确认', '待确认', '建议')
 _VALID_DECISIONS = frozenset({'pass', 'differ', 'uncertain', 'invalid'})
+_HEADER_REGIONS = frozenset({'title', 'subtitle'})
 _SCREEN_REGIONS = frozenset({'screen', 'interface', 'diagram'})
 _DECORATIVE_REGIONS = frozenset({'screen', 'interface', 'diagram', 'unknown'})
 _PROSE_WRAP_REGIONS = frozenset({'title', 'subtitle', 'footer', 'dialogue'})
@@ -295,6 +296,8 @@ def _same_region_ignore_panel(item: dict[str, Any], block: dict[str, Any]) -> bo
     obs_region, exp_role = block.get('region') or 'unknown', item.get('role') or ''
     if not exp_role or obs_region == 'unknown' or obs_region == exp_role:
         return True
+    if exp_role in ('title', 'subtitle') and obs_region in ('title', 'subtitle') and not (block.get('panel') or 0) and not (item.get('panel') or 0):
+        return True
     if exp_role == 'page_mark' and obs_region in ('footer', 'page_mark') and not (block.get('panel') or 0):
         return True
     return obs_region in _SCREEN_REGIONS and exp_role in _SCREEN_REGIONS
@@ -317,19 +320,28 @@ def _same_object(prev: dict[str, Any], cur: dict[str, Any]) -> bool:
     return bool(oid and oid == (cur.get('object_id') or '') and type(p_ord) is int and type(c_ord) is int and c_ord == p_ord + 1)
 
 
-def _can_join_blocks(prev: dict[str, Any], cur: dict[str, Any], is_screen_item: bool) -> bool:
+def _can_join_blocks(prev: dict[str, Any], cur: dict[str, Any], item: dict[str, Any]) -> bool:
     if _same_object(prev, cur):
         return True
-    if not is_screen_item:
+    role = item.get('role') or ''
+    p_panel, c_panel = prev.get('panel') or 0, cur.get('panel') or 0
+    if p_panel != c_panel:
         return False
-    if (cur.get('panel') or 0) != (prev.get('panel') or 0):
-        return False
-    if (prev.get('region') or 'unknown') not in _SCREEN_REGIONS or (cur.get('region') or 'unknown') not in _SCREEN_REGIONS:
+    p_reg, c_reg = prev.get('region') or 'unknown', cur.get('region') or 'unknown'
+    if role in _SCREEN_REGIONS:
+        if p_reg not in _SCREEN_REGIONS or c_reg not in _SCREEN_REGIONS:
+            return False
+    elif role in _HEADER_REGIONS and not (item.get('panel') or 0) and p_panel == 0:
+        if (prev.get('speaker') or '') != (cur.get('speaker') or '') or p_reg not in _HEADER_REGIONS or c_reg not in _HEADER_REGIONS:
+            return False
+    else:
         return False
     if prev.get('_origin') == cur.get('_origin'):
         return True
     p_oid, c_oid = prev.get('object_id') or '', cur.get('object_id') or ''
     p_ord, c_ord = prev.get('order'), cur.get('order')
+    if role in _HEADER_REGIONS:
+        return bool(p_oid and p_oid == c_oid and type(p_ord) is int and type(c_ord) is int and c_ord == p_ord + 1)
     return p_oid == c_oid and type(p_ord) is int and type(c_ord) is int and c_ord == p_ord + 1
 
 
@@ -371,7 +383,6 @@ def _merge_item_runs(
 ) -> None:
     expected = _normalize('prose', item['text'])
     is_dlg, exp_spk = item.get('role') == 'dialogue', item.get('speaker') or ''
-    is_screen = (item.get('role') or '') in _SCREEN_REGIONS
     start = 0
     while start < len(obs):
         first = obs[start]
@@ -385,7 +396,7 @@ def _merge_item_runs(
         acc = first['text']
         for end in range(start + 1, min(len(obs), start + 12)):
             blk = obs[end]
-            if not _valid_block(blk) or not _can_join_blocks(obs[end - 1], blk, is_screen):
+            if not _valid_block(blk) or not _can_join_blocks(obs[end - 1], blk, item):
                 break
             if cross_panel and _is_protected_obs(blk, reqs):
                 break

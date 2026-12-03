@@ -792,6 +792,171 @@ class ComparePageTextRegressionTests(unittest.TestCase):
             ('extra', '副标题'),
         })
 
+    def test_order_cost_page2_subtitle_labeled_as_title_and_header_region_compatibility(self):
+        order_cost_spec = models.validate_storyboard({
+            'title': '一单看似入账百元，实际剩多少',
+            'subtitle': '小店每单真实利润拆解',
+            'title_display': 'first_page',
+            'subtitle_display': 'page_override',
+            'footer': '@经营漫画',
+            'core_question': '为什么看着热闹却不赚钱？',
+            'art_direction': '清晰墨线 2D 手绘科普漫画，暖黄与青灰配色。',
+            'characters': [{'name': '店主小陈', 'appearance': '二十多岁成年青年，正常头身比，系深灰围裙'}],
+            'pages': [
+                {
+                    'page_key': 'p1', 'role': 'main', 'subtitle': '账面收入不等于到手利润', 'purpose': '引出误区',
+                    'panels': [{'scene': '小陈看着收款提示笑逐颜开。', 'dialogue': [{'speaker': '店主小陈', 'text': '今天又接了三十单！'}]}],
+                },
+                {
+                    'page_key': 'order-cost', 'role': 'main', 'subtitle': '这一单赚多少？', 'purpose': '逐项扣减成本',
+                    'panels': [{
+                        'scene': '小陈在账本上逐项划掉食材、包装与平台抽成。',
+                        'dialogue': [{'speaker': '店主小陈', 'text': '扣完原料和抽成，怎么只剩八块？'}],
+                        'screen_text': '实收 36 元',
+                    }],
+                },
+                {
+                    'page_key': 'p3', 'role': 'main', 'subtitle': '把隐性损耗提前写进定价表', 'purpose': '给出解法',
+                    'panels': [{'scene': '小陈重算定价表。', 'dialogue': [{'speaker': '店主小陈', 'text': '先算清底线再做活动。'}]}],
+                },
+            ],
+        })
+
+        # 1. Real-world order-cost page 2: expected role='subtitle' ("这一单赚多少？"), no expected title;
+        #    blind read labels the centered large header as panel=0, region='title' -> pass with zero issues
+        reqs_p2 = models.extract_page_text_requirements(order_cost_spec, 'order-cost')
+        self.assertNotIn('title', {r['id'] for r in reqs_p2})
+        self.assertIn('subtitle', {r['id'] for r in reqs_p2})
+        obs_p2_as_title = [
+            {**b, 'region': 'title'} if b['text'] == '这一单赚多少？' else b
+            for b in _obs_from_reqs(reqs_p2)
+        ]
+        res_p2 = text_check.compare_page_text(reqs_p2, obs_p2_as_title)
+        self.assertEqual(res_p2['decision'], 'pass')
+        self.assertEqual(res_p2['issues'], [])
+        self.assertEqual(len(res_p2['matches']), len(reqs_p2))
+
+        # Single-block multiline wrap & 2-block wrap on page 3 (both 'title', or mixed 'title' + 'subtitle' on panel 0)
+        reqs_p3 = models.extract_page_text_requirements(order_cost_spec, 'p3')
+        base_p3_non_sub = [b for b in _obs_from_reqs(reqs_p3) if b['text'] != '把隐性损耗提前写进定价表']
+        obs_p3_multiline = [
+            {'id': 'h1', 'text': '把隐性损耗\n提前写进定价表', 'order': 1, 'readable': 'readable', 'speaker': '', 'object_id': 'hdr-3', 'panel': 0, 'region': 'title'},
+            *base_p3_non_sub,
+        ]
+        self.assertEqual(text_check.compare_page_text(reqs_p3, obs_p3_multiline)['decision'], 'pass')
+
+        for r1, r2 in (('title', 'title'), ('title', 'subtitle'), ('subtitle', 'title')):
+            obs_p3_joined = [
+                {'id': 'h1', 'text': '把隐性损耗', 'order': 1, 'readable': 'readable', 'speaker': '', 'object_id': 'hdr-3', 'panel': 0, 'region': r1},
+                {'id': 'h2', 'text': '提前写进定价表', 'order': 2, 'readable': 'readable', 'speaker': '', 'object_id': 'hdr-3', 'panel': 0, 'region': r2},
+                *[{**b, 'order': b['order'] + 2} for b in base_p3_non_sub],
+            ]
+            res_joined = text_check.compare_page_text(reqs_p3, obs_p3_joined)
+            self.assertEqual(res_joined['decision'], 'pass', (r1, r2))
+            self.assertEqual(res_joined['issues'], [], (r1, r2))
+
+        # Unconnected header fragments (different object_id, empty object_id, or non-consecutive order) must NOT merge
+        for bad_h2 in (
+            {'id': 'h2', 'text': '提前写进定价表', 'order': 2, 'readable': 'readable', 'speaker': '', 'object_id': 'hdr-other', 'panel': 0, 'region': 'subtitle'},
+            {'id': 'h2', 'text': '提前写进定价表', 'order': 2, 'readable': 'readable', 'speaker': '', 'object_id': '', 'panel': 0, 'region': 'subtitle'},
+            {'id': 'h2', 'text': '提前写进定价表', 'order': 4, 'readable': 'readable', 'speaker': '', 'object_id': 'hdr-3', 'panel': 0, 'region': 'subtitle'},
+        ):
+            obs_bad_wrap = [
+                {'id': 'h1', 'text': '把隐性损耗', 'order': 1, 'readable': 'readable', 'speaker': '', 'object_id': 'hdr-3' if bad_h2['object_id'] else '', 'panel': 0, 'region': 'title'},
+                bad_h2,
+                *[{**b, 'order': b['order'] + 5} for b in base_p3_non_sub],
+            ]
+            self.assertEqual(text_check.compare_page_text(reqs_p3, obs_bad_wrap)['decision'], 'differ')
+
+        # 1-char typo in page 2 subtitle labeled as 'title' pairs as ONE difference issue (no missing + extra)
+        obs_p2_typo = [
+            {**b, 'region': 'title', 'text': '这一单赚多小？'} if b['text'] == '这一单赚多少？' else b
+            for b in _obs_from_reqs(reqs_p2)
+        ]
+        res_p2_typo = text_check.compare_page_text(reqs_p2, obs_p2_typo)
+        self.assertEqual(res_p2_typo['decision'], 'differ')
+        self.assertEqual([(i['id'], i['kind'], i['location']) for i in res_p2_typo['issues']], [
+            ('text-difference-subtitle', 'difference', '副标题'),
+        ])
+
+        # 2. Page 2 mistakenly prints the global main title (alongside subtitle, or alone instead of subtitle) -> caught!
+        obs_p2_both = [
+            {'id': 'xt', 'text': '一单看似入账百元，实际剩多少', 'order': 0, 'readable': 'readable', 'speaker': '', 'object_id': 't0', 'panel': 0, 'region': 'title'},
+            *obs_p2_as_title,
+        ]
+        res_p2_both = text_check.compare_page_text(reqs_p2, obs_p2_both)
+        self.assertEqual(res_p2_both['decision'], 'differ')
+        self.assertEqual([(i['kind'], i['location'], i['observed']) for i in res_p2_both['issues']], [
+            ('extra', '主标题', '一单看似入账百元，实际剩多少'),
+        ])
+
+        obs_p2_only_global_title = [
+            {**b, 'region': 'title', 'text': '一单看似入账百元，实际剩多少'} if b['text'] == '这一单赚多少？' else b
+            for b in _obs_from_reqs(reqs_p2)
+        ]
+        res_p2_only_gt = text_check.compare_page_text(reqs_p2, obs_p2_only_global_title)
+        self.assertEqual(res_p2_only_gt['decision'], 'differ')
+        self.assertEqual({(i['kind'], i['location']) for i in res_p2_only_gt['issues']}, {
+            ('missing', '副标题'),
+            ('extra', '主标题'),
+        })
+
+        # 3. Page 1 with title + subtitle (and first_both dual subtitles): all labeled 'title', all 'subtitle', or swapped -> exact match without stealing
+        reqs_p1 = models.extract_page_text_requirements(order_cost_spec, 'p1')
+        for t_reg, s_reg in (('title', 'title'), ('subtitle', 'subtitle'), ('subtitle', 'title')):
+            obs_p1_regs = [
+                {**b, 'region': t_reg} if b['text'] == '一单看似入账百元，实际剩多少' else (
+                    {**b, 'region': s_reg} if b['text'] == '账面收入不等于到手利润' else b
+                )
+                for b in _obs_from_reqs(reqs_p1)
+            ]
+            res_p1 = text_check.compare_page_text(reqs_p1, obs_p1_regs)
+            self.assertEqual(res_p1['decision'], 'pass', (t_reg, s_reg))
+            self.assertEqual(res_p1['issues'], [])
+            matched_map = {m['requirement']: m['text'] for m in res_p1['matches']}
+            self.assertEqual(matched_map['title'], '一单看似入账百元，实际剩多少')
+            self.assertEqual(matched_map['subtitle'], '账面收入不等于到手利润')
+
+        reqs_p1_dual = models.extract_page_text_requirements({**order_cost_spec, 'subtitle_display': 'first_both'}, 'p1')
+        for forced_reg in ('title', 'subtitle'):
+            obs_dual = [
+                {**b, 'region': forced_reg} if b['panel'] == 0 and b['region'] in ('title', 'subtitle') else b
+                for b in reversed(_obs_from_reqs(reqs_p1_dual))
+            ]
+            res_dual = text_check.compare_page_text(reqs_p1_dual, obs_dual)
+            self.assertEqual(res_dual['decision'], 'pass', forced_reg)
+            self.assertEqual(res_dual['issues'], [])
+            dual_map = {m['requirement']: m['text'] for m in res_dual['matches']}
+            self.assertEqual(dual_map['title'], '一单看似入账百元，实际剩多少')
+            self.assertEqual(dual_map['global_subtitle'], '小店每单真实利润拆解')
+            self.assertEqual(dual_map['subtitle'], '账面收入不等于到手利润')
+
+        # Prefix guard: exact matched title ('算清成本') must not be swallowed by broken subtitle fragment ('再接单') across regions
+        prefix_reqs = [
+            {'id': 'title', 'kind': 'prose', 'text': '算清成本', 'source': 'title', 'speaker': '', 'panel': 0, 'role': 'title', 'line': 0},
+            {'id': 'subtitle', 'kind': 'prose', 'text': '算清成本再接单', 'source': 'subtitle', 'speaker': '', 'panel': 0, 'role': 'subtitle', 'line': 0},
+        ]
+        prefix_obs = [
+            {'id': 'b1', 'text': '算清成本', 'order': 1, 'readable': 'readable', 'speaker': '', 'object_id': 'hdr', 'panel': 0, 'region': 'title'},
+            {'id': 'b2', 'text': '再接单', 'order': 2, 'readable': 'readable', 'speaker': '', 'object_id': 'hdr', 'panel': 0, 'region': 'subtitle'},
+        ]
+        res_prefix = text_check.compare_page_text(prefix_reqs, prefix_obs)
+        self.assertEqual(res_prefix['decision'], 'differ')
+        self.assertEqual([m['requirement'] for m in res_prefix['matches']], ['title'])
+
+        # 4. In-panel blocks (panel > 0) are completely unaffected by panel==0 title/subtitle compatibility
+        obs_in_panel = [
+            {**b, 'panel': 1, 'region': 'title'} if b['text'] == '这一单赚多少？' else b
+            for b in _obs_from_reqs(reqs_p2)
+        ]
+        self.assertEqual(text_check.compare_page_text(reqs_p2, obs_in_panel)['decision'], 'differ')
+        panel_dlg_req = [{'id': 'p1_d1', 'kind': 'prose', 'text': '格内台词不跨标题合并', 'source': 'panel_1.dialogue_1', 'speaker': '', 'panel': 1, 'role': 'dialogue', 'line': 1}]
+        panel_mixed_obs = [
+            {'id': 'b1', 'text': '格内台词', 'order': 1, 'readable': 'readable', 'speaker': '', 'object_id': 'o1', 'panel': 1, 'region': 'title'},
+            {'id': 'b2', 'text': '不跨标题合并', 'order': 2, 'readable': 'readable', 'speaker': '', 'object_id': 'o1', 'panel': 1, 'region': 'subtitle'},
+        ]
+        self.assertEqual(text_check.compare_page_text(panel_dlg_req, panel_mixed_obs)['decision'], 'differ')
+
 
 class BindingAndVisualReviewTests(unittest.TestCase):
     def test_binding_and_reuse_invalidation(self):

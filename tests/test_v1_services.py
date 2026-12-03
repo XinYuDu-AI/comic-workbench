@@ -1059,6 +1059,121 @@ class TestChatAndExportServices(BaseServiceTest):
                 ],
             )
 
+    def test_chat_progress_sse_events_across_discussion_storyboard_and_rewrite(self) -> None:
+        work = self.library.create_work("实时进度作品")
+        wid = work["id"]
+        fail_next_storyboard = False
+
+        def handle(req: ExecutionRequest, on_event: Callable[[dict], None]) -> ExecutionResult:
+            on_event({"type": "activity"})  # non-progress noise must be ignored
+            if req.operation == "discussion":
+                on_event({"type": "progress", "phase": "search", "message": "正在联网检索资料…", "detail": "TCP RFC 9293"})
+                on_event({"type": "delta", "text": "先确认核心机制，"})
+                on_event({"type": "progress", "phase": "reading", "message": "正在读取资料页面…"})
+                on_event({"type": "delta", "text": "再落分镜。"})
+                return ExecutionResult(text="先确认核心机制，再落分镜。")
+            if req.operation == "storyboard":
+                if req.output_schema and "summary" in (req.output_schema.get("properties") or {}):
+                    on_event({"type": "progress", "phase": "tool", "message": "正在调用工具核对上下文…", "detail": "p2"})
+                    rewritten = _sample_spec()["pages"][1]
+                    rewritten["panels"][0]["dialogue"] = [{"speaker": "阿维", "text": "精简后的确认台词。"}]
+                    return ExecutionResult(text=json.dumps({"page": rewritten, "summary": "精简了第2页台词"}, ensure_ascii=False))
+                on_event({"type": "progress", "phase": "tool", "message": "正在调用工具处理资料…", "detail": "materials"})
+                if fail_next_storyboard:
+                    return ExecutionResult(text=json.dumps({**_sample_spec(), "title_display": "invalid_mode"}, ensure_ascii=False))
+                return ExecutionResult(text=json.dumps(_sample_spec(), ensure_ascii=False))
+            if req.operation == "publication":
+                on_event({"type": "progress", "phase": "search", "message": "发布文案不应推送 chat.progress"})
+                return ExecutionResult(text=json.dumps({
+                    "titles": [{"text": "标题 1"}],
+                    "bodies": [{"angle": "拆解", "text": "正文 1"}],
+                    "hashtags": [{"text": "#知识漫画"}],
+                }, ensure_ascii=False))
+            raise AssertionError(req.operation)
+
+        backend = FakeBackend(handle)
+        chat = ChatService(self.db, backend, emit=self.emit)
+
+        # 1a. Plain send_message emits chat.progress (page_key="") interleaved with chat.delta, before chat.done
+        self.events.clear()
+        chat.send_message(wid, "聊聊三次握手", task_id="task-disc-plain")
+        self.assertEqual(
+            [ev for ev, _ in self.events],
+            ["chat.progress", "chat.delta", "chat.progress", "chat.delta", "chat.done"],
+        )
+        disc_prog = [pl for ev, pl in self.events if ev == "chat.progress"]
+        self.assertEqual(disc_prog, [
+            {
+                "work_id": wid, "task_id": "task-disc-plain", "kind": "discussion", "page_key": "",
+                "phase": "search", "message": "正在联网检索资料…", "detail": "TCP RFC 9293",
+            },
+            {
+                "work_id": wid, "task_id": "task-disc-plain", "kind": "discussion", "page_key": "",
+                "phase": "reading", "message": "正在读取资料页面…", "detail": "",
+            },
+        ])
+
+        # 2. generate_storyboard emits backend progress + phase="saving" BEFORE storyboard.updated
+        self.events.clear()
+        sb = chat.generate_storyboard(wid, "生成两页分镜", task_id="task-sb-1")
+        self.assertEqual([ev for ev, _ in self.events], ["chat.progress", "chat.progress", "storyboard.updated"])
+        sb_prog = [pl for ev, pl in self.events if ev == "chat.progress"]
+        self.assertEqual(sb_prog, [
+            {
+                "work_id": wid, "task_id": "task-sb-1", "kind": "storyboard", "page_key": "",
+                "phase": "tool", "message": "正在调用工具处理资料…", "detail": "materials",
+            },
+            {
+                "work_id": wid, "task_id": "task-sb-1", "kind": "storyboard", "page_key": "",
+                "phase": "saving", "message": "正在校验并保存分镜…", "detail": "",
+            },
+        ])
+
+        # Validation failure in generate_storyboard must NOT emit phase="saving" or storyboard.updated
+        fail_next_storyboard = True
+        self.events.clear()
+        with self.assertRaises(ExecutionError):
+            chat.generate_storyboard(wid, "触发校验失败")
+        fail_tid = backend.requests[-1].task_id
+        self.assertEqual([ev for ev, _ in self.events], ["chat.progress"])
+        self.assertEqual(self.events[0][1]["task_id"], fail_tid)
+        self.assertEqual(self.events[0][1]["phase"], "tool")
+        fail_next_storyboard = False
+
+        # 1b. Attached-candidate send_message resolves attached page_key (even when page_key arg omitted)
+        c_p2 = _insert_candidate(self.db, wid, "p2", _make_img(color=(20, 40, 60)), page_manuscript_sha256(sb["spec"], "p2"))
+        self.events.clear()
+        chat.send_message(wid, "看看第2页箭头", candidate_id=c_p2)
+        att_tid = backend.requests[-1].task_id
+        att_prog = [pl for ev, pl in self.events if ev == "chat.progress"]
+        self.assertEqual(len(att_prog), 2)
+        self.assertTrue(all(
+            p["work_id"] == wid and p["task_id"] == att_tid and p["kind"] == "discussion" and p["page_key"] == "p2"
+            for p in att_prog
+        ))
+
+        # 3. rewrite_page emits backend progress + phase="saving" with kind="rewrite" & page_key BEFORE storyboard.updated
+        self.events.clear()
+        rw = chat.rewrite_page(wid, "p2", "精简第2页台词", task_id="task-rw-p2")
+        self.assertEqual(rw["summary"], "精简了第2页台词")
+        self.assertEqual([ev for ev, _ in self.events], ["chat.progress", "chat.progress", "storyboard.updated"])
+        rw_prog = [pl for ev, pl in self.events if ev == "chat.progress"]
+        self.assertEqual(rw_prog, [
+            {
+                "work_id": wid, "task_id": "task-rw-p2", "kind": "rewrite", "page_key": "p2",
+                "phase": "tool", "message": "正在调用工具核对上下文…", "detail": "p2",
+            },
+            {
+                "work_id": wid, "task_id": "task-rw-p2", "kind": "rewrite", "page_key": "p2",
+                "phase": "saving", "message": "正在保存页面 p2 的新版分镜…", "detail": "",
+            },
+        ])
+
+        # 4. generate_publication still uses _noop (emits no chat.progress)
+        self.events.clear()
+        chat.generate_publication(wid, requirements="简短有力")
+        self.assertEqual([ev for ev, _ in self.events], ["publication.updated"])
+
 
 class TestImportDAG(unittest.TestCase):
     def _imports_of(self, rel_path: str) -> tuple[set[str], set[str]]:

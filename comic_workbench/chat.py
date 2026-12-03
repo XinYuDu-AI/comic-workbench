@@ -170,14 +170,37 @@ class ChatService:
         s = ctx["settings"]
         return prompts.compose_instructions(s["system_prompt"], s["personal_prompt"], ctx["project_settings"])
 
-    def _run_json(self, work_id: str, ctx: dict[str, Any], op: str, prompt: str, schema: dict[str, Any], task_id: str | None) -> Any:
+    def _progress_emitter(
+        self, work_id: str, task_id: str, kind: str, *, page_key: str = "",
+    ) -> Callable[[dict[str, Any]], None]:
+        def emit_progress(ev: dict[str, Any]) -> None:
+            if isinstance(ev, dict) and ev.get("type") == "progress":
+                self._emit(
+                    "chat.progress",
+                    {
+                        "work_id": work_id,
+                        "task_id": task_id,
+                        "kind": kind,
+                        "page_key": page_key,
+                        "phase": str(ev.get("phase") or ""),
+                        "message": str(ev.get("message") or ""),
+                        "detail": str(ev.get("detail") or ""),
+                    },
+                )
+
+        return emit_progress
+
+    def _run_json(
+        self, work_id: str, ctx: dict[str, Any], op: str, prompt: str, schema: dict[str, Any],
+        task_id: str | None, on_event: Callable[[dict[str, Any]], None] = _noop,
+    ) -> Any:
         req = ExecutionRequest(
             task_id=task_id or new_id(), operation=op, prompt=prompt, instructions=self._instructions(ctx),
             work_dir=self._work_tmp_dir(work_id), output_schema=schema, model=ctx["settings"]["model"] or None,
             reasoning_effort=ctx["settings"]["reasoning_effort"],
             stage_policy=policy_for(op), limits=limits_for(op),
         )
-        return validate_json_output(self.backend.start(req, _noop).text, schema)
+        return validate_json_output(self.backend.start(req, on_event).text, schema)
 
     def _resolve_attached_candidate(
         self, work_id: str, candidate_id: str, page_key: str, storyboard: dict[str, Any] | None,
@@ -261,10 +284,17 @@ class ChatService:
             storyboard=ctx["storyboard"], need_title=need_title, attached_page=attached_page,
         )
         tid = task_id or new_id()
+        on_progress = self._progress_emitter(
+            work_id, tid, "discussion", page_key=(attached_meta or {}).get("page_key", "")
+        )
 
         def on_event(ev: dict[str, Any]) -> None:
-            if isinstance(ev, dict) and ev.get("type") == "delta" and isinstance(ev.get("text"), str):
+            if not isinstance(ev, dict):
+                return
+            if ev.get("type") == "delta" and isinstance(ev.get("text"), str):
                 self._emit("chat.delta", {"work_id": work_id, "task_id": tid, "delta": ev["text"]})
+            elif ev.get("type") == "progress":
+                on_progress(ev)
 
         req = ExecutionRequest(
             task_id=tid, operation="discussion", prompt=prompt, instructions=self._instructions(ctx),
@@ -353,13 +383,15 @@ class ChatService:
             default_title_display=default_td,
             default_subtitle_display=default_sd,
         )
+        tid = task_id or new_id()
+        on_progress = self._progress_emitter(work_id, tid, "storyboard")
         req = ExecutionRequest(
-            task_id=task_id or new_id(), operation="storyboard", prompt=prompt, instructions=self._instructions(ctx),
+            task_id=tid, operation="storyboard", prompt=prompt, instructions=self._instructions(ctx),
             work_dir=self._work_tmp_dir(work_id), output_schema=prompts.STORYBOARD_SCHEMA, model=ctx["settings"]["model"] or None,
             reasoning_effort=ctx["settings"]["reasoning_effort"],
             stage_policy=policy_for("storyboard"), limits=limits_for("storyboard"),
         )
-        raw_obj = validate_json_output(self.backend.start(req, _noop).text, {"type": "object"})
+        raw_obj = validate_json_output(self.backend.start(req, on_progress).text, {"type": "object"})
         fb_td = cur_norm["title_display"] if cur_norm is not None else default_td
         fb_sd = cur_norm["subtitle_display"] if cur_norm is not None else default_sd
         if "title_display" not in raw_obj:
@@ -367,7 +399,9 @@ class ChatService:
         if "subtitle_display" not in raw_obj:
             raw_obj["subtitle_display"] = fb_sd
         parsed = validate_json_output(json.dumps(raw_obj, ensure_ascii=False, allow_nan=False), prompts.STORYBOARD_SCHEMA)
-        return self.save_storyboard(work_id, validate_storyboard(parsed))
+        norm = validate_storyboard(parsed)
+        on_progress({"type": "progress", "phase": "saving", "message": "正在校验并保存分镜…"})
+        return self.save_storyboard(work_id, norm)
 
     def rewrite_page(self, work_id: str, page_key: str, instruction: str, task_id: str | None = None) -> dict[str, Any]:
         if not isinstance(instruction, str) or not (clean := instruction.strip()) or len(clean) > 4000:
@@ -378,9 +412,16 @@ class ChatService:
         pages = ctx["storyboard"]["pages"]
         if (idx := next((i for i, p in enumerate(pages) if p.get("page_key") == page_key), None)) is None:
             raise NotFoundError(f"分镜中找不到页面「{page_key}」。")
-        parsed = self._run_json(work_id, ctx, "storyboard", prompts.page_rewrite_prompt(ctx["storyboard"], page_key, clean), prompts.PAGE_REWRITE_SCHEMA, task_id)
+        tid = task_id or new_id()
+        on_progress = self._progress_emitter(work_id, tid, "rewrite", page_key=page_key)
+        parsed = self._run_json(
+            work_id, ctx, "storyboard", prompts.page_rewrite_prompt(ctx["storyboard"], page_key, clean),
+            prompts.PAGE_REWRITE_SCHEMA, tid, on_event=on_progress,
+        )
         new_page = {**parsed["page"], "page_key": page_key}
-        view = self.save_storyboard(work_id, {**ctx["storyboard"], "pages": [new_page if i == idx else p for i, p in enumerate(pages)]})
+        norm = validate_storyboard({**ctx["storyboard"], "pages": [new_page if i == idx else p for i, p in enumerate(pages)]})
+        on_progress({"type": "progress", "phase": "saving", "message": f"正在保存页面 {page_key} 的新版分镜…"})
+        view = self.save_storyboard(work_id, norm)
         return {**view, "summary": parsed["summary"]}
 
     def publication_content_digest(self, work_id: str) -> str:
