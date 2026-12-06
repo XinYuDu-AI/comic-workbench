@@ -305,7 +305,16 @@ function handleSseEvent({ event, data }) {
   if (event === 'chat.delta') { chat.appendDelta(data?.work_id, data?.delta); return; }
   if (event === 'chat.progress') { chat.updateChatProgress(data || {}); return; }
   if (event === 'chat.done') { chat.clearStream(); scheduleLibRefresh(); if (data?.work_id === activeWorkId) scheduleWorkRefresh(); return; }
-  if (event === 'job.progress') { chat.updateProgress(data || {}); gallery.updateProgress(data || {}); if (data?.warning && data?.message) notify(data.message, 'info'); return; }
+  if (event === 'job.progress') {
+    const p = data || {};
+    chat.updateProgress(p);
+    gallery.updateProgress(p);
+    if (!p.work_id || p.work_id === activeWorkId) {
+      if (p.phase === 'page_done' || p.phase === 'page_failed' || p.phase === 'skipped_uncertain') scheduleWorkRefresh();
+      if (p.warning && p.message) notify(p.message, p.phase === 'page_failed' ? 'error' : 'info', p.phase === 'page_failed' ? { detail: p.error_detail || '' } : {});
+    }
+    return;
+  }
   if (event === 'library.updated') { scheduleLibRefresh(); if (data?.work_id === activeWorkId || data?.owner_id === activeWorkId) scheduleWorkRefresh(); return; }
   if (event === 'sync.required') { scheduleLibRefresh(); scheduleWorkRefresh(); return; }
   if (event === 'job.finished') {

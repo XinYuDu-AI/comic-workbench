@@ -1462,6 +1462,76 @@ test('desktop per-page live progress bar, frozen config pill, running config swi
   }
 });
 
+test('desktop batch draw releases finished/failed pages immediately, shrinks banner remaining count, and keeps partial-failure error box after completion', async ({ page }) => {
+  test.skip(!writable, 'Only mutate isolated fixture library');
+  const createdRes = await page.request.post(`${session.base}/api/works`, { headers, data: { title: '批绘单页先完与部分失败回归', project_id: null } });
+  expect(createdRes.ok()).toBeTruthy();
+  const workId = (await createdRes.json()).id;
+
+  try {
+    const spec = {
+      title: '批绘单页先完与部分失败回归',
+      subtitle: '单页先完即消红条与 0 次出图报错',
+      footer: '知识漫画工坊',
+      core_question: '批绘中先完页如何立即解锁且保留失败页报错？',
+      art_direction: '暖白纸面手绘线稿',
+      characters: [{ name: '馆长', appearance: '蓝色围巾的图书管理员' }],
+      pages: [
+        {
+          page_key: 'p1', role: 'main', subtitle: '', page_label: '', purpose: '批绘单页先完测试：p1 立刻完成',
+          panels: [{ scene: '馆长展示索引目录柜', shot_focus: '中景', dialogue: [{ speaker: '馆长', text: '目录卡片帮你快速定位书架' }], interface_label: '索引目录柜', screen_text: "SELECT shelf FROM catalog WHERE key = 'B-12'", diagram: { rows: [{ items: ['目录卡片', '书架位置'] }] } }],
+        },
+        {
+          page_key: 'p2', role: 'main', subtitle: '', page_label: '', purpose: '批绘单页先完测试：p2 模拟 0 次画图失败',
+          panels: [{ scene: '馆长讲解目录检索细节', shot_focus: '近景', dialogue: [{ speaker: '馆长', text: '第 2 页测试未出图报错' }], interface_label: '检索提示', screen_text: 'INDEX', diagram: {} }],
+        },
+        {
+          page_key: 'app1', role: 'appendix', subtitle: '一页总结', page_label: '总结附页', purpose: '批绘单页先完测试：app1 慢速绘制',
+          panels: [{ scene: '馆长在白板前总结两步查书流程', shot_focus: '全景', dialogue: [{ speaker: '馆长', text: '先查索引再取书' }], interface_label: '要点回顾', screen_text: 'O(log N)', diagram: {} }],
+        },
+      ],
+    };
+    expect((await page.request.put(`${session.base}/api/works/${encodeURIComponent(workId)}/storyboard`, { headers, data: { spec } })).ok()).toBeTruthy();
+
+    const errors = await openWorkbench(page);
+    await page.locator(`#libraryNav button[data-work-id="${workId}"]`).click();
+    await expect(page.locator('#workTitle')).toHaveText('批绘单页先完与部分失败回归');
+    await page.getByRole('tab', { name: '分镜与文案' }).click();
+    await page.locator('#paneStoryboard').getByRole('button', { name: '绘制选中页（3）' }).click();
+
+    await expect(page.getByRole('tab', { name: '画稿与审阅' })).toHaveAttribute('aria-selected', 'true');
+    const p1Card = page.locator('#paneGallery article[data-page-key="p1"]');
+    const p2Card = page.locator('#paneGallery article[data-page-key="p2"]');
+    const app1Card = page.locator('#paneGallery article[data-page-key="app1"]');
+    const banner = page.locator('.studio-pane #activeJobBanner');
+
+    // Mid-batch (while app1 is still slow-drawing): p1 & p2 release immediately, banner shrinks to 剩余 1/3 页（app1…）
+    await expect(app1Card.locator('.page-live-bar')).toBeVisible({ timeout: 10000 });
+    await expect(banner).toContainText('剩余 1/3 页（app1', { timeout: 10000 });
+    await expect(p1Card.locator('.page-live-bar')).toHaveCount(0);
+    await expect(p1Card.getByRole('button', { name: '重画此页', exact: true })).toBeEnabled();
+    await expect(p2Card.locator('.page-live-bar')).toHaveCount(0);
+    await expect(p2Card.getByRole('button', { name: '重画此页', exact: true })).toBeEnabled();
+    await expect(p2Card.locator('.page-error-box')).toBeVisible();
+    await expect(p2Card.locator('.page-error-box')).toContainText('未调用绘图工具');
+    await expect(p2Card.locator('.alert-banner')).toHaveCount(0);
+
+    // After batch finishes (status='completed' with page_errors): all live bars gone, p1/app1 images ready, p2 error box preserved
+    await expect(banner).toBeHidden({ timeout: 20000 });
+    await expect(page.locator('#paneGallery .page-live-bar')).toHaveCount(0);
+    await expect(p1Card.locator('img.gallery-img')).toHaveCount(1);
+    await expect(app1Card.locator('img.gallery-img')).toHaveCount(1);
+    await expect.poll(() => page.locator('#paneGallery img.gallery-img').evaluateAll((arr) => arr.length === 2 && arr.every((i) => i.complete && i.naturalWidth > 0 && i.src.startsWith('blob:')))).toBeTruthy();
+    await expect(p2Card.locator('.page-error-box')).toBeVisible();
+    await expect(p2Card.locator('.page-error-box')).toContainText('未调用绘图工具');
+    await expect(p2Card.locator('.alert-banner')).toHaveCount(0);
+    expect(errors).toEqual([]);
+  } finally {
+    await page.request.delete(`${session.base}/api/works/${encodeURIComponent(workId)}`, { headers });
+    await page.request.post(`${session.base}/api/trash/empty`, { headers, data: { kind: 'work', id: workId } });
+  }
+});
+
 test('exit button cleanly shuts down isolated server', async ({ page }) => {
   test.skip(!writable, 'Only shut down isolated fixture server');
   const errors = await openWorkbench(page);

@@ -9,6 +9,9 @@ const DIM_STATUS = { pass: '通过', change: '需改', uncertain: '待定' };
 const STATIC_LOC = { title: '主标题', subtitle: '副标题', footer: '页脚', page_mark: '页码' };
 const BUSY_LABEL = { draw: '绘制中…', revise: '修订中…', redraw: '重画中…', check: '核对中…' };
 const LIVE_PREFIX = { draw: '正在绘制本页', revise: '正在修订本页', redraw: '正在重画本页', check: '正在核对本页' };
+const STAGE_PREFIX = { text_read: '正在盲读核字', review: '正在 5 维复核', repair: '正在自动修复' };
+const STAGE_BUSY_LABEL = { text_read: '核字中…', review: '复核中…', repair: '修复中…' };
+const busyLabelOf = (bp) => (bp.status === 'queued' ? '排队中…' : (STAGE_BUSY_LABEL[bp.stage] || BUSY_LABEL[bp.kind] || '处理中…'));
 const EFFORTS = new Set(['low', 'medium', 'high', 'xhigh']);
 const normEffort = (v) => (EFFORTS.has(v) ? v : 'high');
 const hasCls = (n, cls) => String(n?.className || '').split(/\s+/).includes(cls);
@@ -82,7 +85,7 @@ export function createGallery(cb) {
   const deepByPage = new Map(), refineByPage = new Map(), minorOpen = new Set(), drawerOpen = new Set(), pageErrors = new Map();
   const isPageBusy = (pk) => allPagesBusy || submittingPages.has(pk) || busyPages.has(pk);
   const formatModel = (id) => (typeof cb.formatModel === 'function' ? cb.formatModel(id) : (String(id || '').trim() || '默认模型'));
-  const liveBarText = (pk, bp) => `${bp?.status === 'queued' ? '本页排队中' : (LIVE_PREFIX[bp?.kind] || '正在处理本页')}：${progressByPage.get(pk) || (bp?.status === 'queued' ? '等待并行空位…' : '正在准备与规划步骤…')}`;
+  const liveBarText = (pk, bp) => `${bp?.status === 'queued' ? '本页排队中' : (STAGE_PREFIX[bp?.stage] || LIVE_PREFIX[bp?.kind] || '正在处理本页')}：${progressByPage.get(pk) || (bp?.status === 'queued' ? '等待并行空位…' : '正在准备与规划步骤…')}`;
   function renderPageLiveBar(pk, bp) {
     if (!bp) return null;
     const q = bp.status === 'queued', job = bp.job_id ? jobsById.get(bp.job_id) : null, s = job?.snapshot?.settings;
@@ -293,7 +296,7 @@ export function createGallery(cb) {
   function renderPageCard(page, prevImg = null) {
     const pk = page.page_key, cands = page.candidates || [], cand = activeCand(page), tc = cand?.text_check || null;
     const submitting = submittingPages.has(pk), pageBusy = isPageBusy(pk), bp = busyPages.get(pk);
-    const busyLabel = bp ? (bp.status === 'queued' ? '排队中…' : (BUSY_LABEL[bp.kind] || '处理中…')) : '';
+    const busyLabel = bp ? busyLabelOf(bp) : '';
     const badge = tc ? (CHECK_BADGE[tc.decision] || { text: '建议目视确认', cls: 'warn' }) : { text: '未检查', cls: '' };
     const issues = cand ? mergedIssues(cand) : [], validIds = new Set(issues.map((i) => i.id));
     const selSet = checkedIssues.get(cand?.id) || new Set();
@@ -458,13 +461,22 @@ export function createGallery(cb) {
     if (job?.id) jobsById.delete(job.id);
     for (const k of affected) progressByPage.delete(k);
     if (allPagesBusy && !busyPages.size) allPagesBusy = false;
+    const pe = data?.page_errors && typeof data.page_errors === 'object' ? data.page_errors : {};
+    const peEntries = Object.entries(pe).filter(([, err]) => Boolean(err));
     if (job?.status === 'completed') {
       if ((job.kind === 'revise' || (job.kind === 'redraw' && job.snapshot?.note)) && pk) noteByPage.delete(pk);
       if (matched) { noteByPage.delete(matched.pageKey); pendingByPage.delete(matched.pageKey); }
-      for (const k of affected) { pageErrors.delete(k); pendingByPage.delete(k); }
+      for (const k of affected) { if (!pe[k]) pageErrors.delete(k); pendingByPage.delete(k); }
+      for (const [k, err] of peEntries) {
+        pageErrors.set(k, { message: err.message || '本页未能完成。', detail: err.detail || '', canRetryRevise: false, canRetryRedraw: false, candidateId: '' });
+      }
       drawUI();
     } else if (job?.status === 'failed' || job?.status === 'cancelled') {
-      if (pk && job.status === 'failed') {
+      if (job.status === 'failed' && peEntries.length) {
+        for (const [k, err] of peEntries) {
+          pageErrors.set(k, { message: err.message || '本页未能完成。', detail: err.detail || '', canRetryRevise: false, canRetryRedraw: false, candidateId: '' });
+        }
+      } else if (pk && job.status === 'failed') {
         const isGuidedRedraw = job.kind === 'redraw' && Boolean(job.snapshot?.note || (matched?.kind === 'redraw' && matched.pageKey === pk));
         pageErrors.set(pk, {
           message: job.error || '本页未能完成，你填写的修改意见和勾选已保留。',
@@ -544,10 +556,19 @@ export function createGallery(cb) {
     const job = jid ? jobsById.get(jid) : null;
     if (job && (payload.phase === 'queued' || payload.phase === 'running')) job.status = payload.phase;
     if (!pk) return;
+    if (payload.phase === 'page_done' || payload.phase === 'page_failed' || payload.phase === 'skipped_uncertain') {
+      busyPages.delete(pk); progressByPage.delete(pk);
+      if (payload.phase === 'page_failed') {
+        pageErrors.set(pk, { message: payload.message || '本页未能完成。', detail: payload.error_detail || '', canRetryRevise: false, canRetryRedraw: false, candidateId: '' });
+      }
+      refreshPageCard(pk);
+      return;
+    }
     const bp = busyPages.get(pk), wasQueued = bp?.status === 'queued';
     if (bp) {
       if (payload.phase === 'queued' || payload.phase === 'running') bp.status = payload.phase;
       else if (wasQueued && payload.phase && payload.phase !== 'queued') bp.status = 'running';
+      if (payload.stage && payload.stage !== 'queue') bp.stage = payload.stage;
     }
     if (msg) progressByPage.set(pk, msg);
     else if (wasQueued && bp?.status === 'running') progressByPage.delete(pk);
@@ -561,7 +582,7 @@ export function createGallery(cb) {
       if (msgEl) msgEl.textContent = liveBarText(pk, bp);
     }
     const pill = findDesc(card, (n) => Boolean(n.dataset?.pageBusy));
-    if (pill) { pill.dataset.pageBusy = bp.status || 'running'; pill.className = `pill ${q ? 'warn' : 'accent'}`; pill.textContent = q ? '排队中…' : (BUSY_LABEL[bp.kind] || '处理中…'); }
+    if (pill) { pill.dataset.pageBusy = bp.status || 'running'; pill.className = `pill ${q ? 'warn' : 'accent'}`; pill.textContent = busyLabelOf(bp); }
   }
 
   function render(detail) {
@@ -580,7 +601,10 @@ export function createGallery(cb) {
     for (const j of jobs) if (j?.id) jobsById.set(j.id, { ...j });
     busyPages.clear(); allPagesBusy = false;
     if (detail?.busy_pages && typeof detail.busy_pages === 'object') {
-      for (const [k, info] of Object.entries(detail.busy_pages)) busyPages.set(k, { ...info });
+      for (const [k, info] of Object.entries(detail.busy_pages)) {
+        busyPages.set(k, { ...info });
+        if (info?.message) progressByPage.set(k, info.message);
+      }
     } else {
       for (const j of jobs) {
         const keys = Array.isArray(j?.snapshot?.page_keys) ? j.snapshot.page_keys : [];

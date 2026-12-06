@@ -40,7 +40,7 @@ export function createChat(cb) {
   let draftDirty = false, matDirty = false, pendingUserText = '', pendingAttachment = null, attachedCand = null, lastMsgCount = 0;
   let currentSettings = null, availableModels = [], desiredConfig = null, saveSeq = 0, pendingSettingsSave = null;
   let activityState = null, activityTimer = null;
-  const busyPages = new Set(), progressByJob = new Map(), actionButtons = [];
+  const busyPages = new Set(), busyPagesByJob = new Map(), progressByJob = new Map(), actionButtons = [];
   const isPageBusy = (pk) => allPagesBusy || (pk ? busyPages.has(pk) : activeJobs.length > 0);
   const modelLabelOf = (id) => { const m = String(id || '').trim(); return m ? (availableModels.find((x) => x?.id === m)?.name || m) : '默认模型'; };
 
@@ -296,6 +296,14 @@ export function createChat(cb) {
   const formatJobProgress = (job) => {
     const st = progressByJob.get(job.id), snapKeys = Array.isArray(job?.snapshot?.page_keys) ? job.snapshot.page_keys : [];
     const progKeys = st?.pages ? [...st.pages.keys()] : [], multi = snapKeys.length > 1 ? snapKeys : (progKeys.length > 1 ? progKeys : []);
+    if (snapKeys.length > 1) {
+      const live = busyPagesByJob.get(job.id);
+      const rem = live ? snapKeys.filter((k) => live.has(k)) : [];
+      if (rem.length > 0 && rem.length < snapKeys.length) {
+        if (rem.length === 1 && st?.pages?.get(rem[0])) return `剩余 1/${snapKeys.length} 页（${rem[0]} · ${st.pages.get(rem[0])}）`;
+        return `剩余 ${rem.length}/${snapKeys.length} 页（${rem.join('、')}）· 详见各页卡片`;
+      }
+    }
     if (multi.length > 1) return job.status === 'queued' ? `${multi.join('、')} · 排队等待并行空位…` : `共 ${multi.length} 页并行（${multi.join('、')}）· 详见各页卡片`;
     if (st?.pages?.size === 1) { const [[pk, msg]] = st.pages.entries(); return `${pk} · ${msg}`; }
     if (st?.line) return st.line;
@@ -307,6 +315,7 @@ export function createChat(cb) {
     activeJobs = Array.isArray(jobs) ? jobs.map((j) => ({ ...j })) : [];
     const liveIds = new Set(activeJobs.map((j) => j.id));
     for (const id of [...progressByJob.keys()]) if (!liveIds.has(id)) progressByJob.delete(id);
+    for (const id of [...busyPagesByJob.keys()]) if (!liveIds.has(id)) busyPagesByJob.delete(id);
     clear(jobBanner);
     if (!activeJobs.length) { jobBanner.hidden = true; return; }
     jobBanner.hidden = false;
@@ -375,6 +384,14 @@ export function createChat(cb) {
     let st = progressByJob.get(job.id);
     if (!st) { st = { pages: new Map(), line: '' }; progressByJob.set(job.id, st); }
     if (payload.phase === 'queued' || payload.phase === 'running') job.status = payload.phase;
+    if ((payload.phase === 'page_done' || payload.phase === 'page_failed' || payload.phase === 'skipped_uncertain') && payload.page_key) {
+      busyPages.delete(payload.page_key);
+      busyPagesByJob.get(job.id)?.delete(payload.page_key);
+      st.pages.delete(payload.page_key);
+      renderJobs(activeJobs);
+      syncButtons();
+      return;
+    }
     const msg = [payload.message, payload.detail].filter(Boolean).join(' · ');
     if (payload.page_key) { if (msg) st.pages.set(payload.page_key, msg); }
     else if (msg) st.line = msg;
@@ -392,7 +409,7 @@ export function createChat(cb) {
 
   function render(detail) {
     const nextId = detail?.work?.id || null, switched = nextId !== workId;
-    if (switched) { clearDraftTimer(); clearStream(); stopActivity(); pendingUserText = ''; pendingAttachment = null; attachedCand = null; lastMsgCount = 0; progressByJob.clear(); activeJobs = []; if (refFile) refFile.value = ''; }
+    if (switched) { clearDraftTimer(); clearStream(); stopActivity(); pendingUserText = ''; pendingAttachment = null; attachedCand = null; lastMsgCount = 0; progressByJob.clear(); busyPagesByJob.clear(); activeJobs = []; if (refFile) refFile.value = ''; }
     workId = nextId;
     projectBadge.hidden = !detail?.project;
     if (detail?.project) projectBadge.textContent = `项目 · ${detail.project.name}`;
@@ -416,13 +433,23 @@ export function createChat(cb) {
       catch (err) { cb.onNotify(err.message, 'error'); }
     }, cb.onOpenLightbox);
     const nextJobs = Array.isArray(detail?.active_jobs) ? detail.active_jobs : (detail?.active_job ? [detail.active_job] : []);
-    busyPages.clear(); allPagesBusy = false;
+    busyPages.clear(); busyPagesByJob.clear(); allPagesBusy = false;
     if (detail?.busy_pages && typeof detail.busy_pages === 'object') {
-      for (const pk of Object.keys(detail.busy_pages)) busyPages.add(pk);
+      for (const [pk, info] of Object.entries(detail.busy_pages)) {
+        busyPages.add(pk);
+        const jid = info?.job_id;
+        if (!jid) continue;
+        (busyPagesByJob.get(jid) || busyPagesByJob.set(jid, new Set()).get(jid)).add(pk);
+        if (info.message) (progressByJob.get(jid) || progressByJob.set(jid, { pages: new Map(), line: '' }).get(jid)).pages.set(pk, info.message);
+      }
+      for (const [jid, st] of progressByJob.entries()) {
+        const live = busyPagesByJob.get(jid);
+        for (const pk of [...st.pages.keys()]) if (!live || !live.has(pk)) st.pages.delete(pk);
+      }
     } else {
       for (const j of nextJobs) {
         const keys = Array.isArray(j?.snapshot?.page_keys) ? j.snapshot.page_keys : [];
-        if (keys.length) for (const pk of keys) busyPages.add(pk);
+        if (keys.length) { if (j?.id) busyPagesByJob.set(j.id, new Set(keys)); for (const pk of keys) busyPages.add(pk); }
         else allPagesBusy = true;
       }
     }

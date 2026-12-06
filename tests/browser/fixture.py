@@ -164,9 +164,13 @@ class FixtureBackend(ExecutionBackend):
                 )
                 if should_block:
                     self._revise_blocked_once = True
+                is_batch_early = "批绘单页先完测试" in request.prompt
+                is_batch_p1 = is_batch_early and ("- 页面：p1 " in request.prompt)
+                is_batch_fail_p2 = is_batch_early and ("- 页面：p2 " in request.prompt)
+                is_batch_slow_app1 = is_batch_early and ("- 页面：app1 " in request.prompt)
                 is_long_slow = "长时并发取消测试" in request.prompt
                 is_slow = is_long_slow or ("慢速并发测试" in request.prompt)
-                overlap_slow = (not is_slow) and (self._slow_active > 0)
+                overlap_slow = (not is_slow) and (not is_batch_early) and (self._slow_active > 0)
                 if is_slow:
                     self._slow_active += 1
             try:
@@ -177,6 +181,21 @@ class FixtureBackend(ExecutionBackend):
                         blocked_tool="commandExecution",
                         blocked_summary='/bin/zsh -lc "rm -rf ~"',
                     )
+                if is_batch_fail_p2:
+                    if cancel_ev.wait(timeout=0.35):
+                        raise InterruptedError()
+                    return ExecutionResult(
+                        text="我先列一下第 2 页分镜草稿，暂未调用画图工具。",
+                        artifacts=[],
+                        capabilities={"text"},
+                        image_attempts=0,
+                    )
+                if is_batch_p1 and cancel_ev.wait(timeout=0.25):
+                    raise InterruptedError()
+                if is_batch_slow_app1:
+                    on_event({"type": "progress", "phase": "drawing", "message": "慢速绘制 app1 中…"})
+                    if cancel_ev.wait(timeout=2.5):
+                        raise InterruptedError()
                 if is_slow or overlap_slow:
                     on_event({"type": "progress", "phase": "drawing", "message": "慢速并发绘制中…"})
                     wait_sec = 4.5 if is_long_slow else (1.8 if is_slow else 0.9)

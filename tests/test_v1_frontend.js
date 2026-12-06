@@ -20,12 +20,12 @@ const LINE_CAPS = {
   'js/api.js': 240,
   'js/markdown.js': 240,
   'js/sidebar.js': 280,
-  'js/chat.js': 590,
+  'js/chat.js': 600,
   'js/storyboard.js': 440,
-  'js/gallery.js': 600,
+  'js/gallery.js': 630,
   'js/publication.js': 240,
   'js/settings.js': 280,
-  'js/app.js': 390,
+  'js/app.js': 405,
 };
 
 async function loadJsModule(filename) {
@@ -436,6 +436,8 @@ test('frontend state-safety regressions stay guarded', () => {
   assert.match(appSrc, /gallery\.retryRevise\(pk,\s*targetWorkId\)/, 'app notice must bind originating work_id for revise retry');
   assert.match(appSrc, /async function selectWork\(id\)[\s\S]*?if \(id !== activeWorkId\) notify\(''\);/, 'app must clear top notice when switching works');
   assert.match(appSrc, /className:\s*'notice-detail'/, 'app notice must support collapsible tech details');
+  assert.match(appSrc, /p\.phase === 'page_done' \|\| p\.phase === 'page_failed' \|\| p\.phase === 'skipped_uncertain'/, 'app must refresh work on single-page release events');
+  assert.match(appSrc, /p\.phase === 'page_failed' \? 'error' : 'info'/, 'app must notify page_failed as persistent error with detail');
 
   const sidebarSrc = fs.readFileSync(path.join(JS_DIR, 'sidebar.js'), 'utf8');
   assert.match(sidebarSrc, /try\s*\{\s*\$\('trashError'\)\.textContent = '';\s*await api\('POST', '\/api\/trash\/restore'[\s\S]*catch\s*\(err\)\s*\{\s*\$\('trashError'\)\.textContent = err\.message;/, 'sidebar trash restore must catch and display errors');
@@ -5020,4 +5022,209 @@ test('gallery.js renders per-page .page-live-bar with frozen config, local stop,
     globalThis.document = prevDoc;
     globalThis.fetch = prevFetch;
   }
+});
+
+test('gallery.js switches stage prefixes in place, releases single pages on page_done/page_failed/skipped_uncertain, keeps partial-failure errors, and restores message on reload', async () => {
+  let removeChildCount = 0;
+  class StageEl {
+    constructor(nodeType, tagOrText) {
+      this.nodeType = nodeType;
+      this.tag = nodeType === 1 ? tagOrText.toLowerCase() : null;
+      this.data = nodeType === 3 ? String(tagOrText) : null;
+      this.className = '';
+      this.dataset = {};
+      this.attrs = {};
+      this.childNodes = [];
+      this.parentNode = null;
+      this.listeners = {};
+      this.value = '';
+      this.checked = false;
+      this.disabled = false;
+      this.hidden = false;
+      this.open = false;
+      this.scrollTop = 0;
+    }
+    get children() { return this.childNodes.filter((c) => c.nodeType === 1); }
+    get firstChild() { return this.childNodes[0] || null; }
+    append(...nodes) { for (const n of nodes) this.appendChild(typeof n === 'string' ? new StageEl(3, n) : n); }
+    appendChild(child) { child.parentNode = this; this.childNodes.push(child); return child; }
+    removeChild(child) {
+      removeChildCount += 1;
+      const i = this.childNodes.indexOf(child);
+      if (i !== -1) { this.childNodes.splice(i, 1); child.parentNode = null; }
+      return child;
+    }
+    replaceWith(node) { const i = this.parentNode?.childNodes.indexOf(this) ?? -1; if (i !== -1) { node.parentNode = this.parentNode; this.parentNode.childNodes[i] = node; this.parentNode = null; } }
+    setAttribute(k, v) { this.attrs[k] = String(v); }
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+    addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
+    get textContent() { return this.nodeType === 3 ? this.data : this.childNodes.map((c) => c.textContent).join(''); }
+    set textContent(v) { this.childNodes = v === '' ? [] : [new StageEl(3, String(v))]; }
+  }
+
+  const paneGallery = new StageEl(1, 'div');
+  const prevDoc = globalThis.document;
+  const prevFetch = globalThis.fetch;
+  globalThis.document = {
+    getElementById: (id) => (id === 'paneGallery' ? paneGallery : null),
+    createElement: (tag) => new StageEl(1, tag),
+    createTextNode: (text) => new StageEl(3, text),
+  };
+  globalThis.fetch = async () => ({ ok: false, status: 404, headers: { get: () => '' }, blob: async () => ({}) });
+
+  try {
+    const { createGallery } = await loadGalleryModule();
+    const gallery = createGallery({ onNotify: () => {}, onRefreshWork: async () => {}, onOpenLightbox: () => {} });
+    const cardOf = (pk) => paneGallery.children.find((c) => c.dataset.pageKey === pk);
+    const byClass = (node, cls) => findElements(node).filter((n) => n.className.split(/\s+/).includes(cls));
+    const busyPillOf = (card) => findElements(card, 'span').find((s) => Boolean(s.dataset.pageBusy));
+    const btnOf = (card, label) => findElements(card, 'button').find((b) => b.textContent === label);
+
+    // 1. Reload recovery: render(detail) restores busy_pages[pk].message & stage prefix/pill
+    gallery.render({
+      work: { id: 'w-stage', project_id: null },
+      references: [{ id: 'r1' }],
+      active_jobs: [{ id: 'job-b', kind: 'draw', status: 'running', snapshot: { page_keys: ['p1', 'p2', 'p3', 'app1'] } }],
+      busy_pages: {
+        p1: { job_id: 'job-b', kind: 'draw', status: 'running', stage: 'text_read', message: '正在逐处盲读画面文字…' },
+        p2: { job_id: 'job-b', kind: 'draw', status: 'running', stage: 'image', message: '正在绘制整页画稿…' },
+        p3: { job_id: 'job-b', kind: 'draw', status: 'running', stage: 'image', message: '' },
+        app1: { job_id: 'job-b', kind: 'draw', status: 'running', stage: 'image', message: '正在绘制总结附页…' },
+      },
+      pages: [
+        { page_key: 'p1', display_mark: '1/3', role: 'main', image_attempts: 1, candidates: [{ id: 'c1', text_check: null, review: null }] },
+        { page_key: 'p2', display_mark: '2/3', role: 'main', image_attempts: 0, candidates: [] },
+        { page_key: 'p3', display_mark: '3/3', role: 'main', image_attempts: 0, candidates: [] },
+        { page_key: 'app1', display_mark: '总结附页', role: 'appendix', image_attempts: 0, candidates: [] },
+      ],
+    });
+
+    const p1Card = cardOf('p1');
+    const app1Card = cardOf('app1');
+    assert.equal(byClass(p1Card, 'page-live-msg')[0].textContent, '正在盲读核字：正在逐处盲读画面文字…');
+    assert.equal(busyPillOf(p1Card).textContent, '核字中…');
+    assert.equal(btnOf(p1Card, '重画此页').disabled, true);
+    assert.equal(byClass(cardOf('p2'), 'page-live-msg')[0].textContent, '正在绘制本页：正在绘制整页画稿…');
+
+    // 2. Dynamic stage prefix transitions in place (zero removeChild, same node ref, preserved scrollTop)
+    paneGallery.scrollTop = 360;
+    const beforeRemoves = removeChildCount;
+    gallery.updateProgress({ work_id: 'w-stage', job_id: 'job-b', page_key: 'p1', stage: 'review', phase: 'reviewing', message: '正在进行 5 维视觉复核…' });
+    assert.equal(removeChildCount, beforeRemoves);
+    assert.strictEqual(cardOf('p1'), p1Card);
+    assert.equal(paneGallery.scrollTop, 360);
+    assert.equal(byClass(p1Card, 'page-live-msg')[0].textContent, '正在 5 维复核：正在进行 5 维视觉复核…');
+    assert.equal(busyPillOf(p1Card).textContent, '复核中…');
+
+    gallery.updateProgress({ work_id: 'w-stage', job_id: 'job-b', page_key: 'p1', stage: 'repair', phase: 'repairing', message: '发现明确文字差异，正在自动定向修复…' });
+    assert.equal(removeChildCount, beforeRemoves);
+    assert.strictEqual(cardOf('p1'), p1Card);
+    assert.equal(byClass(p1Card, 'page-live-msg')[0].textContent, '正在自动修复：发现明确文字差异，正在自动定向修复…');
+    assert.equal(busyPillOf(p1Card).textContent, '修复中…');
+
+    gallery.updateProgress({ work_id: 'w-stage', job_id: 'job-b', page_key: 'p1', stage: 'text_read', phase: 'checking', message: '正在复核自动修复后的文字…' });
+    assert.equal(byClass(p1Card, 'page-live-msg')[0].textContent, '正在盲读核字：正在复核自动修复后的文字…');
+    assert.equal(busyPillOf(p1Card).textContent, '核字中…');
+
+    // 3. page_done releases p1 immediately without touching app1 card node
+    gallery.updateProgress({ work_id: 'w-stage', job_id: 'job-b', page_key: 'p1', stage: 'done', phase: 'page_done', message: '本页已完成' });
+    assert.equal(byClass(cardOf('p1'), 'page-live-bar').length, 0);
+    assert.equal(busyPillOf(cardOf('p1')), undefined);
+    assert.equal(btnOf(cardOf('p1'), '重画此页').disabled, false);
+    assert.strictEqual(cardOf('app1'), app1Card, 'other busy page card must stay untouched');
+    assert.equal(byClass(app1Card, 'page-live-bar').length, 1);
+
+    // 4. skipped_uncertain releases p3 immediately
+    gallery.updateProgress({ work_id: 'w-stage', job_id: 'job-b', page_key: 'p3', stage: 'image', phase: 'skipped_uncertain', warning: true, message: '存在未确认的绘图调用' });
+    assert.equal(byClass(cardOf('p3'), 'page-live-bar').length, 0);
+    assert.equal(btnOf(cardOf('p3'), '重画此页').disabled, false);
+
+    // 5. page_failed releases p2 immediately and lands persistent .page-error-box with tech detail
+    gallery.updateProgress({
+      work_id: 'w-stage', job_id: 'job-b', page_key: 'p2', stage: 'image', phase: 'page_failed', warning: true,
+      message: '页面 p2 绘制失败：助手本轮未调用绘图工具，没有生成图片。',
+      error_detail: '错误类型：image_unavailable',
+    });
+    assert.equal(byClass(cardOf('p2'), 'page-live-bar').length, 0);
+    assert.equal(btnOf(cardOf('p2'), '重画此页').disabled, false);
+    const p2ErrBefore = byClass(cardOf('p2'), 'page-error-box');
+    assert.equal(p2ErrBefore.length, 1);
+    assert.ok(p2ErrBefore[0].textContent.includes('未调用绘图工具'));
+    assert.ok(findElements(p2ErrBefore[0], 'pre')[0].textContent.includes('image_unavailable'));
+
+    // 6. Batch completes with status='completed' and page_errors -> p2 keeps error box, p1/app1 stay clean
+    gallery.onJobFinished({
+      work_id: 'w-stage',
+      job: { id: 'job-b', kind: 'draw', status: 'completed', snapshot: { page_keys: ['p1', 'p2', 'p3', 'app1'] } },
+      page_errors: { p2: { message: '页面 p2 绘制失败：助手本轮未调用绘图工具，没有生成图片。', detail: '错误类型：image_unavailable' } },
+    });
+    assert.equal(byClass(cardOf('app1'), 'page-live-bar').length, 0);
+    assert.equal(byClass(cardOf('p1'), 'page-error-box').length, 0);
+    assert.equal(byClass(cardOf('app1'), 'page-error-box').length, 0);
+    const p2ErrAfter = byClass(cardOf('p2'), 'page-error-box');
+    assert.equal(p2ErrAfter.length, 1, 'partial failure error box must survive completed batch job.finished');
+    assert.ok(p2ErrAfter[0].textContent.includes('未调用绘图工具'));
+    assert.ok(findElements(p2ErrAfter[0], 'pre')[0].textContent.includes('image_unavailable'));
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test('chat.js shrinks #activeJobBanner remaining pages on page_done/page_failed and unlocks finished page action buttons immediately', async () => {
+  await withChatHarness({}, async ({ chat, els, byClass }) => {
+    const mkAct = (pk) => ({
+      page_key: pk, candidate_id: `c-${pk}`, display_mark: pk, version_label: '版本 1',
+      recommended_mode: 'clean_redraw', positive_instruction: `优化 ${pk} 构图`,
+    });
+    const batchJob = {
+      id: 'job-batch', kind: 'draw', status: 'running',
+      snapshot: { page_keys: ['p1', 'p2', 'app1'], settings: { model: '', reasoning_effort: 'high' } },
+    };
+    const baseDetail = {
+      work: { id: 'w-rem', title: '剩余页测试', materials: '', composer_draft: '' },
+      messages: [
+        { id: 1, role: 'assistant', content: 'p1 方案', meta: { action: mkAct('p1') } },
+        { id: 2, role: 'assistant', content: 'app1 方案', meta: { action: mkAct('app1') } },
+      ],
+      active_jobs: [batchJob],
+      busy_pages: {
+        p1: { job_id: 'job-batch', kind: 'draw', status: 'running', stage: 'image', message: '' },
+        p2: { job_id: 'job-batch', kind: 'draw', status: 'running', stage: 'image', message: '' },
+        app1: { job_id: 'job-batch', kind: 'draw', status: 'running', stage: 'image', message: '' },
+      },
+      pending_interactions: [],
+    };
+    chat.render(baseDetail);
+
+    const proposals = byClass(els.messages, 'action-proposal');
+    assert.equal(proposals.length, 2);
+    const p1Btns = findElements(proposals[0], 'button');
+    const app1Btns = findElements(proposals[1], 'button');
+    assert.ok(p1Btns.every((b) => b.disabled), 'p1 action buttons start locked while busy');
+    assert.ok(app1Btns.every((b) => b.disabled), 'app1 action buttons start locked while busy');
+    assert.ok(els.activeJobBanner.textContent.includes('共 3 页并行（p1、p2、app1）· 详见各页卡片'));
+
+    // p1 completes -> banner shrinks to 2/3, p1 action buttons unlock immediately while app1 stays locked
+    chat.updateProgress({ job_id: 'job-batch', work_id: 'w-rem', page_key: 'p1', stage: 'done', phase: 'page_done', message: '本页已完成' });
+    assert.ok(els.activeJobBanner.textContent.includes('剩余 2/3 页（p2、app1）· 详见各页卡片'));
+    assert.ok(p1Btns.every((b) => !b.disabled), 'p1 action buttons must unlock right after page_done');
+    assert.ok(app1Btns.every((b) => b.disabled), 'app1 action buttons must remain locked');
+
+    // app1 reports stage message, then p2 fails -> banner switches to single remaining page with live message
+    chat.updateProgress({ job_id: 'job-batch', work_id: 'w-rem', page_key: 'app1', stage: 'text_read', phase: 'checking', message: '正在逐处盲读画面文字…' });
+    chat.updateProgress({ job_id: 'job-batch', work_id: 'w-rem', page_key: 'p2', stage: 'image', phase: 'page_failed', warning: true, message: '失败' });
+    assert.ok(els.activeJobBanner.textContent.includes('剩余 1/3 页（app1 · 正在逐处盲读画面文字…）'));
+    assert.ok(app1Btns.every((b) => b.disabled));
+
+    // Reload mid-batch with only app1 still in busy_pages -> banner & button locks match immediately
+    chat.render({
+      ...baseDetail,
+      busy_pages: { app1: { job_id: 'job-batch', kind: 'draw', status: 'running', stage: 'image', message: '慢速绘制 app1 中…' } },
+    });
+    const reloaded = byClass(els.messages, 'action-proposal');
+    assert.ok(els.activeJobBanner.textContent.includes('剩余 1/3 页（app1 · 慢速绘制 app1 中…）'));
+    assert.ok(findElements(reloaded[0], 'button').every((b) => !b.disabled));
+    assert.ok(findElements(reloaded[1], 'button').every((b) => b.disabled));
+  });
 });
