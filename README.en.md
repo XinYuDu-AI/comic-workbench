@@ -14,17 +14,18 @@ Designed for non-coders and personal creators: zero frontend build step, zero ex
 ## Key Features
 
 - **3-Step Native Creation Workflow**:
-  1. **Brainstorming**: Multi-turn topic discussion with real-time streaming Markdown rendering (headings, lists, blockquotes, fenced code, safe links) and automatic draft persistence.
-  2. **Editable Storyboard & Copy Approval**: Generate or edit each page's scene notes, speech bubbles, and on-screen text directly, or ask the assistant to rewrite a single page. Main pages (`1/N`) and summary appendix pages are numbered separately; the storyboard is the sole source of truth for text and pagination.
-  3. **Page-by-Page Native Drawing & Review**: Freezes a snapshot of the storyboard, project settings, and reference images before drawing each full page natively and streaming candidates live to the UI—no programmatic text overlay.
-- **Blind Text Verification & Tiered Diff UI**:
-  - Reads rendered text from each generated image **without showing the expected script**, then programmatically compares the transcription against the storyboard (Chinese text, code snippets, numbers, punctuation, and repetition counts).
-  - Separates major discrepancies (missing text, typos, extra text, speaker/status/order errors, illegible glyphs) from collapsible **minor hints** (visual-confirm punctuation/glyph notes and decorative UI symbols) to reduce review fatigue.
-  - Optional 5-dimension visual deep review and single-shot automatic targeted repair can be toggled in Settings.
+  1. **Brainstorming**: Auto-creates a topic when typing directly from the empty state, with multi-turn discussion, real-time streaming Markdown rendering (headings, lists, blockquotes, fenced code, safe links), and automatic draft persistence. Includes adaptive-width **model and reasoning-effort** quick selectors in the composer (two-way synced with Settings, clearly distinguishing idle immediate effect vs. frozen config for running jobs) and a **persistent live activity bar** (via `chat.progress` SSE) showing stage status and elapsed seconds during pre-first-token thinking, storyboard generation, and single-page rewrites.
+  2. **Editable Storyboard & Copy Approval**: Generate or edit each page's scene notes, speech bubbles, and on-screen text directly, or ask the assistant to rewrite a single page. Main pages (`1/N`) and summary appendix pages are numbered separately; the storyboard is the sole source of truth for text and pagination. Supports 3-tier configurable **title/subtitle header display rules** (Global → Project → Work, defaulting to main title on page 1 only + per-page subtitles, aligned with blind text verification), selective page checkboxes, and single-page direct draw.
+  3. **Page-by-Page Native Drawing & Review**: Freezes snapshots of the storyboard, settings, and reference images before drawing with **per-page independent concurrency and a shared concurrency pool** (default 3 pages in parallel, adjustable 1–4; sibling pages remain actionable while one page is busy, and excess tasks queue automatically). No programmatic text overlay—backed by 2D hand-drawn comic medium, physical commonsense, and natural anatomy guardrails. Each busy page card embeds a **dedicated live progress bar** (with a frozen model/effort pill and local Stop button) alongside a compact single-line summary banner at the top of the studio pane. Detailed review controls fold cleanly into a collapsible review drawer, and switching candidates preserves scroll anchors without jump.
+- **Blind Text Verification & Review-to-Fix Loop**:
+  - Reads rendered text from each generated image **without showing the expected script** (lightweight blind checks stay pinned to balanced `medium` reasoning effort for speed), then compares transcriptions deterministically under `contract: 2` (covering Chinese text, code snippets, numbers, punctuation, repetition counts, wrapped-line merging, panel-shift / `panel_mismatch` detection, and header title/subtitle region compatibility to eliminate contradictory missing+extra false positives).
+  - Separates major discrepancies (missing text, typos, panel mismatch, extra text, speaker/status/order errors, illegible glyphs) from collapsible **minor hints** (visual-confirm punctuation/glyph notes and decorative UI symbols) to reduce review fatigue.
+  - Beyond targeted checkbox revisions, supports **guided clean redraw** (draws fresh without carrying over a broken image, with optional **AI vision-refine** to polish spatial positioning instructions) and **image-attached chat diagnosis** (sends the candidate image to Discussion with cross-page history isolation and renders one-click action cards).
+  - Optional 5-dimension visual deep review and single-shot automatic targeted repair (scoped strictly to confirmed text discrepancies) can be toggled in Settings.
 - **Stage Command Guard & Lossless Failure Recovery**:
   - Enforces read-only sandboxes and stage capability policies; blocks unauthorized shell commands, file mutations, or programmatic typesetting attempts with plain-language explanations.
-  - If a revision fails, checked issues and custom revision notes remain preserved on the page card with a one-click retry action and collapsible technical details.
-- **Series & Project Management**: Shared character/palette/typography defaults across a series, project- and work-scoped reference images (`appearance`, `style`, `composition`, plus adopting an existing drawn page as a reference), and a unified trash bin with restore support.
+  - If a targeted revision or guided redraw fails, checked issues and custom notes remain preserved on the page card with one-click retry and collapsible technical details.
+- **Series & Project Management**: Shared character/palette/typography defaults and project-level default header display rules across a series, project- and work-scoped reference images (`appearance`, `style`, `composition`, plus adopting an existing drawn page as a reference or using the gentle **one-click character reference quick-add** guide after the first adoption when no references exist), and a unified trash bin with restore support.
 - **Mix-and-Match Publication Copy & Fingerprinted ZIP Export**: Generate and freely mix multiple candidates for titles, body copy, and hashtags; export a content-fingerprinted ZIP containing adopted pages, storyboard manuscript, publication copy, and verification records.
 - **Local Security & Extensibility**: Bound strictly to `127.0.0.1` loopback with per-session Bearer tokens, Host/Origin checks, strict CSP, and zero `innerHTML` DOM construction. Includes a thin `ExecutionBackend` protocol for future backend adapters.
 
@@ -98,8 +99,8 @@ flowchart TD
     UI["Zero-Build Browser ES Modules (9 modules incl. markdown.js)"] <-->|Bearer REST + SSE| SRV
     SRV --> APP["app.py · WorkbenchApp"]
     APP --> LIB["library.py · Projects / Works / Refs / Trash / Settings"]
-    APP --> CHAT["chat.py · Streaming Chat / Storyboard / Publication"]
-    APP --> PIPE["pipeline.py · Native Draw / Blind Check / Revise"]
+    APP --> CHAT["chat.py · Streaming Chat / Image Diagnosis / Storyboard / Progress / Copy"]
+    APP --> PIPE["pipeline.py · Concurrent Draw / Blind Check / Revise / Redraw"]
     APP --> EXP["export.py · Fingerprinted ZIP Export"]
     PIPE --> TC["text_check.py · Blind-Read Diff & 5D Review"]
     CHAT --> PR["prompts.py · Prompts & Contracts"]

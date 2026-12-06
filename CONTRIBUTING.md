@@ -48,7 +48,7 @@ zsh -n assets/launch.command
    - 前端模块位于 `assets/js/`（9 个 ES Modules：`api.js`、`markdown.js`、`sidebar.js`、`chat.js`、`storyboard.js`、`gallery.js`、`publication.js`、`settings.js`、`app.js`），保持 `app.js` 作为顶层协调器、`api.js` 和 `markdown.js` 作为底层基础模块的单向依赖。
 2. **零构建前端与严格 CSP**：
    - 前端必须是原生 ES Modules，不引入打包器、第三方框架或外部 CDN。
-   - 严禁使用 `innerHTML`、`outerHTML`、`insertAdjacentHTML`、`document.write`、`eval`、`new Function`、内联 `<script>`/`<style>` 或 `setAttribute('style', ...)`。所有 DOM 节点统一通过 `document.createElement` / `assets/js/api.js` 提供的 `el()` 安全构建。
+   - 严禁使用 `innerHTML`、`outerHTML`、`insertAdjacentHTML`、`document.write`、`eval`、`new Function`、内联 `<script>`/`<style>`、HTML `style=` 属性或 `setAttribute('style', ...)`；常规样式应通过 `assets/style.css` 类名或 `data-*` 属性控制，所有 DOM 节点统一通过 `document.createElement` / `assets/js/api.js` 提供的 `el()` 安全构建。
 3. **Python 3.10+ 兼容**：
    - 避免仅在 3.11+ / 3.12+ 可用的标准库或语法特性（如 `datetime.UTC` 请使用 `datetime.timezone.utc`，`type` 语句请使用常规类型注解）。
    - `requirements.txt` 保持最小依赖（目前仅 `Pillow>=10.0`）。
