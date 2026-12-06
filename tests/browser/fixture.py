@@ -6,6 +6,7 @@ import json
 import secrets
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -117,6 +118,9 @@ class FixtureBackend(ExecutionBackend):
             self.requests.append(request)
         op = request.operation
         if op == "discussion":
+            if "慢速思考进度测试" in request.prompt:
+                on_event({"type": "progress", "phase": "thinking", "message": "正在梳理知识脉络与案例…"})
+                time.sleep(0.8)
             if request.images:
                 act = json.dumps({
                     "recommended_mode": "rewrite_and_redraw",
@@ -137,6 +141,9 @@ class FixtureBackend(ExecutionBackend):
                 capabilities={"text"},
             )
         if op == "storyboard":
+            if "慢速分镜进度测试" in request.prompt:
+                on_event({"type": "progress", "phase": "thinking", "message": "正在规划分镜格数与对白…"})
+                time.sleep(0.8)
             props = (request.output_schema or {}).get("properties") or {}
             if "summary" in props and "page" in props:
                 rewritten = make_fixture_spec()["pages"][0]
@@ -157,7 +164,8 @@ class FixtureBackend(ExecutionBackend):
                 )
                 if should_block:
                     self._revise_blocked_once = True
-                is_slow = "慢速并发测试" in request.prompt
+                is_long_slow = "长时并发取消测试" in request.prompt
+                is_slow = is_long_slow or ("慢速并发测试" in request.prompt)
                 overlap_slow = (not is_slow) and (self._slow_active > 0)
                 if is_slow:
                     self._slow_active += 1
@@ -171,7 +179,8 @@ class FixtureBackend(ExecutionBackend):
                     )
                 if is_slow or overlap_slow:
                     on_event({"type": "progress", "phase": "drawing", "message": "慢速并发绘制中…"})
-                    if cancel_ev.wait(timeout=1.8 if is_slow else 0.9):
+                    wait_sec = 4.5 if is_long_slow else (1.8 if is_slow else 0.9)
+                    if cancel_ev.wait(timeout=wait_sec):
                         raise InterruptedError()
                 with self._lock:
                     self._img_seq += 1

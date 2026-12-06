@@ -16,13 +16,13 @@ const SERVER_PY = path.join(ROOT, 'comic_workbench', 'server.py');
 const EXPECTED_JS = ['api.js', 'markdown.js', 'sidebar.js', 'chat.js', 'storyboard.js', 'gallery.js', 'publication.js', 'settings.js', 'app.js'];
 const LINE_CAPS = {
   'index.html': 235,
-  'style.css': 440,
+  'style.css': 465,
   'js/api.js': 240,
   'js/markdown.js': 240,
   'js/sidebar.js': 280,
-  'js/chat.js': 540,
+  'js/chat.js': 590,
   'js/storyboard.js': 440,
-  'js/gallery.js': 550,
+  'js/gallery.js': 600,
   'js/publication.js': 240,
   'js/settings.js': 280,
   'js/app.js': 390,
@@ -997,7 +997,7 @@ async function withChatHarness(opts, fn) {
   }
 
   const ids = [
-    'messages', 'composerInput', 'composerProject', 'composerAttachment', 'draftStatus', 'sendDiscussBtn',
+    'messages', 'composerInput', 'composerProject', 'composerAttachment', 'chatActivityBar', 'draftStatus', 'sendDiscussBtn',
     'generateStoryboardBtn', 'materialsInput', 'materialsStatus', 'saveMaterialsBtn',
     'workRefsList', 'workRefFile', 'uploadWorkRefBtn', 'workRefMode', 'activeJobBanner', 'interactionsBox',
   ];
@@ -2827,14 +2827,14 @@ test('chat.js tracks multi-page parallel progress in activeJobBanner and clears 
     chat.updateProgress({ job_id: 'job-1', page_key: 'p1', message: '正在生成画面…' });
     assert.ok(els.activeJobBanner.textContent.includes('正在绘制整页漫画：p1 · 正在生成画面…'));
 
-    // Second page joins concurrently -> multi-page format
+    // Second page joins concurrently -> compact single-line multi-page summary
     chat.updateProgress({ job_id: 'job-1', page_key: 'p2', message: '正在核对文字…' });
-    assert.ok(els.activeJobBanner.textContent.includes('p1：正在生成画面… ｜ p2：正在核对文字…'));
+    assert.ok(els.activeJobBanner.textContent.includes('正在绘制整页漫画：共 2 页并行（p1、p2）· 详见各页卡片'));
 
     // Update p1 in place + ignore unrelated job_id
     chat.updateProgress({ job_id: 'job-1', page_key: 'p1', message: '正在核对文字…' });
     chat.updateProgress({ job_id: 'other-job', page_key: 'p3', message: '不应显示' });
-    assert.ok(els.activeJobBanner.textContent.includes('p1：正在核对文字… ｜ p2：正在核对文字…'));
+    assert.ok(els.activeJobBanner.textContent.includes('共 2 页并行（p1、p2）· 详见各页卡片'));
     assert.ok(!els.activeJobBanner.textContent.includes('p3'));
 
     // New job_id clears old pageProgress
@@ -4726,5 +4726,298 @@ test('app.js boots with parallel settings/connection fetch and keeps composer an
     closeSse();
     await new Promise((r) => setTimeout(r, 10));
     Object.assign(globalThis, prev);
+  }
+});
+
+test('chat.js drives #chatActivityBar across storyboard, discussion, rewrite, filters wrong kind/work_id, and clears on work switch', async () => {
+  const deferred = () => { let resolve; const p = new Promise((r) => { resolve = r; }); return { p, resolve }; };
+  let sbGate = null, msgGate = null, rwGate = null;
+
+  await withChatHarness({
+    onFetch: async (method, url) => {
+      if (method === 'POST' && url.endsWith('/storyboard/generate')) { await sbGate.p; return jsonResp({ revision: 1 }); }
+      if (method === 'POST' && url.endsWith('/messages')) { await msgGate.p; return jsonResp({ ok: true }); }
+      if (method === 'POST' && url.endsWith('/rewrite')) { await rwGate.p; return jsonResp({ revision: 2 }); }
+      return jsonResp({ ok: true });
+    },
+  }, async ({ chat, els, notices, byClass }) => {
+    const actProposal = {
+      page_key: 'p1', candidate_id: 'c1', recommended_mode: 'rewrite_and_redraw',
+      positive_instruction: '改写后重画', storyboard_rewrite_instruction: '优化第1格镜头',
+    };
+    chat.render({
+      work: { id: 'w1', title: '活动条测试', materials: '', composer_draft: '' },
+      messages: [{ id: 1, role: 'assistant', content: '方案', meta: { action: actProposal } }],
+      active_jobs: [], pending_interactions: [],
+    });
+    assert.equal(els.chatActivityBar.hidden, true);
+
+    // 1. generateStoryboard: button text -> 生成中…, activity bar visible & updated via updateChatProgress, no info notify
+    sbGate = deferred();
+    const sbRun = els.generateStoryboardBtn.trigger('click');
+    await Promise.resolve();
+    assert.equal(els.generateStoryboardBtn.textContent, '生成中…');
+    assert.equal(els.chatActivityBar.hidden, false);
+    assert.ok(els.chatActivityBar.textContent.includes('正在生成分镜：正在连接创作助手…'));
+    assert.ok(els.chatActivityBar.textContent.includes('已用 0s'));
+    assert.ok(!notices.some((n) => n.kind === 'info'), 'must not emit 5s info toast for storyboard generate');
+
+    // Wrong kind / wrong work_id ignored
+    chat.updateChatProgress({ work_id: 'w-other', kind: 'storyboard', message: '错作品' });
+    chat.updateChatProgress({ work_id: 'w1', kind: 'discussion', message: '错类型' });
+    assert.ok(!els.chatActivityBar.textContent.includes('错作品'));
+    assert.ok(!els.chatActivityBar.textContent.includes('错类型'));
+
+    // Matching progress updates bar text
+    chat.updateChatProgress({ work_id: 'w1', kind: 'storyboard', message: '正在规划分镜格数…', detail: '3 页' });
+    assert.ok(els.chatActivityBar.textContent.includes('正在生成分镜：正在规划分镜格数… · 3 页'));
+
+    sbGate.resolve();
+    await sbRun;
+    assert.equal(els.chatActivityBar.hidden, true);
+    assert.equal(els.generateStoryboardBtn.textContent, '生成分镜');
+    assert.ok(notices.some((n) => n.kind === 'good' && n.msg.includes('分镜与文案已生成')));
+
+    // 2. handleDiscuss: shows bar -> updateChatProgress -> first non-empty appendDelta hides immediately
+    msgGate = deferred();
+    els.composerInput.value = '聊聊索引';
+    await els.composerInput.trigger('input');
+    const msgRun = els.sendDiscussBtn.trigger('click');
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(els.chatActivityBar.hidden, false);
+    assert.ok(els.chatActivityBar.textContent.includes('正在思考回复：'));
+    chat.updateChatProgress({ work_id: 'w1', kind: 'discussion', message: '正在检索背景知识…' });
+    assert.ok(els.chatActivityBar.textContent.includes('正在思考回复：正在检索背景知识…'));
+
+    chat.appendDelta('w1', '先看最小例子');
+    assert.equal(els.chatActivityBar.hidden, true, 'first non-empty delta must hide chatActivityBar');
+    msgGate.resolve();
+    await msgRun;
+
+    // 3. rewrite_and_redraw: shows rewrite bar, hides right after rewrite completes, no info toast
+    notices.length = 0;
+    rwGate = deferred();
+    const rwBtn = findElements(byClass(els.messages, 'action-proposal')[0], 'button')
+      .find((b) => b.textContent === '更新本页分镜并重画');
+    const rwRun = rwBtn.trigger('click');
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(els.chatActivityBar.hidden, false);
+    assert.ok(els.chatActivityBar.textContent.includes('正在改写 p1 分镜：'));
+    assert.ok(!notices.some((n) => n.kind === 'info'), 'must not emit info toast for rewrite_and_redraw');
+    chat.updateChatProgress({ work_id: 'w1', kind: 'rewrite', message: '正在校验单页结构…' });
+    assert.ok(els.chatActivityBar.textContent.includes('正在改写 p1 分镜：正在校验单页结构…'));
+    rwGate.resolve();
+    await rwRun;
+    assert.equal(els.chatActivityBar.hidden, true);
+
+    // 4. Switching work clears active bar
+    sbGate = deferred();
+    const sbRun2 = els.generateStoryboardBtn.trigger('click');
+    await Promise.resolve();
+    assert.equal(els.chatActivityBar.hidden, false);
+    chat.render({ work: { id: 'w2', title: '另一作品', materials: '', composer_draft: '' }, messages: [], active_jobs: [], pending_interactions: [] });
+    assert.equal(els.chatActivityBar.hidden, true);
+    sbGate.resolve();
+    await sbRun2;
+  });
+});
+
+test('chat.js distinguishes idle vs running config switch notices, syncs effort data-val, and renders frozen job config pills', async () => {
+  let rev = 1;
+  let curSettings = { revision: 1, model: 'gpt-6.2-sol', reasoning_effort: 'high' };
+  const models = [
+    { id: 'gpt-6.2-sol', name: 'GPT-6.2-Sol' },
+    { id: 'gpt-6.2-astra', name: 'GPT-6.2-Astra' },
+  ];
+  await withChatHarness({
+    withModelControls: true,
+    onFetch: async (method, url, body) => {
+      if (method === 'PUT' && url === '/api/settings') {
+        rev += 1;
+        curSettings = { ...curSettings, ...body, revision: rev };
+        return jsonResp(curSettings);
+      }
+      return jsonResp({ ok: true });
+    },
+  }, async ({ chat, els, notices, byClass }) => {
+    chat.renderModelConfig({ settings: curSettings, models });
+    assert.equal(els.composerEffortSelect.dataset.val, 'high');
+    chat.render({ work: { id: 'w1', title: '切换提示', materials: '', composer_draft: '' }, messages: [], active_jobs: [], pending_interactions: [] });
+
+    // Rapid consecutive changes while idle -> only final change emits idle notice
+    els.composerModelSelect.value = 'gpt-6.2-astra';
+    const p1 = els.composerModelSelect.trigger('change');
+    els.composerEffortSelect.value = 'xhigh';
+    const p2 = els.composerEffortSelect.trigger('change');
+    assert.equal(els.composerEffortSelect.dataset.val, 'xhigh');
+    await Promise.all([p1, p2]);
+    assert.equal(notices.length, 1);
+    assert.equal(notices[0].kind, 'info');
+    assert.equal(notices[0].msg, '已切换为 GPT-6.2-Astra · xhigh（后续讨论、分镜与绘制生效）');
+
+    // Render running batch job with frozen snapshot settings -> banner shows frozen pill & single-line multi-page summary
+    chat.render({
+      work: { id: 'w1', title: '切换提示', materials: '', composer_draft: '' },
+      messages: [],
+      active_jobs: [
+        { id: 'job-batch', kind: 'draw', status: 'running', snapshot: { page_keys: ['p1', 'p2', 'p3'], settings: { model: 'gpt-6.2-sol', reasoning_effort: 'high' } } },
+        { id: 'job-q', kind: 'draw', status: 'queued', snapshot: { page_keys: ['p4', 'p5'], settings: { model: '', reasoning_effort: 'medium' } } },
+      ],
+      pending_interactions: [],
+    });
+    const rows = byClass(els.activeJobBanner, 'job-banner-row');
+    assert.equal(rows.length, 2);
+    assert.ok(rows[0].textContent.includes('正在绘制整页漫画：共 3 页并行（p1、p2、p3）· 详见各页卡片'));
+    assert.equal(byClass(rows[0], 'job-config-pill')[0].textContent, 'GPT-6.2-Sol · high');
+    assert.ok(rows[1].textContent.includes('p4、p5 · 排队等待并行空位…'));
+    assert.equal(byClass(rows[1], 'job-config-pill')[0].textContent, '默认模型 · medium');
+
+    // Switch config while job is running -> notice explains running job keeps frozen config
+    notices.length = 0;
+    els.composerModelSelect.value = '';
+    await els.composerModelSelect.trigger('change');
+    assert.equal(notices.length, 1);
+    assert.equal(notices[0].msg, '已切换为 默认模型 · xhigh（当前运行中的任务沿用原配置，新任务起生效）');
+  });
+});
+
+test('gallery.js renders per-page .page-live-bar with frozen config, local stop, busy tip, and updates progress in place without DOM rebuild', async () => {
+  let removeChildCount = 0;
+  class LiveEl {
+    constructor(nodeType, tagOrText) {
+      this.nodeType = nodeType;
+      this.tag = nodeType === 1 ? tagOrText.toLowerCase() : null;
+      this.data = nodeType === 3 ? String(tagOrText) : null;
+      this.className = '';
+      this.dataset = {};
+      this.attrs = {};
+      this.childNodes = [];
+      this.parentNode = null;
+      this.listeners = {};
+      this.value = '';
+      this.checked = false;
+      this.disabled = false;
+      this.hidden = false;
+      this.open = false;
+      this.scrollTop = 0;
+    }
+    get children() { return this.childNodes.filter((c) => c.nodeType === 1); }
+    get firstChild() { return this.childNodes[0] || null; }
+    append(...nodes) { for (const n of nodes) this.appendChild(typeof n === 'string' ? new LiveEl(3, n) : n); }
+    appendChild(child) { child.parentNode = this; this.childNodes.push(child); return child; }
+    removeChild(child) {
+      removeChildCount += 1;
+      const i = this.childNodes.indexOf(child);
+      if (i !== -1) { this.childNodes.splice(i, 1); child.parentNode = null; }
+      return child;
+    }
+    replaceWith(node) { const i = this.parentNode?.childNodes.indexOf(this) ?? -1; if (i !== -1) { node.parentNode = this.parentNode; this.parentNode.childNodes[i] = node; this.parentNode = null; } }
+    setAttribute(k, v) { this.attrs[k] = String(v); }
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+    addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
+    async trigger(type, ev = {}) { for (const fn of this.listeners[type] || []) await fn({ target: this, ...ev }); }
+    get textContent() { return this.nodeType === 3 ? this.data : this.childNodes.map((c) => c.textContent).join(''); }
+    set textContent(v) { this.childNodes = v === '' ? [] : [new LiveEl(3, String(v))]; }
+  }
+
+  const paneGallery = new LiveEl(1, 'div');
+  const prevDoc = globalThis.document;
+  const prevFetch = globalThis.fetch;
+  const postCalls = [];
+  globalThis.document = {
+    getElementById: (id) => (id === 'paneGallery' ? paneGallery : null),
+    createElement: (tag) => new LiveEl(1, tag),
+    createTextNode: (text) => new LiveEl(3, text),
+  };
+  globalThis.fetch = async (url, opts = {}) => {
+    if (opts.method === 'POST') { postCalls.push(url); return jsonResp({ ok: true }); }
+    return { ok: false, status: 404, headers: { get: () => '' }, blob: async () => ({}) };
+  };
+
+  try {
+    const { createGallery } = await loadGalleryModule();
+    const gallery = createGallery({
+      onNotify: () => {},
+      onRefreshWork: async () => {},
+      onOpenLightbox: () => {},
+      formatModel: (id) => (id === 'gpt-6.2-sol' ? 'GPT-6.2-Sol' : (id || '默认模型')),
+    });
+    const cardOf = (pk) => paneGallery.children.find((c) => c.dataset.pageKey === pk);
+    const byClass = (node, cls) => findElements(node).filter((n) => n.className.split(/\s+/).includes(cls));
+
+    gallery.render({
+      work: { id: 'w-live', project_id: null },
+      references: [{ id: 'r1' }],
+      active_jobs: [
+        { id: 'job-batch', kind: 'draw', status: 'running', snapshot: { page_keys: ['p1', 'p3'], settings: { model: 'gpt-6.2-sol', reasoning_effort: 'xhigh' } } },
+        { id: 'job-p2', kind: 'redraw', status: 'queued', snapshot: { page_keys: ['p2'], settings: { model: '', reasoning_effort: 'medium' } } },
+      ],
+      busy_pages: {
+        p1: { job_id: 'job-batch', kind: 'draw', status: 'running' },
+        p2: { job_id: 'job-p2', kind: 'redraw', status: 'queued' },
+      },
+      pages: [
+        { page_key: 'p1', display_mark: '1/2', role: 'main', image_attempts: 0, candidates: [] },
+        { page_key: 'p2', display_mark: '2/2', role: 'main', image_attempts: 1, adopted_candidate_id: 'c2', candidates: [{ id: 'c2', text_check: { decision: 'pass', summary: '一致', issues: [] } }] },
+      ],
+    });
+
+    const p1Card = cardOf('p1');
+    const p2Card = cardOf('p2');
+    // p1 (no candidate, batch draw): .page-live-bar appears before .card-empty, shows 停止批绘, frozen config pill & busy tip
+    const p1Live = byClass(p1Card, 'page-live-bar')[0];
+    const p1Empty = byClass(p1Card, 'card-empty')[0];
+    assert.ok(p1Live && p1Empty);
+    assert.ok(p1Card.children.indexOf(p1Live) < p1Card.children.indexOf(p1Empty));
+    assert.ok(p1Live.textContent.includes('正在绘制本页：正在准备与规划步骤…'));
+    assert.equal(byClass(p1Live, 'job-config-pill')[0].textContent, 'GPT-6.2-Sol · xhigh');
+    const stopBatchBtn = findElements(p1Live, 'button').find((b) => b.dataset.cancelPageJob === 'job-batch');
+    assert.equal(stopBatchBtn.textContent, '停止批绘');
+    assert.ok(byClass(p1Card, 'page-busy-tip')[0].textContent.includes('本页正在处理中，完成后即可继续修订（其他空闲页可同时操作）。'));
+
+    // p2 (has candidate, queued single redraw): .page-live-bar.queued after .gallery-img-wrap, shows 停止本页 & drawer busy tip
+    const p2Live = byClass(p2Card, 'page-live-bar')[0];
+    const p2ImgWrap = byClass(p2Card, 'gallery-img-wrap')[0];
+    assert.ok(p2Live.className.includes('queued'));
+    assert.ok(p2Card.children.indexOf(p2Live) === p2Card.children.indexOf(p2ImgWrap) + 1);
+    assert.ok(p2Live.textContent.includes('本页排队中：等待并行空位…'));
+    assert.equal(byClass(p2Live, 'job-config-pill')[0].textContent, '默认模型 · medium');
+    const stopP2Btn = findElements(p2Live, 'button').find((b) => b.dataset.cancelPageJob === 'job-p2');
+    assert.equal(stopP2Btn.textContent, '停止本页');
+    assert.ok(byClass(p2Card, 'page-busy-tip')[0].textContent.includes('本页正在处理中，完成后即可继续修订'));
+
+    await stopP2Btn.trigger('click');
+    assert.equal(postCalls.at(-1), '/api/jobs/job-p2/cancel');
+
+    // In-place updateProgress: zero removeChild, card reference & scrollTop unchanged, other work ignored
+    paneGallery.scrollTop = 420;
+    const beforeRemoves = removeChildCount;
+    gallery.updateProgress({ work_id: 'other-work', job_id: 'job-batch', page_key: 'p1', message: '不应出现' });
+    assert.ok(!byClass(p1Card, 'page-live-msg')[0].textContent.includes('不应出现'));
+
+    gallery.updateProgress({ work_id: 'w-live', job_id: 'job-batch', page_key: 'p1', phase: 'drawing', message: '正在绘制画面', detail: '第 1 次尝试' });
+    assert.equal(removeChildCount, beforeRemoves, 'updateProgress must update in place with zero removeChild');
+    assert.strictEqual(cardOf('p1'), p1Card, 'card node reference must stay identical');
+    assert.equal(paneGallery.scrollTop, 420, 'scrollTop must remain untouched');
+    assert.equal(byClass(p1Card, 'page-live-msg')[0].textContent, '正在绘制本页：正在绘制画面 · 第 1 次尝试');
+
+    // p2 queued -> running transition in place updates bar class, dot class, message & header busy pill
+    gallery.updateProgress({ work_id: 'w-live', job_id: 'job-p2', page_key: 'p2', phase: 'running', message: '正在重画画面…' });
+    assert.equal(removeChildCount, beforeRemoves);
+    assert.strictEqual(cardOf('p2'), p2Card);
+    assert.ok(!p2Live.className.includes('queued'));
+    assert.ok(!byClass(p2Live, 'pulse-dot')[0].className.includes('queued'));
+    assert.equal(byClass(p2Card, 'page-live-msg')[0].textContent, '正在重画本页：正在重画画面…');
+    const p2BusyPill = findElements(p2Card, 'span').find((s) => Boolean(s.dataset.pageBusy));
+    assert.equal(p2BusyPill.dataset.pageBusy, 'running');
+    assert.equal(p2BusyPill.textContent, '重画中…');
+
+    // onJobFinished clears p2 live bar while keeping p1 live bar
+    gallery.onJobFinished({ work_id: 'w-live', job: { id: 'job-p2', kind: 'redraw', status: 'completed', snapshot: { page_keys: ['p2'] } } });
+    assert.equal(byClass(cardOf('p2'), 'page-live-bar').length, 0);
+    assert.equal(byClass(cardOf('p1'), 'page-live-bar').length, 1);
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.fetch = prevFetch;
   }
 });

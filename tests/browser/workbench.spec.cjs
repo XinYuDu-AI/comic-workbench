@@ -1051,11 +1051,11 @@ test('desktop per-page independent concurrency unlocks sibling pages and shows m
     const app1RedrawBtn = app1Card.getByRole('button', { name: '重画此页', exact: true });
     await expect(app1RedrawBtn).toBeEnabled();
 
-    // Immediately trigger app1 redraw concurrently -> left banner shows 2 rows with 2 independent stop buttons
+    // Immediately trigger app1 redraw concurrently -> studio-pane banner shows 2 rows with 2 independent stop buttons
     await app1RedrawBtn.click();
-    const bannerRows = page.locator('#activeJobBanner .job-banner-row');
+    const bannerRows = page.locator('.studio-pane #activeJobBanner .job-banner-row');
     await expect(bannerRows).toHaveCount(2);
-    await expect(page.locator('#activeJobBanner button[data-cancel-job]')).toHaveCount(2);
+    await expect(page.locator('.studio-pane #activeJobBanner button[data-cancel-job]')).toHaveCount(2);
 
     // Both pages finish cleanly and each produces 版本 2
     await expect(p1Card.getByRole('button', { name: '版本 2', exact: true })).toBeVisible({ timeout: 20000 });
@@ -1298,6 +1298,167 @@ test('desktop gallery ref-guide banner appears after first adopt, supports one-c
       await page.request.delete(`${session.base}/api/works/${encodeURIComponent(id)}`, { headers });
       await page.request.post(`${session.base}/api/trash/empty`, { headers, data: { kind: 'work', id } });
     }
+  }
+});
+
+test('desktop studio-pane job banner placement, adaptive effort select width, and persistent chatActivityBar for discussion and storyboard', async ({ page }) => {
+  test.skip(!writable, 'Only mutate isolated fixture library');
+  const origSettings = await apiGet(page.request, '/api/settings');
+  const createdRes = await page.request.post(`${session.base}/api/works`, { headers, data: { title: '活动进度条回归', project_id: null } });
+  expect(createdRes.ok()).toBeTruthy();
+  const workId = (await createdRes.json()).id;
+
+  try {
+    const errors = await openWorkbench(page);
+    await expect(page.locator('.studio-pane #activeJobBanner')).toHaveCount(1);
+    await expect(page.locator('.chat-pane #activeJobBanner')).toHaveCount(0);
+
+    // Adaptive effort select: xhigh bounding width is noticeably narrower than high (recommended)
+    const effortSel = page.locator('#composerEffortSelect');
+    if (await effortSel.inputValue() !== 'high') {
+      await Promise.all([
+        page.waitForResponse((r) => r.url().endsWith('/api/settings') && r.request().method() === 'PUT' && r.ok()),
+        effortSel.selectOption('high'),
+      ]);
+    }
+    const highBox = await effortSel.boundingBox();
+    await Promise.all([
+      page.waitForResponse((r) => r.url().endsWith('/api/settings') && r.request().method() === 'PUT' && r.ok()),
+      effortSel.selectOption('xhigh'),
+    ]);
+    await expect(page.locator('#notice')).toContainText('后续讨论、分镜与绘制生效');
+    const xhighBox = await effortSel.boundingBox();
+    expect(highBox && xhighBox).toBeTruthy();
+    expect(xhighBox.width).toBeLessThan(highBox.width - 20);
+    await Promise.all([
+      page.waitForResponse((r) => r.url().endsWith('/api/settings') && r.request().method() === 'PUT' && r.ok()),
+      effortSel.selectOption('high'),
+    ]);
+
+    await page.locator(`#libraryNav button[data-work-id="${workId}"]`).click();
+    await expect(page.locator('#workTitle')).toHaveText('活动进度条回归');
+    const activityBar = page.locator('#chatActivityBar');
+    await expect(activityBar).toBeHidden();
+
+    // Discussion activity bar displays backend chat.progress & elapsed seconds, then hides once streamed
+    await page.locator('#composerInput').fill('慢速思考进度测试：请聊聊索引目录');
+    await page.locator('#sendDiscussBtn').click();
+    await expect(activityBar).toBeVisible({ timeout: 10000 });
+    await expect(activityBar).toContainText('正在思考回复：正在梳理知识脉络与案例…');
+    await expect(activityBar).toContainText('已用');
+    await expect(page.locator('#messages .message.assistant .body.md-body')).toContainText('图书馆目录柜', { timeout: 15000 });
+    await expect(activityBar).toBeHidden();
+
+    // Storyboard activity bar displays backend chat.progress & button switches to 生成中…, then hides and restores
+    const sbBtn = page.locator('#generateStoryboardBtn');
+    await page.locator('#composerInput').fill('慢速分镜进度测试：整理两页知识漫画');
+    await sbBtn.click();
+    await expect(sbBtn).toHaveText('生成中…');
+    await expect(activityBar).toBeVisible({ timeout: 10000 });
+    await expect(activityBar).toContainText('正在生成分镜：正在规划分镜格数与对白…');
+    await expect(activityBar).toContainText('已用');
+    await expect(page.getByRole('tab', { name: '分镜与文案' })).toHaveAttribute('aria-selected', 'true', { timeout: 15000 });
+    await expect(activityBar).toBeHidden();
+    await expect(sbBtn).toHaveText('生成分镜');
+    expect(errors).toEqual([]);
+  } finally {
+    await page.request.delete(`${session.base}/api/works/${encodeURIComponent(workId)}`, { headers });
+    await page.request.post(`${session.base}/api/trash/empty`, { headers, data: { kind: 'work', id: workId } });
+    const cur = await apiGet(page.request, '/api/settings');
+    await page.request.put(`${session.base}/api/settings`, {
+      headers,
+      data: { revision: cur.revision, model: origSettings.model, reasoning_effort: origSettings.reasoning_effort },
+    });
+  }
+});
+
+test('desktop per-page live progress bar, frozen config pill, running config switch notice, and card-level independent stop', async ({ page }) => {
+  test.skip(!writable, 'Only mutate isolated fixture library');
+  const origSettings = await apiGet(page.request, '/api/settings');
+  const createdRes = await page.request.post(`${session.base}/api/works`, { headers, data: { title: '每页进度条与局部停止回归', project_id: null } });
+  expect(createdRes.ok()).toBeTruthy();
+  const workId = (await createdRes.json()).id;
+
+  const waitWorkIdle = async (predicate) => {
+    let detail = null;
+    await expect.poll(async () => {
+      detail = await apiGet(page.request, `/api/works/${encodeURIComponent(workId)}`);
+      return !detail.active_job && !(detail.active_jobs || []).length && predicate(detail);
+    }, { timeout: 20000 }).toBeTruthy();
+    return detail;
+  };
+
+  try {
+    const spec = {
+      title: '每页进度条与局部停止回归',
+      subtitle: '专属进度条与冻结配置胶囊',
+      footer: '知识漫画工坊',
+      core_question: '忙碌页卡片如何独立展示进度与停止？',
+      art_direction: '暖白纸面手绘线稿',
+      characters: [{ name: '馆长', appearance: '蓝色围巾的图书管理员' }],
+      pages: [
+        {
+          page_key: 'p1', role: 'main', subtitle: '', page_label: '', purpose: '目录卡片对比',
+          panels: [{ scene: '馆长展示索引目录柜', shot_focus: '中景', dialogue: [{ speaker: '馆长', text: '目录卡片帮你快速定位书架' }], interface_label: '索引目录柜', screen_text: 'SELECT * FROM catalog', diagram: {} }],
+        },
+        {
+          page_key: 'app1', role: 'appendix', subtitle: '一页总结', page_label: '总结附页', purpose: '回顾核心要点',
+          panels: [{ scene: '馆长在白板前总结两步查书流程', shot_focus: '全景', dialogue: [{ speaker: '馆长', text: '先查索引再取书' }], interface_label: '要点回顾', screen_text: 'O(log N)', diagram: {} }],
+        },
+      ],
+    };
+    expect((await page.request.put(`${session.base}/api/works/${encodeURIComponent(workId)}/storyboard`, { headers, data: { spec } })).ok()).toBeTruthy();
+    expect((await page.request.post(`${session.base}/api/works/${encodeURIComponent(workId)}/draw`, { headers, data: { request_id: `livebar-init-${workId}` } })).ok()).toBeTruthy();
+    await waitWorkIdle((d) => d.pages.length === 2 && d.pages.every((p) => p.candidates.length === 1));
+
+    const errors = await openWorkbench(page);
+    await page.locator(`#libraryNav button[data-work-id="${workId}"]`).click();
+    await expect(page.locator('#workTitle')).toHaveText('每页进度条与局部停止回归');
+    await page.getByRole('tab', { name: '画稿与审阅' }).click();
+
+    const p1Card = page.locator('#paneGallery article[data-page-key="p1"]');
+    const app1Card = page.locator('#paneGallery article[data-page-key="app1"]');
+    await p1Card.locator('details.review-drawer > summary').click();
+    await p1Card.getByLabel('p1 补充修订说明').fill('长时并发取消测试：验证每页专属进度条');
+    await p1Card.getByRole('button', { name: '带说明重画此页', exact: true }).click();
+
+    const p1Live = p1Card.locator('.page-live-bar');
+    await expect(p1Live).toBeVisible({ timeout: 10000 });
+    await expect(p1Live).toContainText('慢速并发绘制中…');
+    const p1CfgPill = p1Live.locator('.job-config-pill');
+    await expect(p1CfgPill).toBeVisible();
+    const frozenCfg = await p1CfgPill.textContent();
+    await expect(p1Live.getByRole('button', { name: '停止本页', exact: true })).toBeVisible();
+    await expect(p1Card.locator('.page-busy-tip')).toContainText('本页正在处理中，完成后即可继续修订（其他空闲页可同时操作）。');
+    await expect(page.locator('.studio-pane #activeJobBanner .job-config-pill').first()).toHaveText(frozenCfg);
+
+    // Switch reasoning effort while p1 is running -> running-job notice & p1 frozen pill unchanged
+    const nextEff = origSettings.reasoning_effort === 'xhigh' ? 'medium' : 'xhigh';
+    await Promise.all([
+      page.waitForResponse((r) => r.url().endsWith('/api/settings') && r.request().method() === 'PUT' && r.ok()),
+      page.locator('#composerEffortSelect').selectOption(nextEff),
+    ]);
+    await expect(page.locator('#notice')).toContainText('当前运行中的任务沿用原配置，新任务起生效');
+    await expect(p1CfgPill).toHaveText(frozenCfg);
+
+    // Start app1 redraw concurrently, then cancel ONLY p1 via card-level 停止本页 button
+    await app1Card.getByRole('button', { name: '重画此页', exact: true }).click();
+    await p1Live.locator('button[data-cancel-page-job]').click();
+
+    await expect(app1Card.getByRole('button', { name: '版本 2', exact: true })).toBeVisible({ timeout: 20000 });
+    const finalDetail = await waitWorkIdle((d) => (d.pages.find((p) => p.page_key === 'app1')?.candidates.length || 0) === 2);
+    expect(finalDetail.pages.find((p) => p.page_key === 'p1').candidates).toHaveLength(1);
+    await expect(p1Live).toHaveCount(0);
+    await expect(page.locator('#activeJobBanner')).toBeHidden();
+    expect(errors).toEqual([]);
+  } finally {
+    await page.request.delete(`${session.base}/api/works/${encodeURIComponent(workId)}`, { headers });
+    await page.request.post(`${session.base}/api/trash/empty`, { headers, data: { kind: 'work', id: workId } });
+    const cur = await apiGet(page.request, '/api/settings');
+    await page.request.put(`${session.base}/api/settings`, {
+      headers,
+      data: { revision: cur.revision, model: origSettings.model, reasoning_effort: origSettings.reasoning_effort },
+    });
   }
 });
 

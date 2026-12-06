@@ -178,18 +178,21 @@ legend { font-weight: 600; padding: 0 6px; font-size: 13px; }
 .ref-card img { width: 100%; height: 76px; object-fit: cover; border-radius: 5px; background: var(--shelf); cursor: zoom-in; }
 .ref-card .ref-name { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 
+@keyframes cw-pulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.4; transform: scale(0.82); } }
 .job-banner {
-  margin: 10px 14px 0; padding: 8px 12px; border-radius: var(--radius);
-  background: var(--accent-soft); border: 1px solid #e4c7be; font-size: 13px;
+  margin: 8px 16px 0; padding: 7px 12px; border-radius: var(--radius);
+  background: var(--accent-soft); border: 1px solid #e4c7be; font-size: 12.5px;
 }
 .job-banner.error { background: var(--danger-bg); border-color: #e6c3be; color: var(--danger); }
-.job-banner-list { display: flex; flex-direction: column; gap: 6px; min-width: 0; width: 100%; }
-.job-banner-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-width: 0; }
-.job-banner.multi .job-banner-row + .job-banner-row { padding-top: 6px; border-top: 1px dashed #dfbeb3; }
-.job-banner-info { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1; }
-.job-banner-info span:last-child { min-width: 0; overflow-wrap: anywhere; }
-.pulse-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); flex: none; }
+.job-banner-list { display: flex; flex-direction: column; gap: 5px; min-width: 0; width: 100%; }
+.job-banner-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
+.job-banner.multi .job-banner-row + .job-banner-row { padding-top: 5px; border-top: 1px dashed #dfbeb3; }
+.job-banner-info { display: flex; align-items: center; gap: 7px; min-width: 0; flex: 1; }
+.job-banner-text { min-width: 0; flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.job-config-pill { flex: none; font-size: 11px; background: var(--paper); border: 1px solid #dfbeb3; color: var(--muted); white-space: nowrap; max-width: 180px; overflow: hidden; text-overflow: ellipsis; }
+.pulse-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); flex: none; animation: cw-pulse 1.6s ease-in-out infinite; }
 .pulse-dot.queued { background: var(--warn); }
+@media (prefers-reduced-motion: reduce) { .pulse-dot { animation: none; } }
 
 .interactions-box { padding: 8px 14px 0; max-height: 30vh; overflow-y: auto; }
 .interaction-card { background: var(--warn-bg); border: 1px solid #ebd3b0; border-radius: var(--radius); padding: 11px 13px; margin-bottom: 8px; }
@@ -243,6 +246,14 @@ legend { font-weight: 600; padding: 0 6px; font-size: 13px; }
 .md-body a { color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }
 .md-body a:hover { color: var(--accent-hover); }
 
+.chat-activity-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 7px 16px; border-top: 1px solid #e4c7be; background: var(--accent-soft);
+  font-size: 12.5px; color: var(--ink); min-width: 0;
+}
+.chat-activity-info { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1; }
+.chat-activity-msg { min-width: 0; overflow-wrap: anywhere; }
+.chat-activity-elapsed { flex: none; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .composer { padding: 10px 16px max(12px, env(safe-area-inset-bottom)); border-top: 1px solid var(--line); background: var(--paper); }
 .compose-box { max-width: 660px; margin: 0 auto; border: 1px solid var(--line-strong); border-radius: 14px; padding: 8px 10px; background: var(--surface); }
 .compose-box:focus-within { border-color: var(--accent); background: var(--paper); }
@@ -258,8 +269,13 @@ legend { font-weight: 600; padding: 0 6px; font-size: 13px; }
 .compose-controls { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; max-width: 100%; }
 .compose-controls select {
   padding: 3px 8px; font-size: 12px; border-radius: 999px; border-color: var(--line);
-  background: var(--paper); color: var(--muted); min-width: 0; max-width: 180px;
-  text-overflow: ellipsis; overflow: hidden; white-space: nowrap;
+  background: var(--paper); color: var(--muted); field-sizing: content; width: auto;
+  min-width: 0; max-width: 185px; text-overflow: ellipsis; overflow: hidden; white-space: nowrap;
+}
+@supports not (field-sizing: content) {
+  #composerEffortSelect[data-val="low"] { width: 66px; }
+  #composerEffortSelect[data-val="medium"] { width: 88px; }
+  #composerEffortSelect[data-val="xhigh"] { width: 78px; }
 }
 .compose-controls select:hover { border-color: var(--line-strong); color: var(--ink); }
 .compose-controls select:focus { border-color: var(--accent); color: var(--ink); }
@@ -300,6 +316,16 @@ legend { font-weight: 600; padding: 0 6px; font-size: 13px; }
 
 .gallery-img-wrap { position: relative; margin: 10px 0; background: var(--shelf); border-radius: 8px; overflow: hidden; border: 1px solid var(--line); }
 .gallery-img { display: block; width: 100%; height: auto; cursor: zoom-in; }
+.page-live-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+  margin: 10px 0; padding: 8px 11px; border-radius: 8px; font-size: 12.5px;
+  background: var(--accent-soft); border: 1px solid #e4c7be; color: var(--ink);
+}
+.page-live-bar.queued { background: var(--warn-bg); border-color: #ebd3b0; }
+.page-live-info { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1 1 200px; }
+.page-live-msg { min-width: 0; overflow-wrap: anywhere; }
+.page-live-actions { display: flex; align-items: center; gap: 6px; flex: none; flex-wrap: wrap; }
+.page-busy-tip { margin: 2px 0 0; color: var(--accent); }
 .ref-guide-banner {
   display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
   padding: 10px 13px; margin-bottom: 14px; border-radius: var(--radius);
@@ -406,6 +432,8 @@ dialog.lightbox:not([open]) { display: none; }
   .notice { padding: 8px 12px; }
   .messages { padding: 14px; }
   .studio-body { padding: 12px 12px 24px; }
+  .job-banner { margin: 8px 12px 0; }
+  .job-config-pill { max-width: 120px; }
   .dialogue-row, .char-row { grid-template-columns: minmax(0, 1fr); }
   .counts-row { grid-template-columns: minmax(0, 1fr); }
   .compose-controls select { max-width: min(170px, 100%); }

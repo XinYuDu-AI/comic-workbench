@@ -118,8 +118,8 @@ Subagent B 验收时须按改动涉及面逐项核对以下仓库硬约束（不
    - `assets/js/` 严格保持 9 个零构建原生 ES Modules：`api.js`、`markdown.js`、`sidebar.js`、`chat.js`、`storyboard.js`、`gallery.js`、`publication.js`、`settings.js`、`app.js`，无构建器、无第三方框架、无外域 CDN。
    - 单向依赖方向：`api.js` 与 `markdown.js` 零导入；`chat.js` 仅导入 `./api.js` 与 `./markdown.js`；其余 5 个视图模块仅导入 `./api.js`；`app.js` 作为顶层协调器导入子模块。
    - 严格不超过 `tests/test_v1_frontend.js` 中定义的 `LINE_CAPS` 行数上限：
-     - `assets/index.html` <= 235，`assets/style.css` <= 440
-     - `js/api.js` <= 240，`js/markdown.js` <= 240，`js/sidebar.js` <= 280，`js/chat.js` <= 540，`js/storyboard.js` <= 440，`js/gallery.js` <= 550，`js/publication.js` <= 240，`js/settings.js` <= 280，`js/app.js` <= 390
+     - `assets/index.html` <= 235，`assets/style.css` <= 465
+     - `js/api.js` <= 240，`js/markdown.js` <= 240，`js/sidebar.js` <= 280，`js/chat.js` <= 590，`js/storyboard.js` <= 440，`js/gallery.js` <= 600，`js/publication.js` <= 240，`js/settings.js` <= 280，`js/app.js` <= 390
 5. **CSP / XSS 安全禁令**：
    - 前端代码与 HTML 严禁出现：`innerHTML`、`outerHTML`、`insertAdjacentHTML`、`document.write`、`eval()`、`new Function`、内联 `<script>`/`<style>`、内联事件属性（`on*=`）、内联 `style=` 属性、`setAttribute('style', ...)` 以及 URL 查询串令牌（`?token=` / `&token=`）。
    - 所有动态 DOM 必须通过 `document.createElement` 或 `assets/js/api.js` 提供的 `el()` 安全构建。

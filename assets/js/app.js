@@ -149,11 +149,14 @@ const storyboard = createStoryboard({
   onSwitchTab: (tab) => switchTab(tab, true),
 });
 
+const formatModelName = (id) => { const m = String(id || '').trim(); return m ? (connModels.find((x) => x?.id === m)?.name || m) : '默认模型'; };
+
 const gallery = createGallery({
   onNotify: notify,
   onRefreshWork: () => refreshWork(),
   onOpenLightbox: openLightbox,
   onDiscussCandidate: (info) => { chat.attachCandidate(info); if (narrowMq.matches) setPane('chat'); chat.focusComposer(); },
+  formatModel: formatModelName,
 });
 
 const publication = createPublication({
@@ -300,8 +303,9 @@ function scheduleLibRefresh() {
 function handleSseEvent({ event, data }) {
   if (isShutdown || !event) return;
   if (event === 'chat.delta') { chat.appendDelta(data?.work_id, data?.delta); return; }
+  if (event === 'chat.progress') { chat.updateChatProgress(data || {}); return; }
   if (event === 'chat.done') { chat.clearStream(); scheduleLibRefresh(); if (data?.work_id === activeWorkId) scheduleWorkRefresh(); return; }
-  if (event === 'job.progress') { chat.updateProgress(data || {}); if (data?.warning && data?.message) notify(data.message, 'info'); return; }
+  if (event === 'job.progress') { chat.updateProgress(data || {}); gallery.updateProgress(data || {}); if (data?.warning && data?.message) notify(data.message, 'info'); return; }
   if (event === 'library.updated') { scheduleLibRefresh(); if (data?.work_id === activeWorkId || data?.owner_id === activeWorkId) scheduleWorkRefresh(); return; }
   if (event === 'sync.required') { scheduleLibRefresh(); scheduleWorkRefresh(); return; }
   if (event === 'job.finished') {
