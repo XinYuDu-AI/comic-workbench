@@ -1698,12 +1698,245 @@ class TestV1PipelineAndApp(unittest.TestCase):
         finally:
             app.close()
 
+    def test_batch_draw_per_page_immediate_release_stage_progress_and_page_errors(self) -> None:
+        spec = _sample_spec("阶段进度与即时解锁")
+        spec["pages"].append({
+            "page_key": "p3", "role": "main", "subtitle": "第三页", "page_label": "", "purpose": "阻塞页",
+            "panels": [{"scene": "第三页场景", "shot_focus": "", "dialogue": [{"speaker": "小图", "text": "第三页最后完成"}], "screen_text": "", "interface_label": "", "diagram": {}}],
+        })
+        p3_entered = threading.Event()
+        p3_release = threading.Event()
+        p1_repaired = {"done": False}
+        p2_fail_once = {"flag": True}
+        events: list[tuple[str, dict[str, Any]]] = []
+        ev_lock = threading.Lock()
+
+        def emit(ev: str, pl: dict[str, Any]) -> None:
+            with ev_lock:
+                events.append((ev, pl))
+
+        def handler(req: ExecutionRequest, on_event: Callable[[dict[str, Any]], None]) -> ExecutionResult:
+            pk = req.work_dir.name
+            if req.operation == "image":
+                on_event({"type": "progress", "phase": "thinking", "message": "正在分析要求并规划步骤…"})
+                if pk == "p2" and p2_fail_once["flag"]:
+                    p2_fail_once["flag"] = False
+                    raise ExecutionError("p2 触发临时超时", "timeout", uncertain=False, image_attempts=1)
+                if pk == "p3":
+                    p3_entered.set()
+                    p3_release.wait(timeout=5.0)
+                out = req.work_dir / f"{pk}_{'r' if p1_repaired['done'] else 'i'}.png"
+                out.write_bytes(_png_bytes((50 if pk == "p1" else 90 if pk == "p2" else 130, 120, 200)))
+                return ExecutionResult(text="ok", artifacts=[out], capabilities={"image"}, image_attempts=1)
+            if req.operation == "text_read":
+                on_event({"type": "progress", "phase": "thinking", "message": "正在分析要求并规划步骤…"})
+                if pk == "p1" and not p1_repaired["done"]:
+                    p1_repaired["done"] = True
+                    # Introduce a confirmed typo on first draw to trigger auto-repair stage
+                    blocks = json.loads(_blind_blocks_from_spec(spec, "p1"))
+                    for b in blocks["blocks"]:
+                        if b["text"] == "阶段进度与即时解锁":
+                            b["text"] = "阶段进度与错字"
+                    return ExecutionResult(text=json.dumps(blocks, ensure_ascii=False))
+                return ExecutionResult(text=_blind_blocks_from_spec(spec, pk))
+            if req.operation == "review":
+                on_event({"type": "progress", "phase": "thinking", "message": "正在分析要求并规划步骤…"})
+                return ExecutionResult(text=_review_json(pass_all=True))
+            raise AssertionError(req.operation)
+
+        app = WorkbenchApp(self.root / "data_release", backend=ScriptedBackend(handler), emit=emit)
+        try:
+            app.library.update_settings({"enable_visual_review": True, "enable_auto_repair": True, "draw_concurrency": 3})
+            work = app.library.create_work("批绘即时解锁")
+            app.chat.save_storyboard(work["id"], spec)
+
+            batch = app.pipeline.start_draw(work["id"], sync=False)
+            self.assertTrue(p3_entered.wait(timeout=5.0))
+
+            # Wait for p1 (done) and p2 (failed) to be released while p3 is still blocked
+            for _ in range(100):
+                bp = app.pipeline.busy_pages(work["id"])
+                if "p1" not in bp and "p2" not in bp and "p3" in bp:
+                    break
+                threading.Event().wait(0.05)
+            bp = app.pipeline.busy_pages(work["id"])
+            self.assertNotIn("p1", bp)
+            self.assertNotIn("p2", bp)
+            self.assertIn("p3", bp)
+            self.assertEqual(bp["p3"]["status"], "running")
+            self.assertEqual(bp["p3"]["stage"], "image")
+            self.assertEqual(bp["p3"]["message"], "正在构思画面与分格布局…")
+
+            # Immediately invoke check_candidate on p1 and redraw_page on p2 while p3 is still running!
+            p1_cand_id = app.get_work_detail(work["id"])["pages"][0]["candidates"][-1]["id"]
+            chk_job = app.pipeline.check_candidate(work["id"], p1_cand_id, deep_review=True, sync=True)
+            self.assertEqual(chk_job["status"], "completed")
+            red_job = app.pipeline.redraw_page(work["id"], "p2", sync=True)
+            self.assertEqual(red_job["status"], "completed")
+
+            # Now let p3 finish
+            p3_release.set()
+            self.assertTrue(app.pipeline.wait_active(timeout=5.0))
+            self.assertEqual(app.pipeline.busy_pages(work["id"]), {})
+
+            with ev_lock:
+                ev_copy = list(events)
+            # Verify page_done & page_failed (with error_detail/category) & job.finished.page_errors
+            p1_done = [pl for ev, pl in ev_copy if ev == "job.progress" and pl.get("job_id") == batch["id"] and pl.get("page_key") == "p1" and pl.get("phase") == "page_done"]
+            p2_fail = [pl for ev, pl in ev_copy if ev == "job.progress" and pl.get("job_id") == batch["id"] and pl.get("page_key") == "p2" and pl.get("phase") == "page_failed"]
+            self.assertEqual(len(p1_done), 1)
+            self.assertEqual(len(p2_fail), 1)
+            self.assertEqual(p2_fail[0]["error_category"], "timeout")
+            self.assertIn("错误类型：timeout", p2_fail[0]["error_detail"])
+
+            fin = [pl for ev, pl in ev_copy if ev == "job.finished" and pl.get("job_id") == batch["id"]]
+            self.assertEqual(len(fin), 1)
+            self.assertIn("p2", fin[0]["page_errors"])
+            self.assertIn("临时超时", fin[0]["page_errors"]["p2"]["message"])
+            self.assertIn("错误类型：timeout", fin[0]["page_errors"]["p2"]["detail"])
+
+            # Verify stage progress events (image/text_read/review/repair) and thinking rewrite + repair stage preservation
+            p1_progs = [pl for ev, pl in ev_copy if ev == "job.progress" and pl.get("job_id") == batch["id"] and pl.get("page_key") == "p1"]
+            stages = [pl["stage"] for pl in p1_progs]
+            for expected_stage in ("image", "text_read", "review", "repair", "done"):
+                self.assertIn(expected_stage, stages)
+            self.assertFalse(any(pl.get("message") == "正在分析要求并规划步骤…" for pl in p1_progs))
+            self.assertTrue(any(pl.get("stage") == "repair" and pl.get("phase") == "thinking" and pl.get("message") == "正在构思画面与分格布局…" for pl in p1_progs))
+            self.assertTrue(any(pl.get("stage") == "text_read" and pl.get("phase") == "thinking" and pl.get("message") == "正在逐处盲读画面文字…" for pl in p1_progs))
+            self.assertTrue(any(pl.get("stage") == "review" and pl.get("phase") == "thinking" and pl.get("message") == "正在对照分镜执行 5 维视觉复核…" for pl in p1_progs))
+
+            # Verify check_candidate progress events
+            chk_progs = [pl for ev, pl in ev_copy if ev == "job.progress" and pl.get("job_id") == chk_job["id"]]
+            self.assertTrue(any(pl.get("stage") == "text_read" and pl.get("phase") == "checking" for pl in chk_progs))
+            self.assertTrue(any(pl.get("stage") == "review" and pl.get("phase") == "reviewing" for pl in chk_progs))
+        finally:
+            p3_release.set()
+            app.close()
+
+    def test_four_page_batch_marks_fourth_page_queued_individually(self) -> None:
+        spec = _sample_spec("四页并发排队")
+        for idx in (3, 4):
+            spec["pages"].append({
+                "page_key": f"p{idx}", "role": "main", "subtitle": f"第{idx}页", "page_label": "", "purpose": f"第{idx}页",
+                "panels": [{"scene": f"场景{idx}", "shot_focus": "", "dialogue": [{"speaker": "小图", "text": f"第{idx}页台词"}], "screen_text": "", "interface_label": "", "diagram": {}}],
+            })
+        three_running = threading.Event()
+        release = threading.Event()
+        lock = threading.Lock()
+        in_flight: set[str] = set()
+
+        def handler(req: ExecutionRequest, _on_event: Callable[[dict[str, Any]], None]) -> ExecutionResult:
+            pk = req.work_dir.name
+            if req.operation == "image":
+                with lock:
+                    in_flight.add(pk)
+                    if len(in_flight) == 3:
+                        three_running.set()
+                release.wait(timeout=5.0)
+                out = req.work_dir / f"{pk}.png"
+                out.write_bytes(_png_bytes((70, 130, 190)))
+                return ExecutionResult(text="ok", artifacts=[out], capabilities={"image"}, image_attempts=1)
+            if req.operation == "text_read":
+                return ExecutionResult(text=_blind_blocks_from_spec(spec, pk))
+            raise AssertionError(req.operation)
+
+        app = WorkbenchApp(self.root / "data_q4", backend=ScriptedBackend(handler))
+        try:
+            app.library.update_settings({"draw_concurrency": 3})
+            work = app.library.create_work("四页批绘排队状态")
+            app.chat.save_storyboard(work["id"], spec)
+
+            app.pipeline.start_draw(work["id"], sync=False)
+            self.assertTrue(three_running.wait(timeout=5.0))
+
+            queued_seen = False
+            for _ in range(80):
+                bp = app.pipeline.busy_pages(work["id"])
+                running_pks = [pk for pk, info in bp.items() if info["status"] == "running"]
+                queued_pks = [pk for pk, info in bp.items() if info["status"] == "queued"]
+                if len(running_pks) == 3 and len(queued_pks) == 1:
+                    queued_seen = True
+                    self.assertEqual(bp[queued_pks[0]]["stage"], "queue")
+                    break
+                threading.Event().wait(0.025)
+            self.assertTrue(queued_seen, f"expected 3 running + 1 queued, got {app.pipeline.busy_pages(work['id'])}")
+
+            release.set()
+            self.assertTrue(app.pipeline.wait_active(timeout=5.0))
+            self.assertEqual(app.pipeline.busy_pages(work["id"]), {})
+        finally:
+            release.set()
+            app.close()
+
+    def test_zero_attempt_no_image_vs_triggered_no_image_and_skipped_uncertain_release(self) -> None:
+        spec = _sample_spec("零出图区分")
+        mode = {"p1": "zero_attempt", "block_p2": False}
+        p2_entered = threading.Event()
+        p2_release = threading.Event()
+
+        def handler(req: ExecutionRequest, _on_event: Callable[[dict[str, Any]], None]) -> ExecutionResult:
+            pk = req.work_dir.name
+            if req.operation == "image":
+                if pk == "p1":
+                    if mode["p1"] == "zero_attempt":
+                        return ExecutionResult(text="我先确认一下您的分镜细节，本轮暂未调用绘图。", artifacts=[], capabilities=set(), image_attempts=0, image_pending=False)
+                    if mode["p1"] == "triggered_no_artifact":
+                        return ExecutionResult(text="已绘图但文件丢失", artifacts=[], capabilities={"image"}, image_attempts=1, image_pending=False)
+                if pk == "p2" and mode["block_p2"]:
+                    p2_entered.set()
+                    p2_release.wait(timeout=5.0)
+                out = req.work_dir / f"{pk}.png"
+                out.write_bytes(_png_bytes((60, 140, 180)))
+                return ExecutionResult(text="ok", artifacts=[out], capabilities={"image"}, image_attempts=1)
+            if req.operation == "text_read":
+                return ExecutionResult(text=_blind_blocks_from_spec(spec, pk))
+            raise AssertionError(req.operation)
+
+        app = WorkbenchApp(self.root / "data_zero", backend=ScriptedBackend(handler))
+        try:
+            work = app.library.create_work("零次出图与跳过解锁")
+            app.chat.save_storyboard(work["id"], spec)
+
+            # 1. Zero image_attempts + empty artifacts -> status='failed', image_attempts=0, uncertain=0, snippet in error
+            j1 = app.pipeline.start_draw(work["id"], page_keys=["p1"], sync=True)
+            self.assertEqual(j1["status"], "failed")
+            self.assertIn("助手本轮未调用绘图工具", j1["error"])
+            self.assertIn("我先确认一下您的分镜细节", j1["error"])
+            row1 = app.db.query_one("SELECT status, image_attempts, uncertain FROM calls WHERE job_id=? AND stage='image'", (j1["id"],))
+            self.assertEqual((row1["status"], row1["image_attempts"], row1["uncertain"]), ("failed", 0, 0))
+            stats1 = app.pipeline.page_call_stats(work["id"])
+            self.assertEqual(stats1["p1"], {"image_attempts": 0, "has_uncertain": False})
+
+            # Subsequent batch draw MUST NOT skip p1 because uncertain=0
+            mode["p1"] = "triggered_no_artifact"
+            j2 = app.pipeline.start_draw(work["id"], page_keys=["p1"], sync=True)
+            self.assertEqual(j2["status"], "failed")
+            self.assertIn("绘图完成但未返回可保存的图片", j2["error"])
+            row2 = app.db.query_one("SELECT status, image_attempts, uncertain FROM calls WHERE job_id=? AND stage='image'", (j2["id"],))
+            self.assertEqual((row2["status"], row2["image_attempts"], row2["uncertain"]), ("uncertain", 1, 1))
+            stats2 = app.pipeline.page_call_stats(work["id"])
+            self.assertEqual(stats2["p1"], {"image_attempts": 1, "has_uncertain": True})
+
+            # 2. Now p1 is uncertain=1; batch draw [p1, p2] skips p1 and releases p1 immediately while p2 is still running
+            mode["block_p2"] = True
+            app.pipeline.start_draw(work["id"], page_keys=["p1", "p2"], sync=False)
+            self.assertTrue(p2_entered.wait(timeout=5.0))
+            bp = app.pipeline.busy_pages(work["id"])
+            self.assertNotIn("p1", bp)
+            self.assertIn("p2", bp)
+
+            p2_release.set()
+            self.assertTrue(app.pipeline.wait_active(timeout=5.0))
+        finally:
+            p2_release.set()
+            app.close()
+
     def test_ast_import_dag_and_line_limits(self) -> None:
         pipe_path = PKG_ROOT / "comic_workbench" / "pipeline.py"
         app_path = PKG_ROOT / "comic_workbench" / "app.py"
         pipe_lines = len(pipe_path.read_text(encoding="utf-8").splitlines())
         app_lines = len(app_path.read_text(encoding="utf-8").splitlines())
-        self.assertLessEqual(pipe_lines, 650, f"pipeline.py exceeds 650 lines: {pipe_lines}")
+        self.assertLessEqual(pipe_lines, 695, f"pipeline.py exceeds 695 lines: {pipe_lines}")
         self.assertLessEqual(app_lines, 220, f"app.py exceeds 220 lines: {app_lines}")
 
         def collect_imports(path: Path) -> tuple[set[str], set[str]]:

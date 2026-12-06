@@ -102,6 +102,7 @@ class BlindReadContractTests(unittest.TestCase):
         self.assertIn('1 到 12', combined)
         self.assertIn('，。？！：', combined)
         self.assertIn('标为 readable', combined)
+        self.assertIn('不要自行编造', combined)
         for forbidden in ('相同参数', '{manuscript}', '{storyboard}', '原稿文案如下'):
             self.assertNotIn(forbidden, combined)
 
@@ -957,15 +958,92 @@ class ComparePageTextRegressionTests(unittest.TestCase):
         ]
         self.assertEqual(text_check.compare_page_text(panel_dlg_req, panel_mixed_obs)['decision'], 'differ')
 
+    def test_buy_or_invest_speaker_guess_denoise_and_speakerless_caption_regions(self):
+        # 1. Panel 3: expected speaker='朋友', pure bubble text, blind read guesses '店主' (not in page known_speakers) -> pass
+        reqs_p3 = [
+            {'id': 'p3_d1', 'kind': 'prose', 'text': '那你还想知道什么？', 'source': 'panel_3.dialogue_1', 'speaker': '朋友', 'panel': 3, 'role': 'dialogue', 'line': 1},
+            {'id': 'p3_d2', 'kind': 'prose', 'text': '如果十年后回看呢？', 'source': 'panel_3.dialogue_2', 'speaker': '主角', 'panel': 3, 'role': 'dialogue', 'line': 2},
+        ]
+        obs_guess = [
+            {'id': 'b1', 'text': '那你还想知道什么？', 'order': 1, 'readable': 'readable', 'speaker': '店主', 'object_id': 'bub-1', 'panel': 3, 'region': 'dialogue'},
+            {'id': 'b2', 'text': '如果十年后回看呢？', 'order': 2, 'readable': 'readable', 'speaker': '主角', 'object_id': 'bub-2', 'panel': 3, 'region': 'dialogue'},
+        ]
+        res_guess = text_check.compare_page_text(reqs_p3, obs_guess)
+        self.assertEqual(res_guess['decision'], 'pass')
+        self.assertEqual(res_guess['issues'], [])
+
+        # Known character swap on the same page (朋友 -> 主角) MUST still trigger text-speaker-*
+        obs_known_swap = [
+            {**obs_guess[0], 'speaker': '主角'},
+            obs_guess[1],
+        ]
+        res_swap = text_check.compare_page_text(reqs_p3, obs_known_swap)
+        self.assertEqual(res_swap['decision'], 'differ')
+        self.assertEqual([(i['id'], i['kind']) for i in res_swap['issues']], [('text-speaker-p3_d1', 'speaker')])
+
+        # Wrong speaker prefix printed literally inside bubble ('老王：…' or '店主：…') MUST ALWAYS trigger text-speaker-*
+        for wrong_inline in ('老王：「那你还想知道什么？」', '店主：那你还想知道什么？'):
+            obs_inline = [{**obs_guess[0], 'text': wrong_inline, 'speaker': ''}, obs_guess[1]]
+            res_inline = text_check.compare_page_text(reqs_p3, obs_inline)
+            self.assertEqual(res_inline['decision'], 'differ', wrong_inline)
+            self.assertEqual([(i['id'], i['kind']) for i in res_inline['issues']], [('text-speaker-p3_d1', 'speaker')])
+
+        # 2. Panel 5: 3 speakerless caption/quote/question items (with line wraps) labeled 'screen' / 'footer' -> pass
+        reqs_p5 = [
+            {'id': 'p5_d1', 'kind': 'prose', 'text': '买喜欢的东西，看的是当下体验；', 'source': 'panel_5.dialogue_1', 'speaker': '', 'panel': 5, 'role': 'dialogue', 'line': 1},
+            {'id': 'p5_d2', 'kind': 'prose', 'text': '做长期投资，算的是未来现金流。', 'source': 'panel_5.dialogue_2', 'speaker': '', 'panel': 5, 'role': 'dialogue', 'line': 2},
+            {'id': 'p5_d3', 'kind': 'prose', 'text': '你最近买过哪件「消费」被当成了「投资」？', 'source': 'panel_5.dialogue_3', 'speaker': '', 'panel': 5, 'role': 'dialogue', 'line': 3},
+        ]
+        obs_p5 = [
+            {'id': 'c1', 'text': '买喜欢的东西，\n看的是当下体验；', 'order': 1, 'readable': 'readable', 'speaker': '', 'object_id': 'cap-1', 'panel': 5, 'region': 'screen'},
+            # Two wrapped lines across compatible caption regions sharing object_id + consecutive order
+            {'id': 'c2a', 'text': '做长期投资，', 'order': 2, 'readable': 'readable', 'speaker': '', 'object_id': 'cap-2', 'panel': 5, 'region': 'dialogue'},
+            {'id': 'c2b', 'text': '算的是未来现金流。', 'order': 3, 'readable': 'readable', 'speaker': '', 'object_id': 'cap-2', 'panel': 5, 'region': 'screen'},
+            {'id': 'c3', 'text': '你最近买过哪件「消费」\n被当成了「投资」？', 'order': 4, 'readable': 'readable', 'speaker': '', 'object_id': 'cap-3', 'panel': 5, 'region': 'footer'},
+        ]
+        res_p5 = text_check.compare_page_text(reqs_p5, obs_p5)
+        self.assertEqual(res_p5['decision'], 'pass')
+        self.assertEqual(res_p5['issues'], [])
+        self.assertEqual(len(res_p5['matches']), 3)
+
+        # Missing one caption still reports missing; real unscripted extra screen text still reports extra
+        res_miss = text_check.compare_page_text(reqs_p5, obs_p5[:-1])
+        self.assertEqual(res_miss['decision'], 'differ')
+        self.assertEqual([(i['id'], i['kind']) for i in res_miss['issues']], [('text-missing-p5_d3', 'missing')])
+
+        res_extra = text_check.compare_page_text(reqs_p5, [
+            *obs_p5,
+            {'id': 'cx', 'text': '限时特惠 99 元', 'order': 5, 'readable': 'readable', 'speaker': '', 'object_id': 'ad-1', 'panel': 5, 'region': 'screen'},
+        ])
+        self.assertEqual(res_extra['decision'], 'differ')
+        self.assertEqual([i['kind'] for i in res_extra['issues']], ['extra'])
+
+        # 3. Same-panel identical text in both speakerless dialogue and screen: exact region wins, no stealing
+        same_text_reqs = [
+            {'id': 'p5_d1', 'kind': 'prose', 'text': '先算清真实回报', 'source': 'panel_5.dialogue_1', 'speaker': '', 'panel': 5, 'role': 'dialogue', 'line': 1},
+            {'id': 'p5_s1', 'kind': 'screen', 'text': '先算清真实回报', 'source': 'panel_5.screen_text', 'speaker': '', 'panel': 5, 'role': 'screen', 'line': 0},
+        ]
+        # Put screen block BEFORE dialogue block in obs to prove Pass 1 prefers exact region (dialogue -> dialogue, screen -> screen)
+        same_text_obs = [
+            {'id': 'b_scr', 'text': '先算清真实回报', 'order': 1, 'readable': 'readable', 'speaker': '', 'object_id': 's1', 'panel': 5, 'region': 'screen'},
+            {'id': 'b_dlg', 'text': '先算清真实回报', 'order': 2, 'readable': 'readable', 'speaker': '', 'object_id': 'd1', 'panel': 5, 'region': 'dialogue'},
+        ]
+        res_same = text_check.compare_page_text(same_text_reqs, same_text_obs)
+        self.assertEqual(res_same['decision'], 'pass')
+        self.assertEqual(res_same['issues'], [])
+        match_by_req = {m['requirement']: m['observation'] for m in res_same['matches']}
+        self.assertEqual(match_by_req, {'p5_d1': 'b_dlg', 'p5_s1': 'b_scr'})
+
 
 class BindingAndVisualReviewTests(unittest.TestCase):
     def test_binding_and_reuse_invalidation(self):
         bound = text_check.text_check_binding('p1', 'a' * 64, 'b' * 64, 'gpt-5')
-        self.assertEqual(bound['contract'], 2)
+        self.assertEqual(bound['contract'], 3)
         saved = {'binding': bound, 'decision': 'pass', 'observations': []}
         self.assertTrue(text_check.is_check_reusable(saved, bound))
-        legacy_saved = {'binding': {**bound, 'contract': 1}, 'decision': 'pass', 'observations': []}
-        self.assertFalse(text_check.is_check_reusable(legacy_saved, bound))
+        for old_ver in (1, 2):
+            legacy_saved = {'binding': {**bound, 'contract': old_ver}, 'decision': 'pass', 'observations': []}
+            self.assertFalse(text_check.is_check_reusable(legacy_saved, bound))
         self.assertFalse(text_check.is_check_reusable(saved, text_check.text_check_binding('p1', 'c' * 64, 'b' * 64, 'gpt-5')))
         self.assertFalse(text_check.is_check_reusable(saved, text_check.text_check_binding('p1', 'a' * 64, 'd' * 64, 'gpt-5')))
         self.assertFalse(text_check.is_check_reusable(saved, text_check.text_check_binding('p1', 'a' * 64, 'b' * 64, 'gpt-5-mini')))
@@ -1398,6 +1476,8 @@ class PromptsAndSchemaTests(unittest.TestCase):
         self.assertIn('主标题或分页副标题末尾句号等轻微标点省略（不得仅因标题/副标题少了末尾句号就把整页判为需改）', vr_p)
         for mapping in (prompts._REVIEW_DIMENSIONS, text_check.REVIEW_CRITERIA):
             self.assertIn('未经作者要求却整页误画成真人实拍照片偏离漫画插画媒介的实质画风问题判 change', mapping['reference'])
+            self.assertIn('小贴纸爪尖色块', mapping['meaning'])
+            self.assertIn('小贴纸爪尖色块', mapping['reference'])
             self.assertIn('忽略主标题或分页副标题末尾句号等轻微标点省略', mapping['intent'])
         for dim in ('meaning', 'reference', 'composition', 'intent'):
             self.assertEqual(prompts._REVIEW_DIMENSIONS[dim], text_check.REVIEW_CRITERIA[dim])

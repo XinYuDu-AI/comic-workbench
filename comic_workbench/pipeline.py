@@ -18,6 +18,14 @@ from . import models, prompts, text_check
 
 AUTO_REPAIR_BUDGET = 2
 _DETAIL_CATS = frozenset({"policy_violation", "protocol", "runtime", "timeout", "image_limit", "invalid_output"})
+_THINKING_MSG = {"image": "正在构思画面与分格布局…", "text_read": "正在逐处盲读画面文字…", "review": "正在对照分镜执行 5 维视觉复核…"}
+
+
+def _exc_detail(exc: Exception) -> tuple[str, str]:
+    if not isinstance(exc, bk.ExecutionError):
+        return "", ""
+    cat, blocked = str(exc.category or ""), " ".join(x for x in (exc.blocked_tool, exc.blocked_summary) if x)
+    return ("\n".join(p for p in (f"错误类型：{cat}" if cat else "", f"拦截详情：{blocked}" if blocked else "") if p)[:1000] if (blocked or cat in _DETAIL_CATS) else ""), cat
 
 
 def _page_err_msg(pk: str, exc: Exception) -> str:
@@ -61,7 +69,7 @@ class ProductionPipeline:
         self._slot_cond, self._running_page_slots = threading.Condition(self._lock), 0
         self._emit: Callable[[str, dict[str, Any]], None] = emit or (lambda _ev, _pl: None)
         self._active_jobs: dict[str, dict[str, Any]] = {}
-        self._busy_pages: dict[tuple[str, str], str] = {}
+        self._busy_pages: dict[tuple[str, str], dict[str, Any]] = {}
         self._active_tasks: dict[str, set[str]] = {}
         self._cancel_requested: set[str] = set()
         self._pending: dict[str, dict[str, dict[str, Any]]] = {}
@@ -103,7 +111,20 @@ class ProductionPipeline:
 
     def busy_pages(self, work_id: str) -> dict[str, dict[str, Any]]:
         with self._lock:
-            return {pk: {"job_id": jid, "kind": info["kind"], "status": info["status"]} for (wid, pk), jid in self._busy_pages.items() if wid == work_id and (info := self._active_jobs.get(jid)) is not None}
+            return {pk: {"job_id": p["job_id"], "kind": info["kind"], "status": p["status"], "stage": p["stage"], "message": p["message"]} for (wid, pk), p in self._busy_pages.items() if wid == work_id and (info := self._active_jobs.get(p["job_id"])) is not None}
+
+    def _release_page(self, job_id: str, work_id: str, page_key: str) -> None:
+        with self._slot_cond:
+            if (p := self._busy_pages.get((work_id, page_key))) is not None and p["job_id"] == job_id:
+                self._busy_pages.pop((work_id, page_key), None)
+
+    def _set_page_progress(self, job_id: str, work_id: str, page_key: str, stage: str, phase: str, message: str, *,
+                           detail: str = "", warning: bool = False, extra: dict[str, Any] | None = None) -> None:
+        with self._lock:
+            if (p := self._busy_pages.get((work_id, page_key))) is not None and p["job_id"] == job_id:
+                p["stage"], p["message"] = stage, (message or p["message"])
+        pl: dict[str, Any] = {"job_id": job_id, "work_id": work_id, "page_key": page_key, "stage": stage, "phase": phase, "message": message} | ({"detail": detail} if detail else {}) | ({"warning": True} if warning else {}) | dict(extra or {})
+        self._emit("job.progress", pl)
 
     def get_job(self, job_id: str) -> dict[str, Any]:
         if (row := self.db.query_one("SELECT * FROM jobs WHERE id=?", (job_id,))) is None:
@@ -198,18 +219,22 @@ class ProductionPipeline:
             with self._slot_cond:
                 if job_id in self._cancel_requested:
                     raise InterruptedError()
-                info = self._active_jobs.get(job_id)
+                info, pinfo = self._active_jobs.get(job_id), self._busy_pages.get((work_id, page_key))
                 if acquired := (self._running_page_slots < self._current_concurrency()):
                     self._running_page_slots += 1
-                    was_q = waited or (info is not None and info.get("status") == "queued")
+                    was_q = waited or (info is not None and info.get("status") == "queued") or (pinfo is not None and pinfo.get("status") == "queued")
                     if info is not None:
                         info["running_slots"], info["status"] = int(info.get("running_slots", 0)) + 1, "running"
+                    if pinfo is not None and pinfo["job_id"] == job_id:
+                        pinfo.update({"status": "running", **({"stage": "queue", "message": "已获得并发空位，开始处理…"} if was_q else {})})
                     if was_q:
                         db_to, emit_ev = ("running", "queued"), ("running", "已获得并发空位，开始处理…")
                 elif not waited:
                     waited = True
                     if info is not None and int(info.get("running_slots", 0)) == 0:
                         info["status"], db_to = "queued", ("queued", "running")
+                    if pinfo is not None and pinfo["job_id"] == job_id:
+                        pinfo["status"], pinfo["stage"], pinfo["message"] = "queued", "queue", "排队等待并行空位…"
                     emit_ev = ("queued", "排队等待并行空位…")
                 elif self._running_page_slots >= self._current_concurrency():
                     self._slot_cond.wait(timeout=0.25)
@@ -244,9 +269,9 @@ class ProductionPipeline:
             with self.db.transaction():
                 self.db.execute("INSERT INTO jobs(id, work_id, kind, status, request_id, snapshot_json, error, created_at, updated_at) VALUES(?,?,?,?,?,?,'',?,?)",
                                 (jid, work_id, kind, init_status, req_id, json.dumps(snap, ensure_ascii=False), ts, ts))
-            self._active_jobs[jid] = {"work_id": work_id, "page_keys": tuple(target_pages), "kind": kind, "status": init_status, "thread": None, "running_slots": 0}
+            self._active_jobs[jid] = {"work_id": work_id, "page_keys": tuple(target_pages), "kind": kind, "status": init_status, "thread": None, "running_slots": 0, "page_errors": {}}
             for pk in target_pages:
-                self._busy_pages[(work_id, pk)] = jid
+                self._busy_pages[(work_id, pk)] = {"job_id": jid, "status": init_status, "stage": kind, "message": ""}
         self._emit("job.started", {"job_id": jid, "work_id": work_id, "kind": kind, "page_keys": target_pages, "status": init_status})
 
         def runner() -> None:
@@ -263,26 +288,22 @@ class ProductionPipeline:
                 status, err = "cancelled", "任务已停止，已保存的候选已保留。"
             except Exception as exc:  # noqa: BLE001
                 status, err = ("cancelled" if self._is_cancelled(jid) else "failed"), str(exc)[:1000]
-                if status == "failed" and isinstance(exc, bk.ExecutionError):
-                    err_category = str(exc.category or "")
-                    blocked = " ".join(x for x in (exc.blocked_tool, exc.blocked_summary) if x)
-                    if blocked or err_category in _DETAIL_CATS:
-                        err_detail = "\n".join(p for p in (f"错误类型：{err_category}" if err_category else "", f"拦截详情：{blocked}" if blocked else "") if p)[:1000]
+                if status == "failed":
+                    err_detail, err_category = _exc_detail(exc)
             finally:
                 with self.db.transaction():
                     self.db.execute("UPDATE jobs SET status=?, error=?, updated_at=? WHERE id=?", (status, err, dbm.now_iso(), jid))
                 with self._slot_cond:
-                    self._active_jobs.pop(jid, None)
+                    page_errs = dict((self._active_jobs.pop(jid, None) or {}).get("page_errors") or {})
                     for pk in target_pages:
-                        if self._busy_pages.get((work_id, pk)) == jid:
-                            self._busy_pages.pop((work_id, pk), None)
+                        self._release_page(jid, work_id, pk)
                     self._active_tasks.pop(jid, None)
                     self._cancel_requested.discard(jid)
                     self._pending.pop(jid, None)
                     self._slot_cond.notify_all()
                 with suppress(OSError):
                     print(f"[{dbm.now_iso()}] job={jid[:8]} event=finish kind={kind} pages={pks} concurrency={conc} status={status} elapsed={time.monotonic() - t0:.2f}s", file=sys.stderr, flush=True)
-                self._emit("job.finished", {"job_id": jid, "work_id": work_id, "job": self.get_job(jid), "error_detail": err_detail, "error_category": err_category})
+                self._emit("job.finished", {"job_id": jid, "work_id": work_id, "job": self.get_job(jid), "error_detail": err_detail, "error_category": err_category, "page_errors": page_errs})
 
         if sync:
             runner()
@@ -327,7 +348,11 @@ class ProductionPipeline:
                     self._pending.setdefault(job_id, {})[rid] = {"task_id": task_id, "interaction": ev.get("interaction") or {}}
                 self._emit("job.interaction", {"job_id": job_id, "work_id": work_id, "page_key": page_key, "request_id": rid, "interaction": ev.get("interaction") or {}})
             elif ev.get("type") == "progress":
-                self._emit("job.progress", {"job_id": job_id, "work_id": work_id, "page_key": page_key, "stage": op, "phase": ev.get("phase", ""), "message": ev.get("message", ""), "detail": ev.get("detail", "")})
+                phase = str(ev.get("phase") or "")
+                msg = _THINKING_MSG[op] if (phase == "thinking" and op in _THINKING_MSG) else str(ev.get("message") or "")
+                with self._lock:
+                    stage = "repair" if (op == "image" and (cur := self._busy_pages.get((work_id, page_key))) is not None and cur["job_id"] == job_id and cur["stage"] == "repair") else op
+                self._set_page_progress(job_id, work_id, page_key, stage, phase, msg, detail=str(ev.get("detail") or ""))
             elif ev.get("type") == "artifact":
                 emitted.append(Path(str(ev.get("path") or "")))
 
@@ -344,9 +369,12 @@ class ProductionPipeline:
             res = self.backend.start(req, on_event)
             if not policy.allow_image and (emitted or res.artifacts or "image" in res.capabilities or int(res.image_attempts or 0) > 0):
                 raise bk.ExecutionError("非绘图阶段越界触发了绘图，已拦截。", "policy_violation", uncertain=bool(res.image_pending), image_attempts=max(int(res.image_attempts or 0), len(res.artifacts), len(emitted), 1 if "image" in res.capabilities else 0))
-            att = max(int(res.image_attempts or 0), 1 if op == "image" else 0)
             if op == "image" and not res.artifacts:
-                raise bk.ExecutionError("绘图完成但未返回可保存的图片。", "image_unavailable", uncertain=True, image_attempts=att)
+                if int(res.image_attempts or 0) > 0 or bool(res.image_pending) or "image" in res.capabilities:
+                    raise bk.ExecutionError("绘图完成但未返回可保存的图片。", "image_unavailable", uncertain=True, image_attempts=max(int(res.image_attempts or 0), 1))
+                hint = f"（助手回复：{s}）" if (s := " ".join((res.text or "").split())[:220]) else ""
+                raise bk.ExecutionError(f"助手本轮未调用绘图工具，没有生成图片{hint}。请点击「重画此页」重试。", "image_unavailable", uncertain=False, image_attempts=0)
+            att = max(int(res.image_attempts or 0), 1 if op == "image" else 0)
             self._finish_call(call_id, "completed", att, False, "")
             return res
         except InterruptedError:
@@ -414,7 +442,7 @@ class ProductionPipeline:
                               selected_issues: list[dict[str, Any]], user_note: str, target_mode: str) -> str:
         spec, settings, ps = snap["spec"], snap["settings"], snap["project_settings"]
         (page_dir := self.db.safe_path(f"works/{work_id}/jobs/{job_id}/pages/{page_key}")).mkdir(parents=True, exist_ok=True)
-        self._emit("job.progress", {"job_id": job_id, "work_id": work_id, "page_key": page_key, "stage": "review", "phase": "refining", "message": "正在结合当前画稿润色正向定位指令…"})
+        self._set_page_progress(job_id, work_id, page_key, "review", "refining", "正在结合当前画稿润色正向定位指令…")
         p = prompts.revision_refine_prompt(spec, page_key, selected_issues, user_note=user_note, target_mode=target_mode)
         instr = prompts.compose_instructions(settings["system_prompt"], settings["personal_prompt"], ps)
         try:
@@ -430,9 +458,9 @@ class ProductionPipeline:
                 raise InterruptedError() from exc
             if isinstance(exc, bk.ExecutionError) and exc.category == "policy_violation":
                 raise
-            self._emit("job.progress", {"job_id": job_id, "work_id": work_id, "page_key": page_key, "stage": "review", "phase": "refine_fallback", "message": "看图润色未返回有效结构，已沿用原说明继续绘制…"})
+            self._set_page_progress(job_id, work_id, page_key, "review", "refine_fallback", "看图润色未返回有效结构，已沿用原说明继续绘制…")
             return user_note
-        self._emit("job.progress", {"job_id": job_id, "work_id": work_id, "page_key": page_key, "stage": "review", "phase": "refined", "message": "已根据当前画稿润色正向定位指令，准备重绘…"})
+        self._set_page_progress(job_id, work_id, page_key, "review", "refined", "已根据当前画稿润色正向定位指令，准备重绘…")
         return f"{user_note}\n\n【AI 看图正向定位指令】\n{refined}" if user_note else refined
 
     def _draw_and_check_one(self, job_id: str, work_id: str, page_key: str, snap: dict[str, Any], prompt: str, images: tuple[Path, ...],
@@ -449,18 +477,26 @@ class ProductionPipeline:
                                  on_artifact=lambda path: self._save_candidate(work_id, page_key, job_id, sb_rev, msha, psha, path))
             return self._save_candidate(work_id, page_key, job_id, sb_rev, msha, psha, res.artifacts[0])
 
+        def review_step(msg: str, ctx: dict[str, Any] | None) -> dict[str, Any] | None:
+            if not settings["enable_visual_review"]:
+                return None
+            self._set_page_progress(job_id, work_id, page_key, "review", "reviewing", msg)
+            return self._run_visual_review(job_id, work_id, cand, spec, settings, ps, refs, page_dir, ctx)
+        self._set_page_progress(job_id, work_id, page_key, "image", "drawing", "正在按修订要求重绘页面…" if rev_ctx else "正在绘制整页画稿…")
         cand = draw_step(prompt, images)
+        self._set_page_progress(job_id, work_id, page_key, "text_read", "checking", "画稿已出，正在独立盲读核对文字…")
         tc = self._run_text_check(job_id, work_id, cand, spec, settings["model"], page_dir)
-        review = self._run_visual_review(job_id, work_id, cand, spec, settings, ps, refs, page_dir, rev_ctx) if settings["enable_visual_review"] else None
+        review = review_step("文字核对完成，正在进行 5 维视觉复核…", rev_ctx)
         att_row = self.db.query_one("SELECT COALESCE(SUM(CASE WHEN image_attempts>0 THEN image_attempts WHEN uncertain=1 OR status IN ('completed','pending','uncertain') THEN 1 ELSE 0 END),0) AS n FROM calls WHERE work_id=? AND page_key=? AND stage='image' AND fingerprint=?", (work_id, page_key, msha))
         if auto_repair and settings["enable_auto_repair"] and tc["decision"] == "differ" and int(att_row["n"] if att_row else 0) < AUTO_REPAIR_BUDGET:
             issues = list({i["id"]: i for i in tc["issues"] if i.get("certainty") != "uncertain"}.values())
             if issues:
                 prior_id = cand["id"]
+                self._set_page_progress(job_id, work_id, page_key, "repair", "repairing", "发现明确文字差异，正在自动定向修复…")
                 cand = draw_step(prompts.targeted_revision_prompt(spec, page_key, issues, project_settings=ps, references_meta=tuple(snap["references"])), (self.db.safe_path(cand["image_path"]), *refs))
+                self._set_page_progress(job_id, work_id, page_key, "text_read", "checking", "自动修复画稿已出，正在重新核对文字…")
                 tc = self._run_text_check(job_id, work_id, cand, spec, settings["model"], page_dir)
-                if settings["enable_visual_review"]:
-                    review = self._run_visual_review(job_id, work_id, cand, spec, settings, ps, refs, page_dir, {"prior_candidate_id": prior_id, "issues": issues})
+                review = review_step("正在复核自动修复后的画面…", {"prior_candidate_id": prior_id, "issues": issues})
         if auto_adopt and tc["decision"] == "pass" and (review is None or review["decision"] == "pass") and (prow := self.db.query_one("SELECT adopted_candidate_id FROM pages WHERE work_id=? AND page_key=?", (work_id, page_key))) and not prow["adopted_candidate_id"]:
             self.adopt_candidate(work_id, page_key, cand["id"])
 
@@ -491,29 +527,40 @@ class ProductionPipeline:
                 if self.db.query_one("SELECT 1 FROM calls WHERE work_id=? AND page_key=? AND stage='image' AND uncertain=1 AND (fingerprint='' OR fingerprint=?) LIMIT 1", (work_id, pk, models.page_manuscript_sha256(s["spec"], pk))):
                     msg = f"页面 {pk} 存在未确认的绘图调用，已跳过；如需重画请显式发起单页重画。"
                     warnings.append(msg)
+                    self._release_page(jid, work_id, pk)
                     self._emit("job.progress", {"job_id": jid, "work_id": work_id, "page_key": pk, "stage": "image", "phase": "skipped_uncertain", "warning": True, "message": msg})
                 else:
                     runnable.append(pk)
             if not runnable:
                 return "；".join(warnings)
             def draw_one(pk: str) -> None:
-                with self._page_slot(jid, work_id, pk):
-                    self._draw_and_check_one(jid, work_id, pk, s, prompts.full_page_draw_prompt(s["spec"], pk, s["project_settings"], tuple(s["references"])), refs, auto_repair=True, auto_adopt=True)
+                try:
+                    with self._page_slot(jid, work_id, pk):
+                        self._draw_and_check_one(jid, work_id, pk, s, prompts.full_page_draw_prompt(s["spec"], pk, s["project_settings"], tuple(s["references"])), refs, auto_repair=True, auto_adopt=True)
+                finally:
+                    self._release_page(jid, work_id, pk)
 
             if len(runnable) == 1:
-                draw_one(runnable[0])
+                draw_one(pk0 := runnable[0])
+                self._emit("job.progress", {"job_id": jid, "work_id": work_id, "page_key": pk0, "stage": "done", "phase": "page_done", "message": "本页已完成"})
                 return "；".join(warnings)
             def run_page(pk: str) -> tuple[str, Exception | None]:
                 if self._is_cancelled(jid):
+                    self._release_page(jid, work_id, pk)
                     return pk, InterruptedError()
                 try:
                     draw_one(pk)
-                    return pk, None
                 except Exception as exc:  # noqa: BLE001
                     if self._is_cancelled(jid):
                         return pk, InterruptedError()
-                    self._emit("job.progress", {"job_id": jid, "work_id": work_id, "page_key": pk, "stage": "image", "phase": "page_failed", "warning": True, "message": _page_err_msg(pk, exc)})
+                    msg, (det, cat) = _page_err_msg(pk, exc), _exc_detail(exc)
+                    with self._lock:
+                        if (info := self._active_jobs.get(jid)) is not None:
+                            info["page_errors"][pk] = {"message": msg, "detail": det}
+                    self._emit("job.progress", {"job_id": jid, "work_id": work_id, "page_key": pk, "stage": "image", "phase": "page_failed", "warning": True, "message": msg, "error_detail": det, "error_category": cat})
                     return pk, exc
+                self._emit("job.progress", {"job_id": jid, "work_id": work_id, "page_key": pk, "stage": "done", "phase": "page_done", "message": "本页已完成"})
+                return pk, None
             with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(runnable), 4)) as pool:
                 results = [f.result() for f in [pool.submit(run_page, pk) for pk in runnable]]
             if self._is_cancelled(jid):
@@ -589,8 +636,10 @@ class ProductionPipeline:
         def worker(jid: str, s: dict[str, Any]) -> str:
             with self._page_slot(jid, work_id, cand["page_key"]):
                 (jdir := self.db.safe_path(f"works/{work_id}/jobs/{jid}")).mkdir(parents=True, exist_ok=True)
+                self._set_page_progress(jid, work_id, cand["page_key"], "text_read", "checking", "正在独立盲读核对文字…")
                 self._run_text_check(jid, work_id, cand, s["spec"], s["settings"]["model"], jdir, reuse=True)
                 if s["deep_review"]:
+                    self._set_page_progress(jid, work_id, cand["page_key"], "review", "reviewing", "正在进行 5 维视觉复核…")
                     self._run_visual_review(jid, work_id, cand, s["spec"], s["settings"], s["project_settings"], tuple(self.db.safe_path(r["frozen_rel_path"]) for r in s["references"]), jdir)
             return ""
 

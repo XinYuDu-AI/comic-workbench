@@ -16,6 +16,7 @@ STATUS_WORDS = ('已确认', '待确认', '建议')
 _VALID_DECISIONS = frozenset({'pass', 'differ', 'uncertain', 'invalid'})
 _HEADER_REGIONS = frozenset({'title', 'subtitle'})
 _SCREEN_REGIONS = frozenset({'screen', 'interface', 'diagram'})
+_CAPTION_REGIONS = frozenset({'dialogue', 'screen', 'interface', 'diagram', 'footer'})
 _DECORATIVE_REGIONS = frozenset({'screen', 'interface', 'diagram', 'unknown'})
 _PROSE_WRAP_REGIONS = frozenset({'title', 'subtitle', 'footer', 'dialogue'})
 _ALL_REGIONS = ['title', 'subtitle', 'footer', 'page_mark', 'dialogue', 'screen', 'interface', 'diagram', 'unknown']
@@ -36,7 +37,7 @@ _QUOTE_PAIRS: tuple[tuple[str, str], ...] = (
 _OPEN_QUOTES = '「『“‘"\''
 _SPEAKER_PREFIX_RE = re.compile(r'\A([^\s:：，。？！、；（）()\[\]【】「」『』“”"\'<>]{1,12})[:：]\s*(.+)\Z', re.DOTALL)
 _BLIND_PROMPT = (
-    '列出这张图里实际能看到的文字块，按阅读顺序编号。同一卡片、气泡或标签里的视觉换行留在同一 text，用换行分隔，不把相邻独立卡片合为一个块。object_id 标记实际同一个物理对象；不同卡片或气泡必须不同，无法确认留空。能看出是谁说的，就把名字写在 speaker；看不出留空字符串。'
+    '列出这张图里实际能看到的文字块，按阅读顺序编号。同一卡片、气泡或标签里的视觉换行留在同一 text，用换行分隔，不把相邻独立卡片合为一个块。object_id 标记实际同一个物理对象；不同卡片或气泡必须不同，无法确认留空。只有画面气泡或铭牌中明确写出人名、或你能明确确认角色姓名时才填 speaker，否则留空字符串，不要自行编造「店主」「男生」等泛称。'
     '清晰可辨的正常中文字体与常见中文标点（，。？！：）应标为 readable；仅当字迹模糊、残缺、被遮挡截断，或竖线/特殊符号在外观上确实无法区分全半角时才标为 uncertain，不要凭记忆猜字。'
     'panel 填实际所在的漫画大分格序号（1 到 12，按从上到下、从左到右顺数；同一横排内表示连贯动作的子格或画中画小框若明显属于同一大格，尽量归入同一格号；页眉页脚或无法确认具体格号时填 0）；region 填实际区域，不能确认填 unknown。不要给转录内容额外加引号，只有画面实际出现引号才记录。不要补写、不要翻译、不要绘图或排版。'
 )
@@ -62,8 +63,8 @@ BLIND_READ_SCHEMA: dict[str, Any] = _obj({
 
 REVIEW_CRITERIA: dict[str, str] = {
     'copy': '准确文案：标题、对白、界面文字、代码和数据完整、清晰、准确。说明实际看到的内容。',
-    'meaning': '事实与叙事：动作、发言归属、对白阅读顺序和机制符合分镜与事实边界；重点核查明显破坏物理与人体解剖常识的实质问题（如断手/异常拉长手臂/手指器物穿模、双屏/顶盖反面显示、接口错插掌托前缘、明显不合场景的跨格服饰道具泄漏如深夜在家背通勤双肩包）；忽略不影响语义的细微瑕疵（如进度条填充比例 1%～10% 肉眼微差、非关键手部握点或角度微偏），严禁为此判 change。',
-    'reference': '人物与美术：有参考图时对照参考图与角色设定（不继承旧剧情）；未附参考图时仅对照分镜角色与场景设定，不得仅因缺少参考图判为 uncertain。仅对角色年龄段、成年人头身比或核心外观明显突变（如成人画成小孩、换错发型/服饰），以及未经作者要求却整页误画成真人实拍照片偏离漫画插画媒介的实质画风问题判 change，不纠结细微画风或线条抖动。',
+    'meaning': '事实与叙事：动作、发言归属、对白阅读顺序和机制符合分镜与事实边界；重点核查明显破坏物理与人体解剖常识的实质问题（如断手/异常拉长手臂/手指器物穿模、双屏/顶盖反面显示、接口错插掌托前缘、明显不合场景的跨格服饰道具泄漏如深夜在家背通勤双肩包）；忽略不影响语义的细微瑕疵（如进度条填充比例 1%～10% 肉眼微差、非关键手部握点或角度微偏、次要装饰贴纸或缩略图标/背景小物件上的极微局部配色偏差如小贴纸爪尖色块，除非分镜或修订说明中明确强调该装饰细节），严禁为此判 change。',
+    'reference': '人物与美术：有参考图时对照参考图与角色设定（不继承旧剧情）；未附参考图时仅对照分镜角色与场景设定，不得仅因缺少参考图判为 uncertain。仅对角色年龄段、成年人头身比或核心外观明显突变（如成人画成小孩、换错发型/服饰），以及未经作者要求却整页误画成真人实拍照片偏离漫画插画媒介的实质画风问题判 change，不纠结细微画风或线条抖动；忽略次要装饰贴纸、缩略图标或背景小物件上的极微局部配色偏差（如小贴纸爪尖色块），除非分镜或修订说明中明确强调该装饰细节。',
     'composition': '画面可读：文字与环境融合，气泡、界面、人物和关键手势没有不当遮挡。严禁对次要装饰物的前后叠放或压角次序（如便签与杯垫谁压谁）、未要求精确对齐的细微背景偏移判 change。',
     'intent': '本篇要求与修订意图：仅围绕作者明确要求与明显破坏阅读/常识的实质问题判断是否达成目标；若有修改前图片，检查是否产生破坏语义或结构的非目标改动，忽略主标题或分页副标题末尾句号等轻微标点省略，不因吹毛求疵的细枝末节判 change。',
 }
@@ -300,6 +301,8 @@ def _same_region_ignore_panel(item: dict[str, Any], block: dict[str, Any]) -> bo
         return True
     if exp_role == 'page_mark' and obs_region in ('footer', 'page_mark') and not (block.get('panel') or 0):
         return True
+    if exp_role == 'dialogue' and not (item.get('speaker') or '').strip() and obs_region in _CAPTION_REGIONS:
+        return True
     return obs_region in _SCREEN_REGIONS and exp_role in _SCREEN_REGIONS
 
 
@@ -328,11 +331,15 @@ def _can_join_blocks(prev: dict[str, Any], cur: dict[str, Any], item: dict[str, 
     if p_panel != c_panel:
         return False
     p_reg, c_reg = prev.get('region') or 'unknown', cur.get('region') or 'unknown'
+    is_caption = role == 'dialogue' and not (item.get('speaker') or '').strip()
     if role in _SCREEN_REGIONS:
         if p_reg not in _SCREEN_REGIONS or c_reg not in _SCREEN_REGIONS:
             return False
     elif role in _HEADER_REGIONS and not (item.get('panel') or 0) and p_panel == 0:
         if (prev.get('speaker') or '') != (cur.get('speaker') or '') or p_reg not in _HEADER_REGIONS or c_reg not in _HEADER_REGIONS:
+            return False
+    elif is_caption:
+        if (prev.get('speaker') or '') != (cur.get('speaker') or '') or p_reg not in _CAPTION_REGIONS or c_reg not in _CAPTION_REGIONS:
             return False
     else:
         return False
@@ -340,7 +347,7 @@ def _can_join_blocks(prev: dict[str, Any], cur: dict[str, Any], item: dict[str, 
         return True
     p_oid, c_oid = prev.get('object_id') or '', cur.get('object_id') or ''
     p_ord, c_ord = prev.get('order'), cur.get('order')
-    if role in _HEADER_REGIONS:
+    if role in _HEADER_REGIONS or is_caption:
         return bool(p_oid and p_oid == c_oid and type(p_ord) is int and type(c_ord) is int and c_ord == p_ord + 1)
     return p_oid == c_oid and type(p_ord) is int and type(c_ord) is int and c_ord == p_ord + 1
 
@@ -516,6 +523,7 @@ def _match_block_candidate(
     expected: str,
     speaker: str,
     is_dlg: bool,
+    known_speakers: set[str] | frozenset[str] = frozenset(),
 ) -> tuple[str, str] | None:
     observed = _normalize(kind, blk['text'])
     if is_dlg:
@@ -525,7 +533,7 @@ def _match_block_candidate(
     if matched:
         blk_spk = (blk.get('speaker') or '').strip()
         wrong_spk = (inline_spk if (speaker and inline_spk and inline_spk != speaker) else
-                     blk_spk if (speaker and blk_spk and blk_spk != speaker) else '')
+                     blk_spk if (speaker and blk_spk and blk_spk != speaker and blk_spk in known_speakers) else '')
         return ('speaker', wrong_spk) if wrong_spk else ('exact', '')
     cmp_text = _strip_dialogue_wrapper(observed, speaker)[0] if is_dlg else observed
     if (_without_status(observed) == _without_status(expected)
@@ -629,6 +637,7 @@ def _match_items_in_obs_panel(
     obs_panel: int,
     obs: list[Any],
     used: set[int],
+    known_speakers: set[str] | frozenset[str] = frozenset(),
 ) -> list[tuple[dict[str, Any], int, str, str, str]]:
     local_used = set(used)
     hits: list[tuple[dict[str, Any], int, str, str, str]] = []
@@ -642,7 +651,7 @@ def _match_items_in_obs_panel(
                     continue
                 if (blk.get('panel') or 0) != obs_panel or not _same_region_ignore_panel(item, blk):
                     continue
-                hit = _match_block_candidate(blk, kind, expected, speaker, is_dlg)
+                hit = _match_block_candidate(blk, kind, expected, speaker, is_dlg, known_speakers)
                 if hit is not None:
                     buckets[(hit[0], tier)].append((idx, hit[1]))
         for hit_kind, tier in _HIT_PRIORITY:
@@ -659,6 +668,7 @@ def _has_other_panel_match(
     exclude_obs_panel: int,
     obs: list[Any],
     used: set[int],
+    known_speakers: set[str] | frozenset[str] = frozenset(),
 ) -> bool:
     kind = item['kind']
     expected, speaker, is_dlg = _normalize(kind, item['text']), (item.get('speaker') or '').strip(), item.get('role') == 'dialogue'
@@ -668,7 +678,7 @@ def _has_other_panel_match(
         obs_panel = blk.get('panel') or 0
         if obs_panel <= 0 or obs_panel == exclude_obs_panel or not _same_region_ignore_panel(item, blk):
             continue
-        if _match_block_candidate(blk, kind, expected, speaker, is_dlg) is not None:
+        if _match_block_candidate(blk, kind, expected, speaker, is_dlg, known_speakers) is not None:
             return True
     return False
 
@@ -710,12 +720,14 @@ def compare_page_text(requirements: list[dict[str, Any]], observations: list[dic
         return {'decision': 'invalid', 'summary': msg, 'issues': [], 'matches': []}
     malformed = any(not isinstance(b, dict) or b.get('readable') not in ('readable', 'uncertain') or not isinstance(b.get('text'), str) for b in observations)
     reqs, obs = _expand_and_merge(requirements, observations)
+    known_speakers = {(r.get('speaker') or '').strip() for r in reqs if isinstance(r, dict) and (r.get('speaker') or '').strip()}
     used: set[int] = set()
     issues, matches, unmatched = [], [], []
     matched_orders: list[tuple[int, str, int]] = []
     dialogue_rows: list[tuple[tuple[int, int], int]] = []
     panel_links: dict[int, set[int]] = {}
     all_exp_panels: set[int] = set()
+    _reg_tier_order = ((True, 'readable'), (True, 'uncertain'), (False, 'readable'), (False, 'uncertain'))
     for item in reqs:
         if not isinstance(item, dict) or not str(item.get('text') or '').strip():
             continue
@@ -725,41 +737,45 @@ def compare_page_text(requirements: list[dict[str, Any]], observations: list[dic
         exp_panel = item.get('panel') or 0
         if exp_panel > 0:
             all_exp_panels.add(exp_panel)
-        expected, speaker, is_dlg = _normalize(kind, item['text']), (item.get('speaker') or '').strip(), item.get('role') == 'dialogue'
-        found: dict[str, int | None] = {'readable': None, 'uncertain': None}
-        speaker_hit: dict[str, tuple[int, str] | None] = {'readable': None, 'uncertain': None}
-        status_hit: dict[str, int | None] = {'readable': None, 'uncertain': None}
+        exp_role = item.get('role') or ''
+        expected, speaker, is_dlg = _normalize(kind, item['text']), (item.get('speaker') or '').strip(), exp_role == 'dialogue'
+        found: dict[tuple[bool, str], int | None] = {k: None for k in _reg_tier_order}
+        speaker_hit: dict[tuple[bool, str], tuple[int, str] | None] = {k: None for k in _reg_tier_order}
+        status_hit: dict[tuple[bool, str], int | None] = {k: None for k in _reg_tier_order}
         for tier in ('readable', 'uncertain'):
             for idx, blk in enumerate(obs):
                 if idx in used or not _valid_block(blk) or blk.get('readable') != tier or not _same_region(item, blk):
                     continue
-                hit = _match_block_candidate(blk, kind, expected, speaker, is_dlg)
+                hit = _match_block_candidate(blk, kind, expected, speaker, is_dlg, known_speakers)
                 if hit is None:
                     continue
+                key = ((blk.get('region') or 'unknown') == exp_role, tier)
                 if hit[0] == 'exact':
-                    found[tier] = idx
-                    break
-                if hit[0] == 'speaker' and speaker_hit[tier] is None:
-                    speaker_hit[tier] = (idx, hit[1])
-                elif hit[0] == 'status' and status_hit[tier] is None:
-                    status_hit[tier] = idx
-            if found['readable'] is not None:
+                    if found[key] is None:
+                        found[key] = idx
+                    if key == (True, 'readable'):
+                        break
+                elif hit[0] == 'speaker' and speaker_hit[key] is None:
+                    speaker_hit[key] = (idx, hit[1])
+                elif hit[0] == 'status' and status_hit[key] is None:
+                    status_hit[key] = idx
+            if found[(True, 'readable')] is not None:
                 break
         settled: tuple[int, str, str, str] | None = None
-        if found['readable'] is not None:
-            settled = (found['readable'], 'exact', 'readable', '')
-        elif found['uncertain'] is not None:
-            settled = (found['uncertain'], 'exact', 'uncertain', '')
-        elif speaker_hit['readable'] is not None or speaker_hit['uncertain'] is not None:
-            tier = 'readable' if speaker_hit['readable'] is not None else 'uncertain'
-            hit_pair = speaker_hit[tier]
-            assert hit_pair is not None
-            settled = (hit_pair[0], 'speaker', tier, hit_pair[1])
-        elif status_hit['readable'] is not None or status_hit['uncertain'] is not None:
-            tier = 'readable' if status_hit['readable'] is not None else 'uncertain'
-            s_idx = status_hit[tier]
-            assert s_idx is not None
-            settled = (s_idx, 'status', tier, '')
+        for key in _reg_tier_order:
+            if (f_idx := found[key]) is not None:
+                settled = (f_idx, 'exact', key[1], '')
+                break
+        if settled is None:
+            for key in _reg_tier_order:
+                if (hit_pair := speaker_hit[key]) is not None:
+                    settled = (hit_pair[0], 'speaker', key[1], hit_pair[1])
+                    break
+        if settled is None:
+            for key in _reg_tier_order:
+                if (s_idx := status_hit[key]) is not None:
+                    settled = (s_idx, 'status', key[1], '')
+                    break
         if settled is not None:
             idx, hit_kind, tier, extra = settled
             used.add(idx)
@@ -784,7 +800,7 @@ def compare_page_text(requirements: list[dict[str, Any]], observations: list[dic
             b_panel = blk.get('panel') or 0
             if b_panel <= 0 or b_panel == o_panel or not _same_region_ignore_panel(other, blk):
                 continue
-            hit = _match_block_candidate(blk, o_kind, o_exp, o_spk, o_dlg)
+            hit = _match_block_candidate(blk, o_kind, o_exp, o_spk, o_dlg, known_speakers)
             if hit is not None and hit[0] == 'exact':
                 cross_panel_claimed.add(idx)
     unmatched_p1_5: list[dict[str, Any]] = []
@@ -819,7 +835,7 @@ def compare_page_text(requirements: list[dict[str, Any]], observations: list[dic
         for obs_panel in unused_obs_panels:
             if not _valid_shift_obs(exp_panel, obs_panel, panel_links):
                 continue
-            hits = _match_items_in_obs_panel(items, obs_panel, obs, used)
+            hits = _match_items_in_obs_panel(items, obs_panel, obs, used, known_speakers)
             if hits:
                 proposals.append((exp_panel, obs_panel, len(hits), len(hits) / len(items)))
     proposals.sort(key=lambda p: (-p[2], -p[3], abs(p[1] - p[0]), p[0], p[1]))
@@ -829,7 +845,7 @@ def compare_page_text(requirements: list[dict[str, Any]], observations: list[dic
     for exp_panel, obs_panel, _cnt, _ratio in proposals:
         if exp_panel in tentative_links or not _valid_shift_obs(exp_panel, obs_panel, tentative_links):
             continue
-        hits = _match_items_in_obs_panel(by_exp[exp_panel], obs_panel, obs, tentative_used)
+        hits = _match_items_in_obs_panel(by_exp[exp_panel], obs_panel, obs, tentative_used, known_speakers)
         if not hits:
             continue
         tentative_links[exp_panel] = {obs_panel}
@@ -843,7 +859,7 @@ def compare_page_text(requirements: list[dict[str, Any]], observations: list[dic
             obs_panel, hits = accepted[exp_panel]
             matched_ids = {id(h[0]) for h in hits}
             is_split = any(
-                id(it) not in matched_ids and _has_other_panel_match(it, obs_panel, obs, tentative_used)
+                id(it) not in matched_ids and _has_other_panel_match(it, obs_panel, obs, tentative_used, known_speakers)
                 for it in by_exp[exp_panel]
             )
             has_inversion = False
@@ -853,7 +869,7 @@ def compare_page_text(requirements: list[dict[str, Any]], observations: list[dic
                         continue
                     for o_op in unused_obs_panels:
                         if (((other_exp < exp_panel and o_op >= obs_panel) or (other_exp > exp_panel and o_op <= obs_panel))
-                                and _match_items_in_obs_panel(other_items, o_op, obs, tentative_used)):
+                                and _match_items_in_obs_panel(other_items, o_op, obs, tentative_used, known_speakers)):
                             has_inversion = True
                             break
                     if has_inversion:
@@ -909,7 +925,7 @@ def compare_page_text(requirements: list[dict[str, Any]], observations: list[dic
                     obs_panel = blk.get('panel') or 0
                     if obs_panel <= 0 or obs_panel == exp_panel or not _same_region_ignore_panel(item, blk):
                         continue
-                    hit = _match_block_candidate(blk, kind, expected, speaker, is_dlg)
+                    hit = _match_block_candidate(blk, kind, expected, speaker, is_dlg, known_speakers)
                     if hit is not None:
                         buckets[(hit[0], tier)].append((idx, hit[1]))
             for hit_kind, tier in _HIT_PRIORITY:
@@ -1006,7 +1022,7 @@ def compare_page_text(requirements: list[dict[str, Any]], observations: list[dic
 
 
 def text_check_binding(page_key: str, image_sha: str, manuscript_sha: str, model: str = '') -> dict[str, Any]:
-    return {'contract': 2, 'page_key': page_key, 'image_sha256': image_sha, 'manuscript_sha256': manuscript_sha, 'model': model or ''}
+    return {'contract': 3, 'page_key': page_key, 'image_sha256': image_sha, 'manuscript_sha256': manuscript_sha, 'model': model or ''}
 
 
 def is_check_reusable(saved: dict[str, Any] | None, expected_binding: dict[str, Any]) -> bool:
