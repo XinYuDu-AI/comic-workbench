@@ -1623,27 +1623,41 @@ test('desktop adopt-all with diff confirmation, storyboard rewrite live progress
     await expect(rewriteLive).toHaveCount(0, { timeout: 15000 });
     await expect(page.locator('#notice')).toContainText('已按要求强化目录对比场景');
 
-    // 3. Publication bidirectional discussion handoff, slow live progress & angle pairing
+    // 3. Publication bidirectional co-creation, dual-pane live progress, refine handoff, manual rewrite & angle pairing
     await page.getByRole('tab', { name: '发布文案' }).click();
     const panePub = page.locator('#panePublication');
-    await expect(panePub).toContainText('生成时会自动带入左侧讨论记录、参考材料与分镜内容');
-    await panePub.getByRole('button', { name: '去讨论区聊思路', exact: true }).click();
+    await expect(panePub).toContainText('想写出更贴近你想法的文案？建议先在左侧聊定发布方向');
+    await panePub.getByRole('button', { name: '去讨论区聊方向', exact: true }).click();
 
+    const pubHint = page.locator('#composerPubHint');
     const composer = page.locator('#composerInput');
-    await expect(composer).toHaveValue(/这篇漫画已经成型了/);
+    await expect(pubHint).toBeVisible();
+    await expect(pubHint).toContainText('正在讨论发布方向');
+    await expect(composer).toHaveValue('');
     await expect(composer).toBeFocused();
     await expect(page.locator('#generatePublicationBtn')).toBeVisible();
     await expect(page.locator('#generatePublicationBtn')).toBeEnabled();
 
-    await panePub.getByLabel('发布文案写作要求').fill('慢速文案进度测试：保留作者真实判断');
+    await composer.fill('慢速文案进度测试：保留作者真实判断，把索引反差讲透');
     await page.locator('#generatePublicationBtn').click();
 
+    // Immediately clears composer, appends optimistic user bubble, and shows live progress on BOTH left & right panes
+    await expect(composer).toHaveValue('');
+    const messages = page.locator('#messages');
+    await expect(messages).toContainText('慢速文案进度测试：保留作者真实判断，把索引反差讲透');
+    const chatActivity = page.locator('#chatActivityBar');
     const pubLive = panePub.locator('[data-pub-live="1"]');
+    await expect(chatActivity).toBeVisible({ timeout: 5000 });
     await expect(pubLive).toBeVisible({ timeout: 5000 });
+    await expect(chatActivity).toContainText('正在提炼作者观点与发布切入角度…');
     await expect(pubLive).toContainText('正在提炼作者观点与发布切入角度…');
     await expect(panePub.getByRole('button', { name: '生成中…', exact: true })).toBeDisabled();
 
     await expect(pubLive).toHaveCount(0, { timeout: 15000 });
+    await expect(chatActivity).toBeHidden({ timeout: 15000 });
+    await expect(messages).toContainText('已为你整理本轮发布文案候选');
+    await expect(messages).toContainText('合成标题 1');
+
     const titleSection = panePub.locator('section[data-pub-part="titles"]');
     const bodySection = panePub.locator('section[data-pub-part="bodies"]');
     await expect(titleSection).toContainText('角度 1');
@@ -1653,6 +1667,24 @@ test('desktop adopt-all with diff confirmation, storyboard rewrite live progress
     await titleSection.getByRole('button', { name: '选用同角度成套', exact: true }).first().click();
     await expect(panePub.locator('.pub-preview')).toContainText('合成标题 1');
     await expect(panePub.locator('.pub-preview')).toContainText('第 1 版合成发布正文');
+
+    // Click 发到讨论区打磨 on title #1 -> mounts refine hint -> send directly -> user bubble tag + editor reply
+    await titleSection.getByRole('button', { name: '发到讨论区打磨', exact: true }).first().click();
+    await expect(pubHint).toBeVisible();
+    await expect(pubHint).toContainText('正在打磨 标题 #1：「合成标题 1」');
+    await expect(composer).toHaveValue('');
+    await expect(page.locator('#sendDiscussBtn')).toBeEnabled();
+    await page.locator('#sendDiscussBtn').click();
+
+    await expect(messages.locator('.msg-attachment').last()).toContainText('打磨 标题 #1：「合成标题 1」');
+    await expect(messages).toContainText('从陌生读者刷到信息流的第一视角看');
+    await expect(pubHint).toBeHidden();
+
+    // Click 手动改写 on title #1 -> fills manual input and focuses it
+    await titleSection.getByRole('button', { name: '手动改写', exact: true }).first().click();
+    const titleManualInput = titleSection.locator('[data-manual-input="titles"]');
+    await expect(titleManualInput).toHaveValue('合成标题 1');
+    await expect(titleManualInput).toBeFocused();
     expect(errors).toEqual([]);
   } finally {
     await page.request.delete(`${session.base}/api/works/${encodeURIComponent(workId)}`, { headers });

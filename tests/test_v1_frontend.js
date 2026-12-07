@@ -20,10 +20,10 @@ const LINE_CAPS = {
   'js/api.js': 240,
   'js/markdown.js': 240,
   'js/sidebar.js': 280,
-  'js/chat.js': 640,
+  'js/chat.js': 740,
   'js/storyboard.js': 600,
   'js/gallery.js': 750,
-  'js/publication.js': 320,
+  'js/publication.js': 360,
   'js/settings.js': 280,
   'js/app.js': 430,
 };
@@ -1000,11 +1000,13 @@ async function withChatHarness(opts, fn) {
   }
 
   const ids = [
-    'messages', 'composerInput', 'composerProject', 'composerAttachment', 'chatActivityBar', 'draftStatus', 'sendDiscussBtn',
+    'messages', 'composerInput', 'composerProject', 'composerAttachment', 'composerPubHint', 'chatActivityBar', 'draftStatus', 'sendDiscussBtn',
     'generateStoryboardBtn', 'generatePublicationBtn', 'materialsInput', 'materialsStatus', 'saveMaterialsBtn',
     'workRefsList', 'workRefFile', 'uploadWorkRefBtn', 'workRefMode', 'activeJobBanner', 'interactionsBox',
   ];
   const els = Object.fromEntries(ids.map((id) => [id, new ChatEl(1, id.endsWith('Btn') ? 'button' : 'div')]));
+  els.composerInput.placeholder = '输入想画的知识主题、修改意见或分镜想法…';
+  els.composerPubHint.hidden = true;
   if (opts.withModelControls) {
     els.composerModelSelect = new ChatEl(1, 'select');
     els.composerEffortSelect = new ChatEl(1, 'select');
@@ -1069,7 +1071,9 @@ async function withChatHarness(opts, fn) {
       },
       onSwitchTab: (tab) => { switchedTabs.push(tab); opts.onSwitchTab?.(tab); },
       onStoryboardResetDirty: () => { resetDirtyCount += 1; opts.onStoryboardResetDirty?.(); },
-      onGeneratePublication: () => { opts.onGeneratePublication?.(); },
+      getPublicationRequirements: opts.getPublicationRequirements,
+      onPublicationStart: (wid) => { opts.onPublicationStart?.(wid); },
+      onPublicationEnd: (wid) => { opts.onPublicationEnd?.(wid); },
       onOpenLightbox: () => {},
       onSettingsUpdated: (saved) => { updatedSettings.push(saved); opts.onSettingsUpdated?.(saved); },
     });
@@ -5267,6 +5271,7 @@ test('publication.js shows live progress bar with model pill & timer, updates in
     getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
     addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
     async trigger(type, ev = {}) { for (const fn of this.listeners[type] || []) await fn({ target: this, ...ev }); }
+    focus() { globalThis.document.activeElement = this; this.focused = true; }
     get textContent() { return this.nodeType === 3 ? this.data : this.childNodes.map((c) => c.textContent).join(''); }
     set textContent(v) { this.childNodes = v === '' ? [] : [new PubEl(3, String(v))]; }
   }
@@ -5276,7 +5281,8 @@ test('publication.js shows live progress bar with model pill & timer, updates in
   const prevFetch = globalThis.fetch;
   const calls = [];
   const notices = [];
-  let discussCalls = 0;
+  const discussPayloads = [];
+  const busyChanges = [];
   let genGate = null, saveGate = null;
 
   const generatedPub = {
@@ -5297,6 +5303,7 @@ test('publication.js shows live progress bar with model pill & timer, updates in
   let curPub = { requirements: '', stale: false, titles: [], bodies: [], hashtags: [], selected: { title_id: null, body_id: null, hashtag_id: null } };
 
   globalThis.document = {
+    activeElement: null,
     getElementById: (id) => (id === 'panePublication' ? panePub : null),
     createElement: (tag) => new PubEl(1, tag),
     createTextNode: (text) => new PubEl(3, text),
@@ -5334,18 +5341,20 @@ test('publication.js shows live progress bar with model pill & timer, updates in
       },
       formatModel: (id) => (id === 'gpt-5' ? 'GPT-5' : '默认模型'),
       getModelConfig: () => ({ model: 'gpt-5', reasoning_effort: 'high' }),
-      onDiscussPublication: () => { discussCalls += 1; },
+      onDiscussPublication: (ctx) => { discussPayloads.push(ctx); },
+      onPublicationBusyChange: (wid, busy) => { busyChanges.push({ wid, busy }); },
     });
 
     pub.render({ work: { id: 'w1' }, storyboard: { revision: 1 }, publication: curPub });
-    assert.ok(panePub.textContent.includes('生成时会自动带入左侧讨论记录、参考材料与分镜内容'));
-    await btnOf('去讨论区聊思路').trigger('click');
-    assert.equal(discussCalls, 1);
+    assert.ok(panePub.textContent.includes('想写出更贴近你想法的文案？建议先在左侧聊定发布方向'));
+    await btnOf('去讨论区聊方向').trigger('click');
+    assert.deepEqual(discussPayloads, [{ mode: 'discuss' }]);
 
-    // 1. triggerGenerate shows .page-live-bar with pulse dot, model pill, timer & disabled 生成中… button
+    // 1. triggerGenerate shows .page-live-bar with pulse dot, model pill, timer & disabled 生成中… button + notifies busy change
     genGate = deferred();
     const genRun = pub.triggerGenerate();
     await Promise.resolve();
+    assert.deepEqual(busyChanges, [{ wid: 'w1', busy: true }]);
     assert.equal(btnOf('生成中…').disabled, true);
     const liveBar = byClass(panePub, 'page-live-bar')[0];
     assert.ok(liveBar && liveBar.dataset.pubLive === '1');
@@ -5366,6 +5375,39 @@ test('publication.js shows live progress bar with model pill & timer, updates in
 
     genGate.resolve();
     await genRun;
+    assert.equal(byClass(panePub, 'page-live-bar').length, 0);
+    assert.equal(btnOf('生成文案候选').disabled, false);
+    assert.deepEqual(busyChanges, [{ wid: 'w1', busy: true }, { wid: 'w1', busy: false }]);
+
+    // 2b. 发到讨论区打磨 & 手动改写 (fills manual input + angle + focuses input)
+    const titleSecInit = findElements(panePub, 'section').find((s) => s.dataset.pubPart === 'titles');
+    await findElements(titleSecInit, 'button').find((b) => b.textContent === '发到讨论区打磨').trigger('click');
+    assert.deepEqual(discussPayloads[1], {
+      mode: 'refine', part: 'titles', option_id: 't1', label: '标题 #1', angle: '反常识机制', text: '标题 A',
+    });
+    const bodySecInit = findElements(panePub, 'section').find((s) => s.dataset.pubPart === 'bodies');
+    await findElements(bodySecInit, 'button').find((b) => b.textContent === '手动改写').trigger('click');
+    const bodyManualArea = findElements(panePub, 'textarea').find((t) => t.dataset.manualInput === 'bodies');
+    const bodyAngleInp = findElements(findElements(panePub, 'section').find((s) => s.dataset.pubPart === 'bodies'), 'input')[0];
+    assert.equal(bodyManualArea.value, '正文 A');
+    assert.equal(bodyAngleInp.value, '反常识机制');
+    assert.equal(globalThis.document.activeElement, bodyManualArea);
+    assert.equal(pub.getRequirementsDraft(), '保持克制');
+    assert.equal(pub.getRequirementsDraft('w1'), '保持克制');
+    assert.equal(pub.getRequirementsDraft('w-other'), undefined);
+
+    // 2c. External generate sync (beginExternalGenerate / endExternalGenerate) isolates by workId
+    pub.beginExternalGenerate('w1');
+    assert.equal(byClass(panePub, 'page-live-bar').length, 1);
+    assert.equal(btnOf('生成中…').disabled, true);
+    pub.updateChatProgress({ work_id: 'w1', kind: 'publication', message: '左侧发起的进度' });
+    assert.ok(byClass(panePub, 'page-live-msg')[0].textContent.includes('左侧发起的进度'));
+    pub.render({ work: { id: 'w2' }, storyboard: { revision: 1 }, publication: { requirements: '', stale: false, titles: [], bodies: [], hashtags: [], selected: {} } });
+    assert.equal(byClass(panePub, 'page-live-bar').length, 0);
+    assert.equal(btnOf('生成文案候选').disabled, false, 'external generate on w1 must not lock w2');
+    pub.render({ work: { id: 'w1' }, storyboard: { revision: 1 }, publication: curPub });
+    assert.equal(byClass(panePub, 'page-live-bar').length, 1);
+    pub.endExternalGenerate('w1');
     assert.equal(byClass(panePub, 'page-live-bar').length, 0);
     assert.equal(btnOf('生成文案候选').disabled, false);
 
@@ -5784,15 +5826,17 @@ test('gallery.js top adopt-all toolbar handles clean direct adopt, risk confirm/
 
 test('chat.js + app.js wire publication discussion handoff, generatePublicationBtn, material/ref button states, ZIP export guard, and chat.progress fan-out', async () => {
   // Part A: chat.js unit assertions
-  let matGate = null, refGate = null, genPubCount = 0;
+  let matGate = null, refGate = null, pubStartIds = [], pubEndIds = [];
   await withChatHarness({
     onFetch: async (method, url) => {
       if (method === 'PUT' && url.endsWith('/materials')) { if (matGate) await matGate.promise; return jsonResp({ materials: '材料' }); }
       if (method === 'POST' && url.endsWith('/references')) { if (refGate) await refGate.promise; return jsonResp({ id: 'ref1' }); }
       return jsonResp({ ok: true });
     },
-    onGeneratePublication: () => { genPubCount += 1; },
-  }, async ({ chat, els }) => {
+    getPublicationRequirements: () => '保持克制语气',
+    onPublicationStart: (wid) => { pubStartIds.push(wid); },
+    onPublicationEnd: (wid) => { pubEndIds.push(wid); },
+  }, async ({ chat, els, calls }) => {
     // Hidden without storyboard, shown with storyboard
     chat.render({ work: { id: 'w1', title: '测试', materials: '', composer_draft: '' }, storyboard: null, messages: [], active_jobs: [], pending_interactions: [] });
     assert.equal(els.generatePublicationBtn.hidden, true);
@@ -5801,19 +5845,25 @@ test('chat.js + app.js wire publication discussion handoff, generatePublicationB
     assert.equal(els.generatePublicationBtn.hidden, false);
     assert.equal(els.generatePublicationBtn.disabled, false);
 
-    // startPublicationDiscussion fills default prompt when empty and focuses, preserves non-empty input
-    chat.startPublicationDiscussion();
-    assert.ok(els.composerInput.value.includes('这篇漫画已经成型了'));
+    // startPublicationDiscussion mounts #composerPubHint without touching composerEl.value and focuses composer
+    chat.startPublicationDiscussion({ mode: 'discuss' });
+    assert.equal(els.composerInput.value, '');
+    assert.equal(els.composerPubHint.hidden, false);
+    assert.ok(els.composerPubHint.textContent.includes('正在讨论发布方向'));
     assert.equal(globalThis.document.activeElement, els.composerInput);
 
     els.composerInput.value = '我已写好自己的观点';
-    chat.startPublicationDiscussion();
+    chat.startPublicationDiscussion({ mode: 'discuss' });
     assert.equal(els.composerInput.value, '我已写好自己的观点');
     assert.equal(globalThis.document.activeElement, els.composerInput);
 
-    // Clicking generatePublicationBtn flushes draft and invokes callback
+    // Clicking generatePublicationBtn sends POST /publication/generate with record_in_chat: true & clears composer immediately
     await els.generatePublicationBtn.trigger('click');
-    assert.equal(genPubCount, 1);
+    assert.deepEqual(pubStartIds, ['w1']);
+    assert.deepEqual(pubEndIds, ['w1']);
+    assert.equal(els.composerInput.value, '');
+    const genCall = calls.findLast((c) => c.method === 'POST' && c.url.endsWith('/publication/generate'));
+    assert.deepEqual(genCall.body, { instruction: '我已写好自己的观点', record_in_chat: true, requirements: '保持克制语气' });
 
     // Saving materials & uploading ref show 保存中… / 上传中…
     matGate = deferred();
@@ -5965,17 +6015,23 @@ test('chat.js + app.js wire publication discussion handoff, generatePublicationB
     await import(buildModuleDataUrl('app.js', new Map(), `app-s2-${Date.now()}`));
     await new Promise((r) => setTimeout(r, 30));
 
-    // 1. Clicking #generatePublicationBtn switches to publication tab & triggers publication generation + SSE chat.progress fan-out
+    // 1. Clicking #generatePublicationBtn switches to publication tab, shows optimistic bubble & drives BOTH #chatActivityBar and #panePublication via SSE chat.progress
     pubGate = deferred();
+    getEl('composerInput').value = '把核心反差写透一点';
     const pubClick = getEl('generatePublicationBtn').trigger('click');
-    await new Promise((r) => setTimeout(r, 10));
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(getEl('composerInput').value, '');
+    assert.ok(getEl('messages').textContent.includes('把核心反差写透一点'));
     assert.equal(getEl('tabPublication').getAttribute('aria-selected'), 'true');
     assert.equal(getEl('panePublication').hidden, false);
+    assert.equal(getEl('chatActivityBar').hidden, false);
     pushSse('chat.progress', { work_id: 'w1', kind: 'publication', message: 'SSE 推送发布进度' });
     await new Promise((r) => setTimeout(r, 20));
+    assert.ok(getEl('chatActivityBar').textContent.includes('SSE 推送发布进度'));
     assert.ok(getEl('panePublication').textContent.includes('SSE 推送发布进度'));
     pubGate.resolve();
     await pubClick;
+    assert.equal(getEl('chatActivityBar').hidden, true);
 
     // 2. #downloadZip disables & shows 导出中… while exporting, blocks double-click, restores & notifies on finish
     zipGate = deferred();
@@ -6236,4 +6292,182 @@ test('storyboard.js layered drawers default collapsed, sync dynamic summaries, h
     globalThis.document = prevDoc;
     globalThis.fetch = prevFetch;
   }
+});
+
+test('chat.js publication co-creation hint, mutual exclusion, refine discuss, left-side generate recovery, and per-work busy isolation', async () => {
+  let failNextMsg = false, failNextGen = false, genGate = null, draftGate = null;
+  let activePubWorkId = 'w1';
+  const reqByWork = { w1: '突出工程原理，语气克制', w2: '作品二完全不同的要求' };
+  const started = [], ended = [];
+  await withChatHarness({
+    onFetch: async (method, url) => {
+      if (method === 'PUT' && url.endsWith('/draft')) {
+        if (draftGate) await draftGate.promise;
+        return jsonResp({ ok: true });
+      }
+      if (method === 'POST' && url.endsWith('/messages')) {
+        if (failNextMsg) { failNextMsg = false; return jsonResp({ error: '讨论发送失败' }, 500); }
+        return jsonResp({ ok: true });
+      }
+      if (method === 'POST' && url.endsWith('/publication/generate')) {
+        if (genGate) await genGate.promise;
+        if (failNextGen) { failNextGen = false; return jsonResp({ error: '文案整理失败' }, 500); }
+        return jsonResp({ ok: true });
+      }
+      return jsonResp({ ok: true });
+    },
+    getPublicationRequirements: (wid) => (!wid || wid === activePubWorkId ? reqByWork[activePubWorkId] : undefined),
+    onPublicationStart: (wid) => started.push(wid),
+    onPublicationEnd: (wid) => ended.push(wid),
+  }, async ({ chat, els, calls, notices, byClass }) => {
+    const w1Detail = {
+      work: { id: 'w1', title: '作品一', materials: '', composer_draft: '' },
+      storyboard: { revision: 1 },
+      messages: [
+        { role: 'user', content: '历史打磨消息', meta: { publication_focus: { mode: 'refine', label: '标题 #2', text: '这是一段超过二十八个字符用于验证前端截断省略号逻辑的长发布候选文案内容' } } },
+        { role: 'user', content: '历史方向讨论', meta: { publication_focus: { mode: 'discuss' } } },
+      ],
+      active_jobs: [], pending_interactions: [],
+    };
+    const w2Detail = {
+      work: { id: 'w2', title: '作品二', materials: '', composer_draft: '' },
+      storyboard: { revision: 1 }, messages: [], active_jobs: [], pending_interactions: [],
+    };
+    chat.render(w1Detail);
+
+    // 1. History messages render publication_focus tags (with 28-char truncation on refine + discuss label)
+    const histTags = byClass(els.messages, 'msg-attachment').map((n) => n.textContent);
+    assert.equal(histTags[0], '打磨 标题 #2：「这是一段超过二十八个字符用于验证前端截断省略号逻辑的长发…」');
+    assert.equal(histTags[1], '讨论发布方向');
+
+    // 2. Mutual exclusion between candidate attachment and publication hint; close button restores placeholder
+    chat.attachCandidate({ pageKey: 'p1', candidateId: 'c1', displayMark: '1/2', versionLabel: '版本 1' });
+    assert.equal(els.composerAttachment.hidden, false);
+    const defaultPh = els.composerInput.placeholder;
+    chat.startPublicationDiscussion({ mode: 'discuss' });
+    assert.equal(els.composerAttachment.hidden, true, 'publication discussion must clear candidate attachment');
+    assert.equal(els.composerPubHint.hidden, false);
+    assert.equal(els.composerInput.value, '', 'startPublicationDiscussion must never overwrite composerInput');
+    assert.notEqual(els.composerInput.placeholder, defaultPh);
+    assert.equal(els.sendDiscussBtn.disabled, true, 'discuss mode with empty input keeps sendDiscussBtn disabled');
+
+    // Attaching candidate clears pub hint & restores placeholder
+    chat.attachCandidate({ pageKey: 'p1', candidateId: 'c1', displayMark: '1/2', versionLabel: '版本 1' });
+    assert.equal(els.composerPubHint.hidden, true);
+    assert.equal(els.composerInput.placeholder, defaultPh);
+
+    // Refine mode mounts hint, enables empty-input send, and close button clears it
+    const refineCtx = { mode: 'refine', part: 'titles', option_id: 't1', label: '标题 #1', angle: '反常识机制', text: '索引到底省了什么时间？' };
+    chat.startPublicationDiscussion(refineCtx);
+    assert.equal(els.composerAttachment.hidden, true);
+    assert.equal(els.composerPubHint.hidden, false);
+    assert.ok(els.composerPubHint.textContent.includes('正在打磨 标题 #1：「索引到底省了什么时间？」'));
+    assert.equal(els.sendDiscussBtn.disabled, false, 'refine mode allows sending discussion directly');
+
+    await findElements(els.composerPubHint, 'button').find((b) => b.textContent === '关闭').trigger('click');
+    assert.equal(els.composerPubHint.hidden, true);
+    assert.equal(els.composerInput.placeholder, defaultPh);
+    assert.equal(els.sendDiscussBtn.disabled, true);
+
+    // 3. Refine discussion: failure restores pubContext & input; retry sends publication_context & optimistic bubble tag
+    chat.startPublicationDiscussion(refineCtx);
+    els.composerInput.value = '再尖锐一点';
+    failNextMsg = true;
+    await els.sendDiscussBtn.trigger('click');
+    assert.equal(els.composerInput.value, '再尖锐一点');
+    assert.equal(els.composerPubHint.hidden, false, 'failed discuss must restore pubContext hint');
+    assert.ok(notices.at(-1).msg.includes('输入已保留'));
+
+    els.composerInput.value = '';
+    await els.sendDiscussBtn.trigger('click');
+    const msgCall = calls.findLast((c) => c.method === 'POST' && c.url.endsWith('/messages'));
+    assert.equal(msgCall.body.text, '请帮我打磨这条发布文案，聊聊更好的切入角度和改写方向。');
+    assert.deepEqual(msgCall.body.publication_context, refineCtx);
+    assert.equal(els.composerPubHint.hidden, true);
+
+    // 4. Left-side generatePublicationBtn with refine focus: failure restores input + pubContext; success clears composer/draft, sends focus_option + record_in_chat + requirements, and isolates busy state by workId
+    chat.startPublicationDiscussion(refineCtx);
+    els.composerInput.value = '保留这条钩子，正文补一个真实排障场景';
+    failNextGen = true;
+    await els.generatePublicationBtn.trigger('click');
+    assert.equal(els.composerInput.value, '保留这条钩子，正文补一个真实排障场景');
+    assert.equal(els.composerPubHint.hidden, false, 'failed publication generate must restore pubContext');
+    assert.ok(notices.at(-1).msg.includes('文案整理失败（输入已保留）'));
+
+    genGate = deferred();
+    const genRun = els.generatePublicationBtn.trigger('click');
+    try {
+      await Promise.resolve();
+      assert.equal(els.composerInput.value, '', 'composer must clear immediately on generate click');
+      assert.equal(els.generatePublicationBtn.textContent, '整理中…');
+      assert.equal(els.generatePublicationBtn.disabled, true);
+      assert.equal(els.chatActivityBar.hidden, false);
+      assert.ok(els.chatActivityBar.textContent.includes('正在整理发布文案'));
+      assert.ok(els.messages.textContent.includes('保留这条钩子，正文补一个真实排障场景'));
+      assert.ok(byClass(els.messages, 'msg-attachment').some((n) => n.textContent.includes('打磨 标题 #1')));
+      assert.equal(started.at(-1), 'w1');
+
+      // Switching to w2 while w1 is generating MUST NOT lock w2 buttons!
+      activePubWorkId = 'w2';
+      chat.render(w2Detail);
+      assert.equal(els.generatePublicationBtn.textContent, '整理发布文案');
+      assert.equal(els.generatePublicationBtn.disabled, false, 'switching to w2 during w1 left-side generate must not lock w2');
+      assert.equal(els.composerPubHint.hidden, true);
+      assert.equal(els.chatActivityBar.hidden, true);
+
+      // Switch back to w1 -> restores #chatActivityBar, shows 整理中… and locked until resolved
+      activePubWorkId = 'w1';
+      chat.render(w1Detail);
+      assert.equal(els.generatePublicationBtn.textContent, '整理中…');
+      assert.equal(els.generatePublicationBtn.disabled, true);
+      assert.equal(els.chatActivityBar.hidden, false);
+      assert.ok(els.chatActivityBar.textContent.includes('正在整理发布文案'));
+    } finally {
+      genGate.resolve();
+      await genRun;
+    }
+    assert.equal(ended.at(-1), 'w1');
+    assert.equal(els.generatePublicationBtn.textContent, '整理发布文案');
+    assert.equal(els.generatePublicationBtn.disabled, false);
+    const pubGenCall = calls.findLast((c) => c.method === 'POST' && c.url.endsWith('/publication/generate'));
+    assert.deepEqual(pubGenCall.body, {
+      instruction: '保留这条钩子，正文补一个真实排障场景',
+      record_in_chat: true,
+      requirements: '突出工程原理，语气克制',
+      focus_option: refineCtx,
+    });
+    assert.ok(calls.some((c) => c.method === 'PUT' && c.url === '/api/works/w1/draft' && c.body.text === ''));
+
+    // 4b. Switching w1 -> w2 while PUT /draft is pending must keep w1's captured requirements (never leak w2's requirements)
+    activePubWorkId = 'w1';
+    chat.render(w1Detail);
+    els.composerInput.value = '在途切作品防串味测试';
+    draftGate = deferred();
+    const raceRun = els.generatePublicationBtn.trigger('click');
+    try {
+      await Promise.resolve();
+      activePubWorkId = 'w2';
+      chat.render(w2Detail);
+      assert.equal(els.generatePublicationBtn.disabled, false);
+    } finally {
+      draftGate.resolve();
+      draftGate = null;
+      await raceRun;
+    }
+    const raceGenCall = calls.findLast((c) => c.method === 'POST' && c.url === '/api/works/w1/publication/generate');
+    assert.equal(raceGenCall.body.requirements, '突出工程原理，语气克制', 'w1 generate must keep w1 requirements captured before await PUT /draft');
+    assert.notEqual(raceGenCall.body.requirements, '作品二完全不同的要求');
+    activePubWorkId = 'w1';
+    chat.render(w1Detail);
+
+    // 5. Right-side external busy mutex (setExternalPubBusy) locks only target workId, never sibling work
+    chat.setExternalPubBusy('w1', true);
+    assert.equal(els.generatePublicationBtn.disabled, true);
+    chat.render(w2Detail);
+    assert.equal(els.generatePublicationBtn.disabled, false, 'external busy on w1 must not lock w2');
+    chat.render(w1Detail);
+    assert.equal(els.generatePublicationBtn.disabled, true);
+    chat.setExternalPubBusy('w1', false);
+    assert.equal(els.generatePublicationBtn.disabled, false);
+  });
 });

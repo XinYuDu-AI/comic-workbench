@@ -121,6 +121,12 @@ class FixtureBackend(ExecutionBackend):
             if "慢速思考进度测试" in request.prompt:
                 on_event({"type": "progress", "phase": "thinking", "message": "正在梳理知识脉络与案例…"})
                 time.sleep(0.8)
+            if "【发布文案方向讨论模式】" in request.prompt:
+                chunk1 = "从陌生读者刷到信息流的第一视角看，这条候选的钩子够直接，但还可以把「为什么不用逐页翻找」的反差再往前推半步。\n\n"
+                chunk2 = "建议两条延伸方向：\n- **认知反差型**：先抛「查十排书架只要翻一张卡片」的画面感\n- **场景痛点型**：从数据库慢查询的真实焦虑切入，聊定后直接点下方「整理发布文案」落稿。"
+                on_event({"type": "delta", "text": chunk1})
+                on_event({"type": "delta", "text": chunk2})
+                return ExecutionResult(text=chunk1 + chunk2, capabilities={"text"})
             if request.images:
                 act = json.dumps({
                     "recommended_mode": "rewrite_and_redraw",

@@ -143,7 +143,9 @@ const chat = createChat({
   onStoryboardResetDirty: () => storyboard.resetDirty(),
   onOpenLightbox: openLightbox,
   onSettingsUpdated: (saved) => { syncModelConfig({ settings: saved }); refreshWork(); },
-  onGeneratePublication: () => { switchTab('publication', true); publication.triggerGenerate(); },
+  getPublicationRequirements: (wid) => publication.getRequirementsDraft(wid),
+  onPublicationStart: (wid) => { if (wid === activeWorkId) switchTab('publication', false); publication.beginExternalGenerate(wid); },
+  onPublicationEnd: (wid) => publication.endExternalGenerate(wid),
 });
 
 const storyboard = createStoryboard({
@@ -168,7 +170,8 @@ const publication = createPublication({
   onRefreshWork: () => refreshWork(),
   formatModel: formatModelName,
   getModelConfig: () => appSettings,
-  onDiscussPublication: () => { if (narrowMq.matches) setPane('chat'); chat.startPublicationDiscussion(); },
+  onDiscussPublication: (ctx) => { if (narrowMq.matches) setPane('chat'); chat.startPublicationDiscussion(ctx); },
+  onPublicationBusyChange: (wid, busy) => chat.setExternalPubBusy(wid, busy),
 });
 
 const settings = createSettings({

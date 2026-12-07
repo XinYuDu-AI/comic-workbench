@@ -17,9 +17,9 @@ export function createPublication(cb) {
   const root = document.getElementById('panePublication');
   let workId = null, pub = null, hasStoryboard = false;
   let reqDraft = '', serverReq = '', genState = null, genTimer = null;
-  const busyWorks = new Set(), savingPartByWork = new Map();
+  const busyWorks = new Set(), extGenWorks = new Set(), savingPartByWork = new Map();
   const manualDrafts = { titles: '', bodies: '', hashtags: '', angle: '' };
-  const isBusy = () => Boolean(workId && (busyWorks.has(workId) || genState?.workId === workId));
+  const isBusy = () => Boolean(workId && (busyWorks.has(workId) || genState?.workId === workId || extGenWorks.has(workId)));
 
   function currentCfgLabel() {
     const s = cb.getModelConfig?.();
@@ -31,6 +31,26 @@ export function createPublication(cb) {
   function stopGen() {
     if (genTimer) { clearInterval(genTimer); genTimer = null; }
     genState = null;
+  }
+
+  function startGen(targetWorkId) {
+    stopGen();
+    genState = { workId: targetWorkId, message: '正在整合分镜与讨论脉络…', startedAt: Date.now(), cfg: currentCfgLabel() };
+    genTimer = setInterval(syncLiveBar, 1000);
+    genTimer?.unref?.();
+  }
+
+  function beginExternalGenerate(targetWorkId) {
+    if (!targetWorkId) return;
+    extGenWorks.add(targetWorkId);
+    if (targetWorkId === workId) { startGen(targetWorkId); drawUI(); }
+  }
+
+  function endExternalGenerate(targetWorkId) {
+    if (!targetWorkId) return;
+    extGenWorks.delete(targetWorkId);
+    if (genState?.workId === targetWorkId) stopGen();
+    if (workId === targetWorkId) drawUI();
   }
 
   function syncLiveBar() {
@@ -89,22 +109,25 @@ export function createPublication(cb) {
   async function triggerGenerate() {
     if (!workId || !hasStoryboard || isBusy()) return;
     const boundWorkId = workId;
-    stopGen();
-    genState = { workId: boundWorkId, message: '正在整合分镜与讨论脉络…', startedAt: Date.now(), cfg: currentCfgLabel() };
-    genTimer = setInterval(syncLiveBar, 1000);
-    genTimer?.unref?.();
+    busyWorks.add(boundWorkId);
+    startGen(boundWorkId);
+    cb.onPublicationBusyChange?.(boundWorkId, true);
     drawUI();
     try {
       const res = await api('POST', `/api/works/${encodeURIComponent(boundWorkId)}/publication/generate`, { requirements: reqDraft });
       if (workId !== boundWorkId) return;
       pub = res;
-      serverReq = pub?.requirements || '';
+      const nextReq = pub?.requirements || '';
+      if (reqDraft === serverReq) reqDraft = nextReq;
+      serverReq = nextReq;
       stopGen();
       cb.onNotify('发布文案候选已生成，请自由混搭选用。', 'good');
       await cb.onRefreshWork();
     } catch (err) {
       if (workId === boundWorkId) { stopGen(); cb.onNotify(err.message, 'error'); }
     } finally {
+      busyWorks.delete(boundWorkId);
+      cb.onPublicationBusyChange?.(boundWorkId, false);
       if (genState?.workId === boundWorkId) stopGen();
       if (workId === boundWorkId) drawUI();
     }
@@ -138,12 +161,12 @@ export function createPublication(cb) {
     const textInput = cfg.multiline
       ? el('textarea', {
           rows: 3, className: 'field', placeholder: cfg.placeholder, value: manualDrafts[cfg.part],
-          'aria-label': `新增${cfg.label}候选`,
+          'aria-label': `新增${cfg.label}候选`, dataset: { manualInput: cfg.part },
           onInput: (e) => { manualDrafts[cfg.part] = e.target.value; },
         })
       : el('input', {
           type: 'text', className: 'field', placeholder: cfg.placeholder, value: manualDrafts[cfg.part],
-          'aria-label': `新增${cfg.label}候选`,
+          'aria-label': `新增${cfg.label}候选`, dataset: { manualInput: cfg.part },
           onInput: (e) => { manualDrafts[cfg.part] = e.target.value; },
         });
 
@@ -181,11 +204,19 @@ export function createPublication(cb) {
                 }), `已按「${opt.angle}」成套选用标题与正文，仍可随时单独替换。`),
               }) : null,
               el('button', {
-                type: 'button', className: 'sm', text: '基于此条修改',
+                type: 'button', className: 'sm', text: '发到讨论区打磨',
+                onClick: () => cb.onDiscussPublication?.({
+                  mode: 'refine', part: cfg.part, option_id: opt.id,
+                  label: `${cfg.label} #${idx + 1}`, angle: opt.angle || '', text: opt.text || '',
+                }),
+              }),
+              el('button', {
+                type: 'button', className: 'sm', text: '手动改写',
                 onClick: () => {
                   manualDrafts[cfg.part] = opt.text || '';
                   if (cfg.hasAngle) manualDrafts.angle = opt.angle || '';
                   drawUI();
+                  findDesc(root, (n) => n.dataset?.manualInput === cfg.part)?.focus?.();
                 },
               }),
               el('button', {
@@ -247,11 +278,11 @@ export function createPublication(cb) {
         el('h3', { text: '发布文案生成与要求' }),
         el('div', { className: 'row-wrap' },
           el('button', {
-            type: 'button', className: 'sm', text: '去讨论区聊思路', disabled: !workId,
-            onClick: () => cb.onDiscussPublication?.(),
+            type: 'button', className: 'sm', text: '去讨论区聊方向', disabled: !workId,
+            onClick: () => cb.onDiscussPublication?.({ mode: 'discuss' }),
           }),
           el('button', {
-            type: 'button', className: 'sm primary', text: genState ? '生成中…' : '生成文案候选',
+            type: 'button', className: 'sm primary', text: (genState?.workId === workId || extGenWorks.has(workId)) ? '生成中…' : '生成文案候选',
             disabled: isBusy() || !hasStoryboard,
             title: hasStoryboard ? '结合讨论记录与分镜生成标题、正文和标签候选' : '请先生成或保存分镜',
             onClick: triggerGenerate,
@@ -261,7 +292,7 @@ export function createPublication(cb) {
       renderGenLiveBar(),
       el('label', { text: '写作要求（可选）' }),
       reqBox,
-      el('p', { className: 'hint pub-req-hint', text: '生成时会自动带入左侧讨论记录、参考材料与分镜内容，优先保留你在讨论里聊出的真实看法。' }),
+      el('p', { className: 'hint pub-req-hint', text: '想写出更贴近你想法的文案？建议先在左侧聊定发布方向，或点下方候选的「发到讨论区打磨」共创，再整理落稿。' }),
     ));
 
     const combined = buildCombined();
@@ -295,6 +326,7 @@ export function createPublication(cb) {
     if (switched) {
       reqDraft = nextServerReq;
       manualDrafts.titles = ''; manualDrafts.bodies = ''; manualDrafts.hashtags = ''; manualDrafts.angle = '';
+      if (workId && extGenWorks.has(workId)) startGen(workId);
     } else if (reqDraft === serverReq) {
       reqDraft = nextServerReq;
     }
@@ -302,5 +334,5 @@ export function createPublication(cb) {
     drawUI();
   }
 
-  return { render, updateChatProgress, triggerGenerate };
+  return { render, updateChatProgress, triggerGenerate, getRequirementsDraft: (expectedWorkId) => (!expectedWorkId || expectedWorkId === workId ? reqDraft : undefined), beginExternalGenerate, endExternalGenerate };
 }
