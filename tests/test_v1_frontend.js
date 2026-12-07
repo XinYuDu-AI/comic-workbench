@@ -21,7 +21,7 @@ const LINE_CAPS = {
   'js/markdown.js': 240,
   'js/sidebar.js': 280,
   'js/chat.js': 640,
-  'js/storyboard.js': 500,
+  'js/storyboard.js': 600,
   'js/gallery.js': 750,
   'js/publication.js': 320,
   'js/settings.js': 280,
@@ -5539,9 +5539,11 @@ test('storyboard.js renders persistent per-page rewrite live bar, updates in pla
     assert.equal(findElements(paneSb, 'button').find((b) => b.dataset.saveBtn === '1').textContent, '保存分镜');
     const activeP1 = cardOf('p1');
     const liveBar = byClass(activeP1, 'page-live-bar')[0];
-    const reviseBar = byClass(activeP1, 'revise-bar')[0];
+    const panelsDrawer = findElements(activeP1, 'details').find((d) => d.dataset.panelsDrawer === 'p1');
+    const reviseBar = byClass(panelsDrawer, 'revise-bar')[0];
     assert.ok(liveBar && liveBar.dataset.rewriteLive === 'p1');
-    assert.ok(activeP1.childNodes.indexOf(liveBar) < activeP1.childNodes.indexOf(reviseBar));
+    assert.ok(panelsDrawer && reviseBar);
+    assert.ok(activeP1.childNodes.indexOf(liveBar) >= 0 && activeP1.childNodes.indexOf(liveBar) < activeP1.childNodes.indexOf(panelsDrawer));
     assert.equal(findElements(activeP1, 'button').find((b) => b.textContent === '改写中…').disabled, true);
     assert.equal(byClass(cardOf('p2'), 'page-live-bar').length, 0);
 
@@ -6001,5 +6003,237 @@ test('chat.js + app.js wire publication discussion handoff, generatePublicationB
     globalThis.fetch = prev.fetch;
     URL.createObjectURL = prev.createObjectURL;
     URL.revokeObjectURL = prev.revokeObjectURL;
+  }
+});
+
+test('storyboard.js layered drawers default collapsed, sync dynamic summaries, hide page_label on main pages, remember open state, and auto-open new pages', async () => {
+  let removeCount = 0;
+  class SbEl {
+    constructor(nodeType, tagOrText) {
+      this.nodeType = nodeType;
+      this.tag = nodeType === 1 ? tagOrText.toLowerCase() : null;
+      this.data = nodeType === 3 ? String(tagOrText) : null;
+      this.className = '';
+      this.dataset = {};
+      this.attrs = {};
+      this.childNodes = [];
+      this.listeners = {};
+      this.value = '';
+      this.checked = false;
+      this.disabled = false;
+      this.hidden = false;
+      this.open = false;
+      this.scrollTop = 0;
+    }
+    get firstChild() { return this.childNodes[0] || null; }
+    append(...nodes) { for (const n of nodes) this.childNodes.push(typeof n === 'string' ? new SbEl(3, n) : n); }
+    appendChild(child) { this.childNodes.push(child); return child; }
+    removeChild(child) {
+      const i = this.childNodes.indexOf(child);
+      if (i !== -1) { this.childNodes.splice(i, 1); removeCount += 1; }
+      return child;
+    }
+    querySelector(sel) {
+      const m = sel.match(/^\[data-([a-z-]+)\]$/);
+      if (!m) return null;
+      const key = m[1].replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+      return findElements(this).find((n) => Object.prototype.hasOwnProperty.call(n.dataset, key)) || null;
+    }
+    setAttribute(k, v) { this.attrs[k] = String(v); }
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+    addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
+    async trigger(type, ev = {}) { for (const fn of this.listeners[type] || []) await fn({ target: this, ...ev }); }
+    get textContent() { return this.nodeType === 3 ? this.data : this.childNodes.map((c) => c.textContent).join(''); }
+    set textContent(v) { this.childNodes = v === '' ? [] : [new SbEl(3, String(v))]; }
+  }
+
+  const paneSb = new SbEl(1, 'div');
+  const prevDoc = globalThis.document;
+  const prevFetch = globalThis.fetch;
+  let savedRev = 1;
+  globalThis.document = {
+    getElementById: (id) => (id === 'paneStoryboard' ? paneSb : null),
+    createElement: (tag) => new SbEl(1, tag),
+    createTextNode: (text) => new SbEl(3, text),
+  };
+  globalThis.fetch = async (url, opts = {}) => {
+    if (opts.method === 'PUT' && url.endsWith('/storyboard')) {
+      savedRev += 1;
+      const body = JSON.parse(opts.body);
+      return jsonResp({ revision: savedRev, spec: body.spec, stale_pages: [] });
+    }
+    return jsonResp({ ok: true });
+  };
+
+  const makeSpec = (title = '分层展开测试') => ({
+    title, subtitle: '整篇副标题', footer: '', core_question: '核心问题', art_direction: '手绘风格',
+    title_display: 'first_page', subtitle_display: 'page_override', characters: [],
+    pages: [
+      {
+        page_key: 'p1', role: 'main', subtitle: '第一页副题', page_label: '', purpose: '引出主题',
+        panels: [
+          { scene: '场景一', shot_focus: '中景', dialogue: [{ speaker: '甲', text: '第一句' }, { speaker: '乙', text: '第二句' }], screen_text: 'SELECT 1', interface_label: '终端', diagram: {} },
+          { scene: '场景二', shot_focus: '近景', dialogue: [], screen_text: '', interface_label: '', diagram: {} },
+        ],
+      },
+      {
+        page_key: 'app1', role: 'appendix', subtitle: '总结页', page_label: '要点附页', purpose: '总结要点',
+        panels: [{ scene: '白板总结', shot_focus: '全景', dialogue: [{ speaker: '甲', text: '记住三点' }], screen_text: '', interface_label: '', diagram: {} }],
+      },
+    ],
+  });
+
+  const getHeaderDrawer = () => findElements(paneSb, 'details').find((d) => d.dataset.headerSettings === '1');
+  const getPanelsDrawer = (pk) => findElements(paneSb, 'details').find((d) => d.dataset.panelsDrawer === pk);
+  const getToggleAllBtn = () => findElements(paneSb, 'button').find((b) => b.dataset.togglePanelsAll === '1');
+  const getCard = (pk) => findElements(paneSb, 'article').find((a) => a.dataset.pageKey === pk);
+  const summaryOf = (d) => findElements(d, 'summary')[0];
+
+  try {
+    const { createStoryboard } = await loadJsModule('storyboard.js');
+    const sb = createStoryboard({ onNotify: () => {}, onRefreshWork: async () => {}, onSwitchTab: () => {} });
+    const w1 = { work: { id: 'w1', title: '分层展开测试' }, storyboard: { revision: 1, stale_pages: [], spec: makeSpec() }, pages: [] };
+    sb.render(w1);
+
+    // 1. Default collapsed: header settings + all page panel drawers; summaries & panel count pills accurate
+    const hdr = getHeaderDrawer();
+    assert.equal(hdr.open, false);
+    assert.equal(summaryOf(hdr).textContent, '页眉显示与页脚设置（主标题：仅第 1 页 · 副标题：每页本页，点击展开）');
+    assert.equal(getPanelsDrawer('p1').open, false);
+    assert.equal(getPanelsDrawer('app1').open, false);
+    assert.equal(getToggleAllBtn().textContent, '展开全部分格');
+    assert.equal(summaryOf(getPanelsDrawer('p1')).textContent, '分格与文案详情（共 2 格 · 2 句对白 · 含屏幕字，点击展开编辑）');
+    assert.equal(summaryOf(getPanelsDrawer('app1')).textContent, '分格与文案详情（共 1 格 · 1 句对白，点击展开编辑）');
+    assert.ok(getCard('p1').textContent.includes('2 格'));
+    assert.ok(getCard('app1').textContent.includes('1 格'));
+
+    // 2. Main page hides page_label; appendix shows page_label; toggling role updates immediately
+    assert.equal(findElements(getCard('p1'), 'label').some((l) => l.textContent.includes('页码标签')), false);
+    assert.equal(findElements(getCard('app1'), 'label').some((l) => l.textContent.includes('页码标签')), true);
+
+    // 3. Editing header settings updates summary in place without rebuilding DOM
+    const beforeHdrEdit = removeCount;
+    const titleSel = findElements(hdr, 'select').find((s) => s.getAttribute('aria-label') === '主标题显示');
+    const subSel = findElements(hdr, 'select').find((s) => s.getAttribute('aria-label') === '副标题显示');
+    const footerIn = findElements(hdr, 'input').find((i) => i.getAttribute('aria-label') === '页脚');
+    titleSel.value = 'none';
+    await titleSel.trigger('change');
+    subSel.value = 'first_both';
+    await subSel.trigger('change');
+    footerIn.value = '知识专栏';
+    await footerIn.trigger('input');
+    assert.equal(removeCount, beforeHdrEdit, 'updating header settings summary must happen in place');
+    assert.equal(summaryOf(hdr).textContent, '页眉显示与页脚设置（主标题：不印 · 副标题：首页双副标题 · 页脚：知识专栏，点击展开）');
+
+    // Open header settings drawer -> remembered across edits & save
+    hdr.open = true;
+    await hdr.trigger('toggle');
+
+    // 4. Single-page toggle updates openPages and syncs top button in place without DOM rebuild
+    const beforeToggle = removeCount;
+    const p1Drawer = getPanelsDrawer('p1');
+    p1Drawer.open = true;
+    await p1Drawer.trigger('toggle');
+    assert.equal(removeCount, beforeToggle, 'single drawer toggle must not rebuild DOM');
+    assert.equal(getToggleAllBtn().textContent, '展开全部分格');
+
+    // 4b. Editing dialogue & screen_text updates panelsSummary in place with zero DOM rebuild
+    const beforePanelEdit = removeCount;
+    const p1Spk1 = findElements(p1Drawer, 'input').find((i) => i.getAttribute('aria-label') === '第1格说话人1');
+    const p1Dlg1 = findElements(p1Drawer, 'input').find((i) => i.getAttribute('aria-label') === '第1格对白1');
+    const p1Screen1 = findElements(p1Drawer, 'textarea').find((t) => t.className.split(/\s+/).includes('mono'));
+    p1Spk1.value = '';
+    await p1Spk1.trigger('input');
+    p1Dlg1.value = '';
+    await p1Dlg1.trigger('input');
+    p1Screen1.value = '';
+    await p1Screen1.trigger('input');
+    assert.equal(removeCount, beforePanelEdit, 'editing dialogue/screen_text must update panelsSummary in place');
+    assert.equal(summaryOf(p1Drawer).textContent, '分格与文案详情（共 2 格 · 1 句对白，点击展开编辑）');
+    p1Screen1.value = 'SELECT 2';
+    await p1Screen1.trigger('input');
+    assert.equal(removeCount, beforePanelEdit);
+    assert.equal(summaryOf(p1Drawer).textContent, '分格与文案详情（共 2 格 · 1 句对白 · 含屏幕字，点击展开编辑）');
+
+    const app1Drawer = getPanelsDrawer('app1');
+    app1Drawer.open = true;
+    await app1Drawer.trigger('toggle');
+    assert.equal(removeCount, beforeToggle);
+    assert.equal(getToggleAllBtn().textContent, '收起全部分格');
+
+    // Collapse app1, keep p1 open -> switching p1 role to appendix shows page_label and preserves p1 open + header open + scrollTop
+    app1Drawer.open = false;
+    await app1Drawer.trigger('toggle');
+    assert.equal(getToggleAllBtn().textContent, '展开全部分格');
+    paneSb.scrollTop = 480;
+    const p1RoleSel = findElements(getCard('p1'), 'select').find((s) => s.getAttribute('aria-label') === '第 1 页类型');
+    p1RoleSel.value = 'appendix';
+    await p1RoleSel.trigger('change');
+    assert.equal(findElements(getCard('p1'), 'label').some((l) => l.textContent.includes('页码标签')), true);
+    assert.equal(getPanelsDrawer('p1').open, true);
+    assert.equal(getPanelsDrawer('app1').open, false);
+    assert.equal(getHeaderDrawer().open, true);
+    assert.equal(paneSb.scrollTop, 480);
+
+    // 5. Save & same-work SSE refresh preserve open state and scrollTop
+    await findElements(paneSb, 'button').find((b) => b.dataset.saveBtn === '1').trigger('click');
+    assert.equal(getPanelsDrawer('p1').open, true);
+    assert.equal(getPanelsDrawer('app1').open, false);
+    assert.equal(getHeaderDrawer().open, true);
+    assert.equal(paneSb.scrollTop, 480);
+
+    sb.render({ ...w1, storyboard: { revision: savedRev, stale_pages: [], spec: makeSpec('同作品刷新') } }, { force: true });
+    assert.equal(getPanelsDrawer('p1').open, true);
+    assert.equal(getPanelsDrawer('app1').open, false);
+    assert.equal(getHeaderDrawer().open, true);
+    assert.equal(paneSb.scrollTop, 480);
+
+    // 6. Top toggle-all button expands all & collapses all
+    await getToggleAllBtn().trigger('click');
+    assert.equal(getPanelsDrawer('p1').open, true);
+    assert.equal(getPanelsDrawer('app1').open, true);
+    assert.equal(getToggleAllBtn().textContent, '收起全部分格');
+
+    await getToggleAllBtn().trigger('click');
+    assert.equal(getPanelsDrawer('p1').open, false);
+    assert.equal(getPanelsDrawer('app1').open, false);
+    assert.equal(getToggleAllBtn().textContent, '展开全部分格');
+
+    // 7. "+ 添加页面" auto-opens the new page; "删页" cleans up openPages; "放弃修改" prunes unsaved page key & preserves saved open page
+    await findElements(paneSb, 'button').find((b) => b.textContent === '+ 添加页面').trigger('click');
+    assert.equal(getPanelsDrawer('p1').open, false);
+    assert.equal(getPanelsDrawer('app1').open, false);
+    assert.equal(getPanelsDrawer('p2').open, true, 'newly added page must auto-open');
+    await findElements(getCard('p2'), 'button').find((b) => b.textContent === '删页').trigger('click');
+    assert.equal(getPanelsDrawer('p2'), undefined);
+
+    const p1ForDiscard = getPanelsDrawer('p1');
+    p1ForDiscard.open = true;
+    await p1ForDiscard.trigger('toggle');
+    await findElements(paneSb, 'button').find((b) => b.textContent === '+ 添加页面').trigger('click');
+    assert.equal(getPanelsDrawer('p1').open, true);
+    assert.equal(getPanelsDrawer('p2').open, true);
+    await findElements(paneSb, 'button').find((b) => b.dataset.discardBtn === '1').trigger('click');
+    assert.equal(getPanelsDrawer('p2'), undefined, 'discard must drop unsaved page');
+    assert.equal(getPanelsDrawer('p1').open, true, 'discard must preserve open state of saved page');
+    assert.equal(getPanelsDrawer('app1').open, false);
+    assert.equal(getToggleAllBtn().textContent, '展开全部分格');
+
+    // 8. Switching work resets openPages and headerSettingsOpen
+    sb.render({ work: { id: 'w2', title: '另一篇作品' }, storyboard: { revision: 1, stale_pages: [], spec: makeSpec('另一篇作品') }, pages: [] });
+    assert.equal(getHeaderDrawer().open, false);
+    assert.equal(getPanelsDrawer('p1').open, false);
+    assert.equal(getPanelsDrawer('app1').open, false);
+    assert.equal(paneSb.scrollTop, 0);
+
+    // 9. "+ 手动新建分镜" auto-opens p1 and keeps header settings collapsed
+    sb.render({ work: { id: 'w3', title: '空白作品' }, storyboard: null, pages: [] });
+    await findElements(paneSb, 'button').find((b) => b.textContent === '+ 手动新建分镜').trigger('click');
+    assert.equal(getHeaderDrawer().open, false);
+    assert.equal(getPanelsDrawer('p1').open, true, 'manual blank storyboard must auto-open p1');
+    assert.equal(getToggleAllBtn().textContent, '收起全部分格');
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.fetch = prevFetch;
   }
 });

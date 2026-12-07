@@ -1119,12 +1119,21 @@ test('desktop header display settings propagate across global settings, project 
     await page.getByRole('tab', { name: '分镜与文案' }).click();
     const sbPane = page.locator('#paneStoryboard');
     await sbPane.getByRole('button', { name: '+ 手动新建分镜' }).click();
+    const headerDrawer = sbPane.locator('[data-header-settings="1"]');
+    await expect(headerDrawer).toBeVisible();
+    await expect(headerDrawer).not.toHaveAttribute('open', '');
+    await expect(headerDrawer.locator('> summary')).toContainText('主标题：不印');
+    await expect(headerDrawer.locator('> summary')).toContainText('副标题：首页双副标题');
+    await headerDrawer.locator('> summary').click();
+    await expect(headerDrawer).toHaveAttribute('open', '');
     await expect(sbPane.getByLabel('主标题显示')).toHaveValue('none');
     await expect(sbPane.getByLabel('副标题显示')).toHaveValue('first_both');
 
     // 4. Edit header display modes in storyboard editor, save, and verify persistence across reload
     await sbPane.getByLabel('主标题显示').selectOption('first_page');
     await sbPane.getByLabel('副标题显示').selectOption('global_only');
+    await expect(headerDrawer.locator('> summary')).toContainText('主标题：仅第 1 页');
+    await expect(headerDrawer.locator('> summary')).toContainText('副标题：仅整篇副标题');
     await sbPane.getByLabel('第1格对白1').fill('测试页眉配置持久化');
     await sbPane.getByRole('button', { name: '保存分镜' }).click();
     await expect(page.locator('#notice')).toContainText('分镜已保存');
@@ -1132,6 +1141,11 @@ test('desktop header display settings propagate across global settings, project 
     await page.reload();
     await expect(page.locator('#connectionStatus')).toContainText('Codex 已连接');
     await page.getByRole('tab', { name: '分镜与文案' }).click();
+    const reloadedHeaderDrawer = sbPane.locator('[data-header-settings="1"]');
+    await expect(reloadedHeaderDrawer).not.toHaveAttribute('open', '');
+    await expect(reloadedHeaderDrawer.locator('> summary')).toContainText('主标题：仅第 1 页');
+    await expect(reloadedHeaderDrawer.locator('> summary')).toContainText('副标题：仅整篇副标题');
+    await reloadedHeaderDrawer.locator('> summary').click();
     await expect(sbPane.getByLabel('主标题显示')).toHaveValue('first_page');
     await expect(sbPane.getByLabel('副标题显示')).toHaveValue('global_only');
     expect(errors).toEqual([]);
@@ -1591,13 +1605,17 @@ test('desktop adopt-all with diff confirmation, storyboard rewrite live progress
     await expect(adoptAllBtn).toHaveText('已全部采用');
     await expect(adoptAllBtn).toBeDisabled();
 
-    // 2. Storyboard single-page rewrite: persistent [data-rewrite-live="p1"] & 改写中… -> completes and updates purpose
+    // 2. Storyboard single-page rewrite: expand p1 drawer -> persistent outside [data-rewrite-live="p1"] & 改写中…
     await page.getByRole('tab', { name: '分镜与文案' }).click();
     const p1SbCard = page.locator('#paneStoryboard article[data-page-key="p1"]');
+    const p1SbDrawer = p1SbCard.locator('[data-panels-drawer="p1"]');
+    await expect(p1SbDrawer).not.toHaveAttribute('open', '');
+    await p1SbDrawer.locator('> summary').click();
+    await expect(p1SbDrawer).toHaveAttribute('open', '');
     await p1SbCard.getByLabel('重写 p1 要求').fill('慢速单页改写测试：强化目录对比');
     await p1SbCard.getByRole('button', { name: '重写本页', exact: true }).click();
 
-    const rewriteLive = p1SbCard.locator('[data-rewrite-live="p1"]');
+    const rewriteLive = p1SbCard.locator('> [data-rewrite-live="p1"]');
     await expect(rewriteLive).toBeVisible({ timeout: 5000 });
     await expect(rewriteLive).toContainText('正在重构本页镜头与对白…');
     await expect(p1SbCard.getByRole('button', { name: '改写中…', exact: true })).toBeDisabled();
@@ -1635,6 +1653,139 @@ test('desktop adopt-all with diff confirmation, storyboard rewrite live progress
     await titleSection.getByRole('button', { name: '选用同角度成套', exact: true }).first().click();
     await expect(panePub.locator('.pub-preview')).toContainText('合成标题 1');
     await expect(panePub.locator('.pub-preview')).toContainText('第 1 版合成发布正文');
+    expect(errors).toEqual([]);
+  } finally {
+    await page.request.delete(`${session.base}/api/works/${encodeURIComponent(workId)}`, { headers });
+    await page.request.post(`${session.base}/api/trash/empty`, { headers, data: { kind: 'work', id: workId } });
+  }
+});
+
+test('desktop and mobile storyboard layered collapse, toggle-all, main-page field simplification, state memory, and zero narrow overflow', async ({ page }) => {
+  test.skip(!writable, 'Only mutate isolated fixture library');
+  const createdRes = await page.request.post(`${session.base}/api/works`, { headers, data: { title: '分镜分层展开回归', project_id: null } });
+  expect(createdRes.ok()).toBeTruthy();
+  const workId = (await createdRes.json()).id;
+
+  try {
+    const spec = {
+      title: '分镜分层展开回归',
+      subtitle: '主线先清晰，分格按需展开',
+      footer: '知识漫画工坊',
+      core_question: '多页分镜如何兼顾全局节奏与逐格精修？',
+      art_direction: '暖白纸面手绘线稿，柔和低饱和暖色点缀',
+      title_display: 'first_page',
+      subtitle_display: 'page_override',
+      characters: [{ name: '馆长', appearance: '蓝色围巾的图书管理员' }],
+      pages: [
+        {
+          page_key: 'p1', role: 'main', subtitle: '先看全局', page_label: '', purpose: '引入问题与场景',
+          panels: [
+            { scene: '馆长展示索引目录柜', shot_focus: '中景', dialogue: [{ speaker: '馆长', text: '先查索引再取书' }], interface_label: '索引柜', screen_text: 'SELECT * FROM catalog', diagram: {} },
+            { scene: '读者点头理解', shot_focus: '近景', dialogue: [{ speaker: '读者', text: '原来如此！' }], interface_label: '', screen_text: '', diagram: {} },
+          ],
+        },
+        {
+          page_key: 'p2', role: 'main', subtitle: '深入机制', page_label: '', purpose: '解释二分查找原理',
+          panels: [
+            { scene: '抽屉按字母排布', shot_focus: '俯视', dialogue: [{ speaker: '馆长', text: '每次排除一半' }], interface_label: '目录抽屉', screen_text: 'O(log N)', diagram: {} },
+          ],
+        },
+        {
+          page_key: 'app1', role: 'appendix', subtitle: '一页总结', page_label: '速查附页', purpose: '一页回顾核心口诀',
+          panels: [
+            { scene: '白板总结卡片', shot_focus: '全景', dialogue: [{ speaker: '馆长', text: '索引省去逐页翻找' }], interface_label: '要点回顾', screen_text: '', diagram: {} },
+          ],
+        },
+      ],
+    };
+    expect((await page.request.put(`${session.base}/api/works/${encodeURIComponent(workId)}/storyboard`, { headers, data: { spec } })).ok()).toBeTruthy();
+
+    const errors = await openWorkbench(page);
+    await page.locator(`#libraryNav button[data-work-id="${workId}"]`).click();
+    await expect(page.locator('#workTitle')).toHaveText('分镜分层展开回归');
+    await page.getByRole('tab', { name: '分镜与文案' }).click();
+
+    const sbPane = page.locator('#paneStoryboard');
+    const hdrDrawer = sbPane.locator('[data-header-settings="1"]');
+    const p1Card = sbPane.locator('article[data-page-key="p1"]');
+    const p2Card = sbPane.locator('article[data-page-key="p2"]');
+    const app1Card = sbPane.locator('article[data-page-key="app1"]');
+    const p1Drawer = p1Card.locator('[data-panels-drawer="p1"]');
+    const p2Drawer = p2Card.locator('[data-panels-drawer="p2"]');
+    const app1Drawer = app1Card.locator('[data-panels-drawer="app1"]');
+    const toggleAllBtn = sbPane.locator('[data-toggle-panels-all="1"]');
+
+    // 1. Default collapsed: header settings & all page panel drawers; summaries & panel-count pills accurate
+    await expect(hdrDrawer).not.toHaveAttribute('open', '');
+    await expect(hdrDrawer.locator('> summary')).toContainText('主标题：仅第 1 页 · 副标题：每页本页 · 页脚：知识漫画工坊');
+    await expect(p1Drawer).not.toHaveAttribute('open', '');
+    await expect(p2Drawer).not.toHaveAttribute('open', '');
+    await expect(app1Drawer).not.toHaveAttribute('open', '');
+    await expect(toggleAllBtn).toHaveText('展开全部分格');
+    await expect(p1Card).toContainText('2 格');
+    await expect(p1Drawer.locator('> summary')).toContainText('共 2 格 · 2 句对白 · 含屏幕字');
+    await expect(app1Drawer.locator('> summary')).toContainText('共 1 格 · 1 句对白');
+
+    // 2. Main pages hide 页码标签; appendix shows 页码标签
+    await expect(p1Card).not.toContainText('页码标签');
+    await expect(p2Card).not.toContainText('页码标签');
+    await expect(app1Card).toContainText('页码标签（附页可选）');
+
+    // 3. Expand single page p1, edit & save -> preserves p1 open while p2/app1 remain collapsed
+    await p1Drawer.locator('> summary').click();
+    await expect(p1Drawer).toHaveAttribute('open', '');
+    await expect(toggleAllBtn).toHaveText('展开全部分格');
+    await p1Card.getByLabel('第1格对白1').fill('先查索引卡片再取书');
+    await sbPane.getByRole('button', { name: '保存分镜' }).click();
+    await expect(page.locator('#notice')).toContainText('分镜已保存');
+    await expect(p1Drawer).toHaveAttribute('open', '');
+    await expect(p2Drawer).not.toHaveAttribute('open', '');
+    await expect(app1Drawer).not.toHaveAttribute('open', '');
+
+    // 4. Top toggle-all button expands all & collapses all
+    await toggleAllBtn.click();
+    await expect(toggleAllBtn).toHaveText('收起全部分格');
+    await expect(p1Drawer).toHaveAttribute('open', '');
+    await expect(p2Drawer).toHaveAttribute('open', '');
+    await expect(app1Drawer).toHaveAttribute('open', '');
+
+    await toggleAllBtn.click();
+    await expect(toggleAllBtn).toHaveText('展开全部分格');
+    await expect(p1Drawer).not.toHaveAttribute('open', '');
+    await expect(p2Drawer).not.toHaveAttribute('open', '');
+    await expect(app1Drawer).not.toHaveAttribute('open', '');
+
+    // 5. Expand p1 then switch to another work and back -> resets all drawers to collapsed
+    await p1Drawer.locator('> summary').click();
+    await expect(p1Drawer).toHaveAttribute('open', '');
+    await selectFixtureWork(page);
+    await expect(sbPane.locator('[data-panels-drawer="p1"]')).not.toHaveAttribute('open', '');
+    await page.locator(`#libraryNav button[data-work-id="${workId}"]`).click();
+    await expect(page.locator('#workTitle')).toHaveText('分镜分层展开回归');
+    await expect(p1Drawer).not.toHaveAttribute('open', '');
+    await expect(hdrDrawer).not.toHaveAttribute('open', '');
+
+    const checkOverflow = async () => {
+      const dims = await page.evaluate(() => ({ sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth }));
+      expect(dims.sw).toBeLessThanOrEqual(dims.cw);
+    };
+
+    // 6. Medium desktop 1120x800 viewport: zero horizontal overflow on storyboard page (cards & .sb-page-meta)
+    await page.setViewportSize({ width: 1120, height: 800 });
+    await checkOverflow();
+    const mediumCardFit = await p1Card.evaluate((el) => el.scrollWidth <= el.clientWidth + 1);
+    expect(mediumCardFit).toBeTruthy();
+
+    // 7. Narrow 390x844 viewport on storyboard page: zero horizontal overflow both collapsed and expanded
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.locator('#paneStudio').click();
+    await page.getByRole('tab', { name: '分镜与文案' }).click();
+    await checkOverflow();
+    await hdrDrawer.locator('> summary').click();
+    await p1Drawer.locator('> summary').click();
+    await expect(hdrDrawer).toHaveAttribute('open', '');
+    await expect(p1Drawer).toHaveAttribute('open', '');
+    await checkOverflow();
     expect(errors).toEqual([]);
   } finally {
     await page.request.delete(`${session.base}/api/works/${encodeURIComponent(workId)}`, { headers });

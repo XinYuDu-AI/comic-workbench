@@ -11,12 +11,22 @@ const SUBTITLE_DISPLAY_OPTS = [
   ['global_only', '每页只印整篇副标题'],
   ['none', '不印副标题'],
 ];
+const TITLE_SHORT = { first_page: '仅第 1 页', every_page: '每页都印', none: '不印' };
+const SUBTITLE_SHORT = { page_override: '每页本页', first_both: '首页双副标题', global_only: '仅整篇副标题', none: '不印' };
 const normMode = (val, opts, fallback) => (opts.some(([v]) => v === val) ? val : fallback);
 const hasCls = (n, cls) => String(n?.className || '').split(/\s+/).includes(cls);
 const findDesc = (node, pred) => {
   for (const c of node?.childNodes || []) if (c?.nodeType === 1) { if (pred(c)) return c; const hit = findDesc(c, pred); if (hit) return hit; }
   return null;
 };
+
+function panelsSummaryText(panels) {
+  const list = panels || [];
+  const dlgCount = list.reduce((sum, p) => sum + (p.dialogue || []).filter((d) => (d?.text || '').trim() || (d?.speaker || '').trim()).length, 0);
+  const hasScreen = list.some((p) => (p.screen_text || '').trim());
+  const parts = [`共 ${list.length} 格`, ...(dlgCount ? [`${dlgCount} 句对白`] : []), ...(hasScreen ? ['含屏幕字'] : [])];
+  return `分格与文案详情（${parts.join(' · ')}，点击展开编辑）`;
+}
 
 function clone(v) { return JSON.parse(JSON.stringify(v)); }
 
@@ -58,11 +68,23 @@ export function createStoryboard(cb) {
   let headerDefaults = { title_display: 'first_page', subtitle_display: 'page_override' };
   let stalePages = new Set(), pageInfoByKey = new Map(), selectedDrawPages = new Set(), prevPageStates = new Map();
   let busyPages = new Set(), dirty = false, allPagesBusy = false, selectionUserTouched = false, lastStateSig = '';
-  const busyWorks = new Set(), savingWorks = new Set();
-  let rewriteState = null, rewriteTimer = null;
+  const busyWorks = new Set(), savingWorks = new Set(), openPages = new Set();
+  let rewriteState = null, rewriteTimer = null, headerSettingsOpen = false;
   const isBusy = () => Boolean(workId && busyWorks.has(workId));
   const isSaving = () => Boolean(workId && savingWorks.has(workId));
   const isPageBusy = (pk) => allPagesBusy || busyPages.has(pk);
+  const isAllPanelsOpen = () => Boolean(draftSpec?.pages?.length) && draftSpec.pages.every((p) => openPages.has(p.page_key));
+  const syncToggleAllBtn = () => {
+    const btn = findDesc(root, (n) => n.dataset?.togglePanelsAll === '1');
+    if (btn) btn.textContent = isAllPanelsOpen() ? '收起全部分格' : '展开全部分格';
+  };
+  const headerSummaryText = () => {
+    const td = normMode(draftSpec.title_display, TITLE_DISPLAY_OPTS, 'every_page');
+    const sd = normMode(draftSpec.subtitle_display, SUBTITLE_DISPLAY_OPTS, 'page_override');
+    const ft = (draftSpec.footer || '').trim();
+    const parts = [`主标题：${TITLE_SHORT[td]}`, `副标题：${SUBTITLE_SHORT[sd]}`, ...(ft ? [`页脚：${ft.length > 24 ? `${ft.slice(0, 24)}…` : ft}`] : [])];
+    return `页眉显示与页脚设置（${parts.join(' · ')}，点击展开）`;
+  };
 
   function stopRewrite() {
     if (rewriteTimer) { clearInterval(rewriteTimer); rewriteTimer = null; }
@@ -209,12 +231,12 @@ export function createStoryboard(cb) {
     }
   }
 
-  function renderPanel(page, panel, pIdx) {
+  function renderPanel(page, panel, pIdx, onSummary = null) {
     const dlgList = el('div', { className: 'dlg-list' });
     (panel.dialogue || []).forEach((dlg, dIdx) => {
       dlgList.append(el('div', { className: 'dialogue-row' },
-        bindField(el('input', { type: 'text', placeholder: '说话人', 'aria-label': `第${pIdx + 1}格说话人${dIdx + 1}` }), () => dlg.speaker, (v) => { dlg.speaker = v; }),
-        bindField(el('input', { type: 'text', placeholder: '对白内容（将准确画入画面）', 'aria-label': `第${pIdx + 1}格对白${dIdx + 1}` }), () => dlg.text, (v) => { dlg.text = v; }),
+        bindField(el('input', { type: 'text', placeholder: '说话人', 'aria-label': `第${pIdx + 1}格说话人${dIdx + 1}` }), () => dlg.speaker, (v) => { dlg.speaker = v; onSummary?.(); }),
+        bindField(el('input', { type: 'text', placeholder: '对白内容（将准确画入画面）', 'aria-label': `第${pIdx + 1}格对白${dIdx + 1}` }), () => dlg.text, (v) => { dlg.text = v; onSummary?.(); }),
         el('button', {
           type: 'button', className: 'sm danger', text: '删',
           onClick: () => { panel.dialogue.splice(dIdx, 1); markDirty(); drawUI(); },
@@ -231,12 +253,12 @@ export function createStoryboard(cb) {
       ),
       el('label', { text: '画面场景' }),
       bindField(el('textarea', { rows: 2, className: 'field', 'aria-label': `${page.page_key}第${pIdx + 1}格场景` }), () => panel.scene, (v) => { panel.scene = v; }),
-      el('div', { className: 'sb-grid' },
+      el('div', { className: 'sb-meta-grid' },
         el('div', null, el('label', { text: '镜头焦点' }), bindField(el('input', { className: 'field', type: 'text' }), () => panel.shot_focus, (v) => { panel.shot_focus = v; })),
         el('div', null, el('label', { text: '界面标签' }), bindField(el('input', { className: 'field', type: 'text' }), () => panel.interface_label, (v) => { panel.interface_label = v; })),
       ),
       el('label', { text: '屏幕 / 代码文字（原样呈现）' }),
-      bindField(el('textarea', { rows: 2, className: 'field mono' }), () => panel.screen_text, (v) => { panel.screen_text = v; }),
+      bindField(el('textarea', { rows: 2, className: 'field mono' }), () => panel.screen_text, (v) => { panel.screen_text = v; onSummary?.(); }),
       el('div', { className: 'row-between' },
         el('label', { text: '对白气泡' }),
         el('button', {
@@ -264,65 +286,87 @@ export function createStoryboard(cb) {
       markDirty(); drawUI();
     };
 
-    const st = pageDrawState(page.page_key), pkBusy = isPageBusy(page.page_key);
-    const isRewriting = Boolean(rewriteState && rewriteState.workId === workId && rewriteState.pageKey === page.page_key);
+    const pk = page.page_key, st = pageDrawState(pk), pkBusy = isPageBusy(pk), isAppendix = page.role === 'appendix';
+    const isRewriting = Boolean(rewriteState && rewriteState.workId === workId && rewriteState.pageKey === pk);
     const drawChk = el('input', {
-      type: 'checkbox', checked: selectedDrawPages.has(page.page_key),
-      'aria-label': `参与绘制 ${page.page_key}`, dataset: { drawCheck: page.page_key },
+      type: 'checkbox', checked: selectedDrawPages.has(pk),
+      'aria-label': `参与绘制 ${pk}`, dataset: { drawCheck: pk },
       onChange: (e) => {
         selectionUserTouched = true;
-        if (e.target.checked) selectedDrawPages.add(page.page_key);
-        else selectedDrawPages.delete(page.page_key);
+        if (e.target.checked) selectedDrawPages.add(pk);
+        else selectedDrawPages.delete(pk);
         drawUI();
       },
     });
+    const subField = el('div', null, el('label', { text: '本页副标题（留空沿用主副标题）' }), bindField(el('input', { className: 'field', type: 'text' }), () => page.subtitle, (v) => { page.subtitle = v; }));
+    const purposeField = bindField(el('input', { className: 'field', type: 'text' }), () => page.purpose, (v) => { page.purpose = v; });
+    const panelsSummary = el('summary', { text: panelsSummaryText(page.panels) });
+    const syncPanelsSummary = () => { panelsSummary.textContent = panelsSummaryText(page.panels); };
+    const isOpen = openPages.has(pk);
+    const panelsDrawer = el('details', { className: 'sb-panels-drawer', dataset: { panelsDrawer: pk }, open: isOpen },
+      panelsSummary,
+      el('div', { className: 'review-drawer-body' },
+        ...page.panels.map((panel, pIdx) => renderPanel(page, panel, pIdx, syncPanelsSummary)),
+        el('div', { className: 'row-between sb-add-panel' },
+          page.panels.length < 12 ? el('button', {
+            type: 'button', className: 'sm', text: '+ 添加分格',
+            onClick: () => { page.panels.push({ scene: '', shot_focus: '', dialogue: [], screen_text: '', interface_label: '', diagram: {} }); markDirty(); drawUI(); },
+          }) : el('span', { className: 'hint', text: '单页最多 12 格' }),
+        ),
+        el('div', { className: 'revise-bar' },
+          rewriteInput,
+          el('button', { type: 'button', className: 'sm', text: isRewriting ? '改写中…' : '重写本页', disabled: isBusy(), onClick: () => rewritePage(pk, rewriteInput.value) }),
+        ),
+      ),
+    );
+    let lastOpen = isOpen;
+    panelsDrawer.addEventListener('toggle', () => {
+      if (panelsDrawer.open === lastOpen) return;
+      lastOpen = panelsDrawer.open;
+      if (panelsDrawer.open) openPages.add(pk); else openPages.delete(pk);
+      syncToggleAllBtn();
+    });
 
-    return el('article', { className: 'card', dataset: { pageKey: page.page_key } },
+    return el('article', { className: 'card', dataset: { pageKey: pk } },
       el('div', { className: 'card-header' },
         el('div', { className: 'row-wrap' },
-          el('strong', { text: `第 ${idx + 1} 页 · ${page.page_key}` }),
-          el('span', { className: 'pill accent', text: marks[page.page_key] || '' }),
+          el('strong', { text: `第 ${idx + 1} 页 · ${pk}` }),
+          el('span', { className: 'pill accent', text: marks[pk] || '' }),
           el('span', { className: `pill${st.pill ? ` ${st.pill}` : ''}`, text: st.label, dataset: { drawStatus: st.key } }),
+          el('span', { className: 'pill', text: `${page.panels.length} 格` }),
         ),
         el('div', { className: 'page-toolbar' },
           el('label', { className: 'check-inline page-draw-check' }, drawChk, '参与绘制'),
           el('button', {
             type: 'button', className: 'sm', text: pkBusy ? '绘制中…' : '绘制此页', disabled: isBusy() || pkBusy,
-            dataset: { drawPageBtn: page.page_key }, onClick: () => startDraw([page.page_key]),
+            dataset: { drawPageBtn: pk }, onClick: () => startDraw([pk]),
           }),
           roleSel,
-          el('button', { type: 'button', className: 'sm', text: '上移', disabled: idx === 0, onClick: () => move(-1) }),
-          el('button', { type: 'button', className: 'sm', text: '下移', disabled: idx === draftSpec.pages.length - 1, onClick: () => move(1) }),
+          el('button', { type: 'button', className: 'sm quiet', text: '上移', disabled: idx === 0, onClick: () => move(-1) }),
+          el('button', { type: 'button', className: 'sm quiet', text: '下移', disabled: idx === draftSpec.pages.length - 1, onClick: () => move(1) }),
           draftSpec.pages.length > 1 ? el('button', {
-            type: 'button', className: 'sm danger', text: '删页',
-            onClick: () => { selectedDrawPages.delete(page.page_key); draftSpec.pages.splice(idx, 1); markDirty(); drawUI(); },
+            type: 'button', className: 'sm quiet danger', text: '删页',
+            onClick: () => { selectedDrawPages.delete(pk); openPages.delete(pk); draftSpec.pages.splice(idx, 1); markDirty(); drawUI(); },
           }) : null,
         ),
       ),
-      el('div', { className: 'sb-grid' },
+      isAppendix ? el('div', { className: 'sb-meta-grid' },
         el('div', null, el('label', { text: '页码标签（附页可选）' }), bindField(el('input', { className: 'field', type: 'text', placeholder: '附页' }), () => page.page_label, (v) => { page.page_label = v; }, true)),
-        el('div', null, el('label', { text: '本页副标题（留空沿用主副标题）' }), bindField(el('input', { className: 'field', type: 'text' }), () => page.subtitle, (v) => { page.subtitle = v; })),
+        subField,
+      ) : el('div', { className: 'sb-page-meta' },
+        subField,
+        el('div', null, el('label', { text: '本页叙事目标' }), purposeField),
       ),
-      el('label', { text: '本页叙事目标' }),
-      bindField(el('input', { className: 'field', type: 'text' }), () => page.purpose, (v) => { page.purpose = v; }),
-      ...page.panels.map((panel, pIdx) => renderPanel(page, panel, pIdx)),
-      el('div', { className: 'row-between' },
-        page.panels.length < 12 ? el('button', {
-          type: 'button', className: 'sm', text: '+ 添加分格',
-          onClick: () => { page.panels.push({ scene: '', shot_focus: '', dialogue: [], screen_text: '', interface_label: '', diagram: {} }); markDirty(); drawUI(); },
-        }) : el('span', { className: 'hint', text: '单页最多 12 格' }),
-      ),
-      isRewriting ? el('div', { className: 'page-live-bar', role: 'status', dataset: { rewriteLive: page.page_key } },
+      isAppendix ? el('label', { text: '本页叙事目标' }) : null,
+      isAppendix ? purposeField : null,
+      isRewriting ? el('div', { className: 'page-live-bar', role: 'status', dataset: { rewriteLive: pk } },
         el('div', { className: 'page-live-info' },
           el('span', { className: 'pulse-dot', 'aria-hidden': 'true' }),
-          el('span', { className: 'page-live-msg', text: `正在改写 ${page.page_key} 分镜：${rewriteState.message}` }),
+          el('span', { className: 'page-live-msg', text: `正在改写 ${pk} 分镜：${rewriteState.message}` }),
         ),
         el('span', { className: 'chat-activity-elapsed', text: `已用 ${Math.max(0, Math.floor((Date.now() - rewriteState.startedAt) / 1000))}s` }),
       ) : null,
-      el('div', { className: 'revise-bar' },
-        rewriteInput,
-        el('button', { type: 'button', className: 'sm', text: isRewriting ? '改写中…' : '重写本页', disabled: isBusy(), onClick: () => rewritePage(page.page_key, rewriteInput.value) }),
-      ),
+      panelsDrawer,
     );
   }
 
@@ -333,7 +377,10 @@ export function createStoryboard(cb) {
     if (!draftSpec) {
       root.append(el('div', { className: 'card-empty' },
         el('p', { text: '当前还没有分镜与文案。可在左侧点击「生成分镜」，或手动创建空白分镜开始编辑。' }),
-        el('button', { type: 'button', className: 'primary', text: '+ 手动新建分镜', onClick: () => { draftSpec = blankSpec(workTitle, headerDefaults); dirty = true; syncDefaultSelection(); drawUI(true); } }),
+        el('button', {
+          type: 'button', className: 'primary', text: '+ 手动新建分镜',
+          onClick: () => { draftSpec = blankSpec(workTitle, headerDefaults); dirty = true; openPages.clear(); openPages.add('p1'); headerSettingsOpen = false; syncDefaultSelection(); drawUI(true); },
+        }),
       ));
       root.scrollTop = 0;
       return;
@@ -341,6 +388,7 @@ export function createStoryboard(cb) {
     const marks = computeMarks(draftSpec.pages);
     const orderedSel = getOrderedSelected(), selCount = orderedSel.length, selHasBusy = orderedSel.some(isPageBusy);
     const allSelected = draftSpec.pages.length > 0 && selCount === draftSpec.pages.length;
+    const allOpen = isAllPanelsOpen();
     root.append(el('div', { className: 'sticky-bar' },
       el('div', { className: 'row-wrap' },
         el('span', { className: 'pill', text: serverRev ? `分镜第 ${serverRev} 版` : '新建分镜' }),
@@ -353,12 +401,25 @@ export function createStoryboard(cb) {
           type: 'button', className: 'sm', text: allSelected ? '取消全选' : '全选', dataset: { selectAllBtn: '1' },
           onClick: () => { selectedDrawPages = allSelected ? new Set() : new Set(draftSpec.pages.map((p) => p.page_key)); selectionUserTouched = true; drawUI(); },
         }),
+        el('button', {
+          type: 'button', className: 'sm', text: allOpen ? '收起全部分格' : '展开全部分格', dataset: { togglePanelsAll: '1' },
+          onClick: () => {
+            if (isAllPanelsOpen()) openPages.clear();
+            else for (const p of draftSpec.pages) openPages.add(p.page_key);
+            drawUI();
+          },
+        }),
         selCount === 0 ? el('span', { className: 'hint', text: '请先勾选要绘制的页面', dataset: { drawHint: '1' } }) : null,
       ),
       el('div', { className: 'row-wrap' },
         el('button', {
           type: 'button', className: 'sm', text: '放弃修改', hidden: !dirty || !serverSpec, dataset: { discardBtn: '1' },
-          onClick: () => { draftSpec = clone(serverSpec); dirty = false; syncDefaultSelection(); drawUI(); },
+          onClick: () => {
+            draftSpec = clone(serverSpec); dirty = false;
+            const valid = new Set(draftSpec.pages.map((p) => p.page_key));
+            for (const k of [...openPages]) if (!valid.has(k)) openPages.delete(k);
+            syncDefaultSelection(); drawUI();
+          },
         }),
         el('button', { type: 'button', className: 'sm', text: isSaving() ? '保存中…' : '保存分镜', disabled: isBusy(), dataset: { saveBtn: '1' }, onClick: saveStoryboard }),
         el('button', {
@@ -378,18 +439,36 @@ export function createStoryboard(cb) {
       ));
     });
 
+    const headerSummary = el('summary', { text: headerSummaryText() });
+    const syncHeaderSummary = () => { headerSummary.textContent = headerSummaryText(); };
+    const headerDrawer = el('details', { className: 'sb-sub-drawer', dataset: { headerSettings: '1' }, open: headerSettingsOpen },
+      headerSummary,
+      el('div', { className: 'review-drawer-body' },
+        el('div', { className: 'sb-meta-grid' },
+          el('div', null, el('label', { text: '主标题显示' }), bindSelect(TITLE_DISPLAY_OPTS, draftSpec.title_display, 'every_page', '主标题显示', (v) => { draftSpec.title_display = v; syncHeaderSummary(); })),
+          el('div', null, el('label', { text: '副标题显示' }), bindSelect(SUBTITLE_DISPLAY_OPTS, draftSpec.subtitle_display, 'page_override', '副标题显示', (v) => { draftSpec.subtitle_display = v; syncHeaderSummary(); })),
+        ),
+        el('label', { text: '页脚' }),
+        bindField(el('input', { className: 'field', type: 'text', 'aria-label': '页脚' }), () => draftSpec.footer, (v) => { draftSpec.footer = v; syncHeaderSummary(); }),
+      ),
+    );
+    let lastHeaderOpen = headerSettingsOpen;
+    headerDrawer.addEventListener('toggle', () => {
+      if (headerDrawer.open === lastHeaderOpen) return;
+      lastHeaderOpen = headerDrawer.open;
+      headerSettingsOpen = headerDrawer.open;
+    });
+
     root.append(el('section', { className: 'card' },
       el('h3', { text: '漫画抬头与整体风格' }),
-      el('div', { className: 'sb-grid' },
+      el('div', { className: 'sb-meta-grid' },
         el('div', null, el('label', { text: '漫画标题' }), bindField(el('input', { className: 'field', type: 'text', 'aria-label': '漫画标题' }), () => draftSpec.title, (v) => { draftSpec.title = v; })),
         el('div', null, el('label', { text: '副标题' }), bindField(el('input', { className: 'field', type: 'text', 'aria-label': '副标题' }), () => draftSpec.subtitle, (v) => { draftSpec.subtitle = v; })),
-        el('div', null, el('label', { text: '主标题显示' }), bindSelect(TITLE_DISPLAY_OPTS, draftSpec.title_display, 'every_page', '主标题显示', (v) => { draftSpec.title_display = v; })),
-        el('div', null, el('label', { text: '副标题显示' }), bindSelect(SUBTITLE_DISPLAY_OPTS, draftSpec.subtitle_display, 'page_override', '副标题显示', (v) => { draftSpec.subtitle_display = v; })),
-        el('div', null, el('label', { text: '页脚' }), bindField(el('input', { className: 'field', type: 'text', 'aria-label': '页脚' }), () => draftSpec.footer, (v) => { draftSpec.footer = v; })),
-        el('div', null, el('label', { text: '核心问题' }), bindField(el('input', { className: 'field', type: 'text', 'aria-label': '核心问题' }), () => draftSpec.core_question, (v) => { draftSpec.core_question = v; })),
       ),
+      el('label', { text: '核心问题' }),
+      bindField(el('input', { className: 'field', type: 'text', 'aria-label': '核心问题' }), () => draftSpec.core_question, (v) => { draftSpec.core_question = v; }),
       el('label', { text: '画面与美术风格' }),
-      bindField(el('textarea', { rows: 2, className: 'field', 'aria-label': '画面风格' }), () => draftSpec.art_direction, (v) => { draftSpec.art_direction = v; }),
+      bindField(el('textarea', { rows: 3, className: 'field', 'aria-label': '画面风格' }), () => draftSpec.art_direction, (v) => { draftSpec.art_direction = v; }),
       el('div', { className: 'row-between' },
         el('label', { text: '出场角色设定' }),
         el('button', {
@@ -398,6 +477,7 @@ export function createStoryboard(cb) {
         }),
       ),
       charsBox,
+      headerDrawer,
     ));
 
     draftSpec.pages.forEach((page, idx) => root.append(renderPage(page, idx, marks)));
@@ -412,6 +492,7 @@ export function createStoryboard(cb) {
             panels: [{ scene: '补充画面场景描述', shot_focus: '', dialogue: [], screen_text: '', interface_label: '', diagram: {} }],
           });
           selectedDrawPages.add(nk);
+          openPages.add(nk);
           markDirty(); drawUI();
         },
       }));
@@ -422,7 +503,7 @@ export function createStoryboard(cb) {
   function render(detail, opts = {}) {
     const nextId = detail?.work?.id || null;
     const switched = nextId !== workId;
-    if (switched) stopRewrite();
+    if (switched) { stopRewrite(); openPages.clear(); headerSettingsOpen = false; }
     const force = Boolean(opts?.force);
     const prevRev = serverRev;
     workId = nextId;
@@ -468,6 +549,7 @@ export function createStoryboard(cb) {
     draftSpec = sb?.spec ? clone(sb.spec) : null;
     dirty = false;
     const nextStates = new Map((draftSpec?.pages || []).map((p) => [p.page_key, pageDrawState(p.page_key).key]));
+    for (const k of [...openPages]) if (!nextStates.has(k)) openPages.delete(k);
     const nextSig = [...nextStates.entries()].map(([k, v]) => `${k}:${v}`).join(',');
     if (switched || serverRev !== prevRev || (nextSig !== lastStateSig && !selectionUserTouched)) {
       syncDefaultSelection();
