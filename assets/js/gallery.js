@@ -11,6 +11,7 @@ const BUSY_LABEL = { draw: '绘制中…', revise: '修订中…', redraw: '重�
 const LIVE_PREFIX = { draw: '正在绘制本页', revise: '正在修订本页', redraw: '正在重画本页', check: '正在核对本页' };
 const STAGE_PREFIX = { text_read: '正在盲读核字', review: '正在 5 维复核', repair: '正在自动修复' };
 const STAGE_BUSY_LABEL = { text_read: '核字中…', review: '复核中…', repair: '修复中…' };
+const RISK_TC_REASON = { differ: '文字核验有差异', uncertain: '文字建议目视确认', invalid: '文字需重新核对' };
 const busyLabelOf = (bp) => (bp.status === 'queued' ? '排队中…' : (STAGE_BUSY_LABEL[bp.stage] || BUSY_LABEL[bp.kind] || '处理中…'));
 const EFFORTS = new Set(['low', 'medium', 'high', 'xhigh']);
 const normEffort = (v) => (EFFORTS.has(v) ? v : 'high');
@@ -79,8 +80,8 @@ export function formatIssue(iss) {
 
 export function createGallery(cb) {
   const root = document.getElementById('paneGallery');
-  let workId = null, projectId = null, pages = [], allPagesBusy = false, hasRefs = true, addingRefGuide = false;
-  const busyPages = new Map(), jobsById = new Map(), progressByPage = new Map(), submittingPages = new Set(), pendingByPage = new Map(), dismissedRefGuide = new Set();
+  let workId = null, projectId = null, pages = [], allPagesBusy = false, hasRefs = true, addingRefGuide = false, adoptingAll = false;
+  const busyPages = new Map(), jobsById = new Map(), progressByPage = new Map(), submittingPages = new Set(), submittingActionByPage = new Map(), downloadingPages = new Set(), pendingByPage = new Map(), dismissedRefGuide = new Set();
   const viewingByPage = new Map(), checkedIssues = new Map(), noteByPage = new Map();
   const deepByPage = new Map(), refineByPage = new Map(), minorOpen = new Set(), drawerOpen = new Set(), pageErrors = new Map();
   const isPageBusy = (pk) => allPagesBusy || submittingPages.has(pk) || busyPages.has(pk);
@@ -104,6 +105,7 @@ export function createGallery(cb) {
   }
 
   const pageCards = () => [...(root.children || root.childNodes || [])].filter((n) => n?.dataset?.pageKey);
+  const findGalleryBar = () => [...(root.children || root.childNodes || [])].find((n) => n?.dataset?.galleryBar) || null;
   const findRefBanner = () => [...(root.children || root.childNodes || [])].find((n) => n?.dataset?.refGuide) || null;
   const postReference = (wid, pid, pk) => api(
     'POST',
@@ -121,6 +123,14 @@ export function createGallery(cb) {
     if (typeof root.prepend === 'function') { root.prepend(node); return; }
     if (typeof root.insertBefore === 'function') { root.insertBefore(node, root.firstChild || null); return; }
     if (Array.isArray(root.childNodes)) { if ('parentNode' in node) node.parentNode = root; root.childNodes.unshift(node); }
+  }
+  function insertBeforeNode(refNode, node) {
+    if (typeof root.insertBefore === 'function') { root.insertBefore(node, refNode || null); return; }
+    if (Array.isArray(root.childNodes)) {
+      if ('parentNode' in node) node.parentNode = root;
+      const idx = refNode ? root.childNodes.indexOf(refNode) : -1;
+      if (idx === -1) root.childNodes.push(node); else root.childNodes.splice(idx, 0, node);
+    }
   }
   function cardImgInfo(card) {
     const img = (typeof card?.querySelector === 'function' && card.querySelector('.gallery-img'))
@@ -168,6 +178,7 @@ export function createGallery(cb) {
     if (!page || !oldCard) { drawUI(); return; }
     const anchor = captureAnchor(pk);
     if (!replaceCard(oldCard, renderPageCard(page, cardImgInfo(oldCard)))) { drawUI(); return; }
+    syncGalleryBar();
     restoreAnchor(anchor);
   }
 
@@ -189,23 +200,25 @@ export function createGallery(cb) {
     return [...map.values()];
   }
 
-  async function runPageAction(pk, fn, okMsg = '') {
+  async function runPageAction(pk, fn, okMsg = '', action = '') {
     if (submittingPages.has(pk)) return;
     const boundWorkId = workId;
-    submittingPages.add(pk); refreshPageCard(pk);
+    submittingPages.add(pk);
+    if (action) submittingActionByPage.set(pk, action);
+    refreshPageCard(pk);
     try {
       const ok = await fn();
       if (okMsg && ok !== false) cb.onNotify(okMsg, 'good');
       await cb.onRefreshWork();
     } catch (err) { cb.onNotify(err.message, 'error'); }
-    finally { if (workId === boundWorkId) { submittingPages.delete(pk); refreshPageCard(pk); } }
+    finally { if (workId === boundWorkId) { submittingPages.delete(pk); submittingActionByPage.delete(pk); refreshPageCard(pk); } }
   }
 
   const jobRunning = (j) => !j?.status || j.status === 'running' || j.status === 'queued';
   const redrawPage = (pk, msg) => runPageAction(pk, async () => {
     pageErrors.delete(pk);
     return jobRunning(await api('POST', `/api/works/${encodeURIComponent(workId)}/pages/${encodeURIComponent(pk)}/redraw`, { request_id: reqId() })) && !pageErrors.has(pk);
-  }, msg);
+  }, msg, 'redraw');
   function buildGuidedRedrawNote(pk, issues, selSet) {
     const rawNote = (noteByPage.get(pk) || '').trim();
     const picked = issues.filter((iss) => selSet.has(iss.id)).map((iss) => {
@@ -226,7 +239,7 @@ export function createGallery(cb) {
         if (pendingByPage.get(pk) !== entry || pageErrors.has(pk) || !jobRunning(job)) { pendingByPage.delete(pk); return false; }
         entry.jobId = job?.id || '';
       } catch (err) { pendingByPage.delete(pk); throw err; }
-    }, okMsg);
+    }, okMsg, kind);
   }
   function submitRevise(pk, cand, validIds, selSet) {
     const selectedIds = [...selSet].filter((id) => validIds.has(id));
@@ -351,17 +364,21 @@ export function createGallery(cb) {
     if (liveBar) card.append(liveBar);
 
     const isAdopted = cand.id === page.adopted_candidate_id;
+    const subAct = submittingActionByPage.get(pk) || '';
+    const downloading = downloadingPages.has(pk);
     const candIdx = cands.findIndex((c) => c.id === cand.id);
     const verNum = candIdx >= 0 ? cands.length - candIdx : 1;
     const deepChk = el('input', { type: 'checkbox', checked: Boolean(deepByPage.get(pk)), onChange: (e) => deepByPage.set(pk, e.target.checked) });
     card.append(el('div', { className: 'row-wrap' },
       el('button', {
-        type: 'button', className: `sm${isAdopted ? '' : ' primary'}`, text: isAdopted ? '已采用' : '设为采用', disabled: submitting || isAdopted,
-        onClick: () => runPageAction(pk, () => api('POST', `/api/works/${encodeURIComponent(workId)}/pages/${encodeURIComponent(pk)}/adopt`, { candidate_id: cand.id }), `已采用 ${pk} 的当前版本。`),
+        type: 'button', className: `sm${isAdopted ? '' : ' primary'}`,
+        text: subAct === 'adopt' ? '采用中…' : (isAdopted ? '已采用' : '设为采用'),
+        disabled: submitting || adoptingAll || isAdopted,
+        onClick: () => runPageAction(pk, () => api('POST', `/api/works/${encodeURIComponent(workId)}/pages/${encodeURIComponent(pk)}/adopt`, { candidate_id: cand.id }), `已采用 ${pk} 的当前版本。`, 'adopt'),
       }),
       el('button', {
         type: 'button', className: 'sm', text: '核对文字', disabled: pageBusy,
-        onClick: () => runPageAction(pk, () => api('POST', `/api/works/${encodeURIComponent(workId)}/candidates/${encodeURIComponent(cand.id)}/check`, { deep_review: Boolean(deepByPage.get(pk)), request_id: reqId() }), `已开始核对 ${pk} 的画面文字。`),
+        onClick: () => runPageAction(pk, () => api('POST', `/api/works/${encodeURIComponent(workId)}/candidates/${encodeURIComponent(cand.id)}/check`, { deep_review: Boolean(deepByPage.get(pk)), request_id: reqId() }), `已开始核对 ${pk} 的画面文字。`, 'check'),
       }),
       el('label', { className: 'check-row hint' }, deepChk, '5 维深度复核'),
       el('button', {
@@ -369,11 +386,21 @@ export function createGallery(cb) {
         onClick: () => cb.onDiscussCandidate?.({ pageKey: pk, candidateId: cand.id, displayMark: page.display_mark || pk, versionLabel: `版本 ${verNum}` }),
       }),
       el('button', { type: 'button', className: 'sm', text: '重画此页', disabled: pageBusy, onClick: () => redrawPage(pk, `已开始重画页面 ${pk}。`) }),
-      el('button', { type: 'button', className: 'sm', text: '下载原图', onClick: () => downloadFile(imgPath, `${pk}.png`).catch((err) => cb.onNotify(err.message, 'error')) }),
       el('button', {
-        type: 'button', className: 'sm', text: '加入参考图', disabled: submitting || !page.adopted_candidate_id,
+        type: 'button', className: 'sm', text: downloading ? '下载中…' : '下载原图', disabled: downloading,
+        onClick: async () => {
+          if (downloadingPages.has(pk)) return;
+          const boundWorkId = workId;
+          downloadingPages.add(pk); refreshPageCard(pk);
+          try { await downloadFile(imgPath, `${pk}.png`); }
+          catch (err) { cb.onNotify(err.message, 'error'); }
+          finally { if (workId === boundWorkId) { downloadingPages.delete(pk); refreshPageCard(pk); } }
+        },
+      }),
+      el('button', {
+        type: 'button', className: 'sm', text: subAct === 'ref' ? '加入中…' : '加入参考图', disabled: submitting || !page.adopted_candidate_id,
         title: page.adopted_candidate_id ? '将本页已采用画稿加入参考图' : '请先设为采用再加入参考图',
-        onClick: () => runPageAction(pk, () => postReference(workId, projectId, pk), projectId ? '已加入所属项目的共享参考图。' : '已加入本篇参考图。'),
+        onClick: () => runPageAction(pk, () => postReference(workId, projectId, pk), projectId ? '已加入所属项目的共享参考图。' : '已加入本篇参考图。', 'ref'),
       }),
     ));
 
@@ -523,13 +550,92 @@ export function createGallery(cb) {
       ),
     );
   }
+  function galleryAdoptStats() {
+    const adoptedCount = pages.filter((p) => Boolean(p.adopted_candidate_id)).length;
+    const targets = [];
+    let pendingCount = 0;
+    for (const p of pages) {
+      const cand = activeCand(p);
+      if (!cand || cand.id === p.adopted_candidate_id) continue;
+      pendingCount += 1;
+      if (!isPageBusy(p.page_key)) targets.push({ page: p, cand });
+    }
+    return { adoptedCount, targets, pendingCount };
+  }
+
+  async function handleAdoptAll() {
+    if (!workId || adoptingAll) return;
+    const boundWorkId = workId;
+    const { targets } = galleryAdoptStats();
+    if (!targets.length) return;
+    const warnings = [];
+    for (const { page, cand } of targets) {
+      const reasons = [];
+      const tcReason = cand.text_check ? RISK_TC_REASON[cand.text_check.decision] : '';
+      if (tcReason) reasons.push(tcReason);
+      if (page.stale || !page.has_current_candidate) reasons.push('分镜已改，画稿过期');
+      if (reasons.length) warnings.push(`· ${page.display_mark || page.page_key}（${page.page_key}）：${reasons.join('、')}`);
+    }
+    if (warnings.length) {
+      const ok = await cb.onConfirm?.(
+        '确认一键采用这些画稿？',
+        `以下页面存在待确认项：\n${warnings.join('\n')}\n\n确认后将按各页当前预览版本批量采用。`,
+        '仍然全部采用',
+      );
+      if (!ok || workId !== boundWorkId) return;
+    }
+    adoptingAll = true;
+    syncGalleryBar();
+    try {
+      await api('POST', `/api/works/${encodeURIComponent(boundWorkId)}/pages/adopt-all`, {
+        items: targets.map(({ page, cand }) => ({ page_key: page.page_key, candidate_id: cand.id })),
+      });
+      if (workId !== boundWorkId) return;
+      adoptingAll = false;
+      cb.onNotify(`已一键采用 ${targets.length} 页画稿。`, 'good');
+      await cb.onRefreshWork();
+    } catch (err) {
+      if (workId === boundWorkId) cb.onNotify(err.message, 'error');
+    } finally {
+      if (workId === boundWorkId && adoptingAll) { adoptingAll = false; drawUI(); }
+    }
+  }
+
+  function renderGalleryToolbar() {
+    const { adoptedCount, targets, pendingCount } = galleryAdoptStats();
+    const allAdopted = pages.length > 0 && adoptedCount === pages.length;
+    let btnText = '一键采用全部', btnCls = 'sm', btnDisabled = true;
+    if (adoptingAll) { btnText = '批量采用中…'; btnCls = 'sm primary'; }
+    else if (targets.length > 0) { btnText = `一键采用全部（${targets.length}）`; btnCls = 'sm primary'; btnDisabled = false; }
+    else if (pendingCount > 0) { btnText = '一键采用全部（待空闲）'; }
+    else if (allAdopted) { btnText = '已全部采用'; }
+    return el('div', { className: 'sticky-bar gallery-toolbar', dataset: { galleryBar: '1' } },
+      el('div', { className: 'row-wrap' },
+        el('span', { className: `pill${allAdopted ? ' good' : ''}`, text: `已采用 ${adoptedCount} / ${pages.length} 页` }),
+      ),
+      el('div', { className: 'row-wrap' },
+        el('button', {
+          type: 'button', className: btnCls, text: btnText, disabled: btnDisabled,
+          dataset: { adoptAllBtn: '1' }, onClick: handleAdoptAll,
+        }),
+      ),
+    );
+  }
+
+  function syncGalleryBar() {
+    if (!workId || !pages.length) return;
+    const existing = findGalleryBar(), next = renderGalleryToolbar();
+    if (existing) { if (!replaceCard(existing, next)) { removeNode(existing); insertFirst(next); } }
+    else insertFirst(next);
+  }
+
   function syncRefGuideBanner() {
     const existing = findRefBanner();
     const adoptedPage = (workId && !hasRefs && !dismissedRefGuide.has(workId)) ? (pages.find((p) => p.adopted_candidate_id) || null) : null;
     if (!adoptedPage) { if (existing) removeNode(existing); return; }
     const next = renderRefGuideBanner(adoptedPage);
-    if (existing) { if (!replaceCard(existing, next)) { removeNode(existing); insertFirst(next); } }
-    else insertFirst(next);
+    if (existing) { if (!replaceCard(existing, next)) { removeNode(existing); insertBeforeNode(pageCards()[0] || null, next); } }
+    else insertBeforeNode(pageCards()[0] || null, next);
   }
 
   function drawUI(resetScroll = false) {
@@ -538,15 +644,15 @@ export function createGallery(cb) {
       root.append(el('div', { className: 'card-empty', text: !workId ? '请先选择一篇作品。' : '还没有画稿页面。请先在「分镜与文案」保存分镜并点击「开始绘制」。' }));
       return;
     }
-    if (resetScroll) { clear(root); syncRefGuideBanner(); for (const p of pages) root.append(renderPageCard(p)); root.scrollTop = 0; return; }
-    const anchor = captureAnchor(), existing = pageCards(), existingBanner = findRefBanner();
+    if (resetScroll) { clear(root); syncGalleryBar(); syncRefGuideBanner(); for (const p of pages) root.append(renderPageCard(p)); root.scrollTop = 0; return; }
+    const anchor = captureAnchor(), existing = pageCards(), existingBar = findGalleryBar(), existingBanner = findRefBanner();
     const prevImgs = new Map(existing.map((c) => [c.dataset.pageKey, cardImgInfo(c)]));
-    const rebuild = () => { clear(root); syncRefGuideBanner(); for (const p of pages) root.append(renderPageCard(p, prevImgs.get(p.page_key))); };
-    const nonBannerCount = (root.children || root.childNodes || []).length - (existingBanner ? 1 : 0);
+    const rebuild = () => { clear(root); syncGalleryBar(); syncRefGuideBanner(); for (const p of pages) root.append(renderPageCard(p, prevImgs.get(p.page_key))); };
+    const nonBannerCount = (root.children || root.childNodes || []).length - (existingBar ? 1 : 0) - (existingBanner ? 1 : 0);
     const sameKeys = existing.length === pages.length && existing.length === nonBannerCount
       && existing.every((c, i) => c.dataset.pageKey === pages[i].page_key);
     if (!sameKeys || existing.some((old, i) => !replaceCard(old, renderPageCard(pages[i], prevImgs.get(pages[i].page_key))))) rebuild();
-    else syncRefGuideBanner();
+    else { syncGalleryBar(); syncRefGuideBanner(); }
     restoreAnchor(anchor);
   }
 
@@ -591,7 +697,8 @@ export function createGallery(cb) {
     if (switched) {
       viewingByPage.clear(); checkedIssues.clear(); noteByPage.clear(); deepByPage.clear(); refineByPage.clear();
       minorOpen.clear(); drawerOpen.clear(); pageErrors.clear(); pendingByPage.clear(); submittingPages.clear();
-      jobsById.clear(); progressByPage.clear(); addingRefGuide = false;
+      submittingActionByPage.clear(); downloadingPages.clear();
+      jobsById.clear(); progressByPage.clear(); addingRefGuide = false; adoptingAll = false;
     }
     workId = nextId; projectId = detail?.work?.project_id || null;
     pages = detail?.pages || [];

@@ -12,6 +12,11 @@ const SUBTITLE_DISPLAY_OPTS = [
   ['none', '不印副标题'],
 ];
 const normMode = (val, opts, fallback) => (opts.some(([v]) => v === val) ? val : fallback);
+const hasCls = (n, cls) => String(n?.className || '').split(/\s+/).includes(cls);
+const findDesc = (node, pred) => {
+  for (const c of node?.childNodes || []) if (c?.nodeType === 1) { if (pred(c)) return c; const hit = findDesc(c, pred); if (hit) return hit; }
+  return null;
+};
 
 function clone(v) { return JSON.parse(JSON.stringify(v)); }
 
@@ -52,8 +57,35 @@ export function createStoryboard(cb) {
   let workId = null, workTitle = '', serverRev = 0, serverSpec = null, draftSpec = null;
   let headerDefaults = { title_display: 'first_page', subtitle_display: 'page_override' };
   let stalePages = new Set(), pageInfoByKey = new Map(), selectedDrawPages = new Set(), prevPageStates = new Map();
-  let busyPages = new Set(), dirty = false, busy = false, allPagesBusy = false, selectionUserTouched = false, lastStateSig = '';
+  let busyPages = new Set(), dirty = false, allPagesBusy = false, selectionUserTouched = false, lastStateSig = '';
+  const busyWorks = new Set(), savingWorks = new Set();
+  let rewriteState = null, rewriteTimer = null;
+  const isBusy = () => Boolean(workId && busyWorks.has(workId));
+  const isSaving = () => Boolean(workId && savingWorks.has(workId));
   const isPageBusy = (pk) => allPagesBusy || busyPages.has(pk);
+
+  function stopRewrite() {
+    if (rewriteTimer) { clearInterval(rewriteTimer); rewriteTimer = null; }
+    rewriteState = null;
+  }
+
+  function syncRewriteBar() {
+    if (!rewriteState) return;
+    const bar = findDesc(root, (n) => n.dataset?.rewriteLive === rewriteState.pageKey);
+    if (!bar) return;
+    const msgEl = findDesc(bar, (n) => hasCls(n, 'page-live-msg'));
+    const secEl = findDesc(bar, (n) => hasCls(n, 'chat-activity-elapsed'));
+    if (msgEl) msgEl.textContent = `正在改写 ${rewriteState.pageKey} 分镜：${rewriteState.message}`;
+    if (secEl) secEl.textContent = `已用 ${Math.max(0, Math.floor((Date.now() - rewriteState.startedAt) / 1000))}s`;
+  }
+
+  function updateChatProgress(payload) {
+    if (!rewriteState || !payload || payload.kind !== 'rewrite') return;
+    if (payload.work_id && payload.work_id !== (rewriteState.workId || workId)) return;
+    if (payload.page_key && payload.page_key !== rewriteState.pageKey) return;
+    const msg = [payload.message, payload.detail].filter(Boolean).join(' · ');
+    if (msg) { rewriteState.message = msg; syncRewriteBar(); }
+  }
 
   const pageDrawState = (pk) => {
     const info = pageInfoByKey.get(pk);
@@ -73,7 +105,7 @@ export function createStoryboard(cb) {
       const badge = root.querySelector('[data-dirty-pill]');
       if (badge) badge.hidden = false;
       const saveBtn = root.querySelector('[data-save-btn]');
-      if (saveBtn) saveBtn.disabled = busy;
+      if (saveBtn) saveBtn.disabled = isBusy();
       const discardBtn = root.querySelector('[data-discard-btn]');
       if (discardBtn) discardBtn.hidden = false;
     }
@@ -94,10 +126,12 @@ export function createStoryboard(cb) {
   }
 
   async function saveStoryboard() {
-    if (!workId || !draftSpec || busy) return false;
-    busy = true; drawUI();
+    if (!workId || !draftSpec || busyWorks.has(workId)) return false;
+    const boundWorkId = workId;
+    busyWorks.add(boundWorkId); savingWorks.add(boundWorkId); drawUI();
     try {
-      const saved = await api('PUT', `/api/works/${encodeURIComponent(workId)}/storyboard`, { spec: draftSpec });
+      const saved = await api('PUT', `/api/works/${encodeURIComponent(boundWorkId)}/storyboard`, { spec: draftSpec });
+      if (workId !== boundWorkId) return false;
       serverSpec = clone(saved.spec);
       draftSpec = clone(saved.spec);
       serverRev = saved.revision;
@@ -108,24 +142,30 @@ export function createStoryboard(cb) {
       await cb.onRefreshWork();
       return true;
     } catch (err) {
-      cb.onNotify(err.message, 'error');
+      if (workId === boundWorkId) cb.onNotify(err.message, 'error');
       return false;
-    } finally { busy = false; drawUI(); }
+    } finally {
+      savingWorks.delete(boundWorkId); busyWorks.delete(boundWorkId);
+      if (workId === boundWorkId) drawUI();
+    }
   }
 
   async function startDraw(explicitKeys = null) {
-    if (!workId || !draftSpec || busy) return;
+    if (!workId || !draftSpec || busyWorks.has(workId)) return;
     const requested = Array.isArray(explicitKeys) ? [...explicitKeys] : getOrderedSelected();
     if (!requested.length) { cb.onNotify('请先勾选要绘制的页面。', 'info'); return; }
     if (requested.some(isPageBusy)) { cb.onNotify('所选页面中有正在处理中的页面，请等待完成或取消勾选该页。', 'info'); return; }
     if (dirty && !(await saveStoryboard())) return;
+    const boundWorkId = workId;
+    if (!boundWorkId || busyWorks.has(boundWorkId)) return;
     const valid = new Set((draftSpec?.pages || []).map((p) => p.page_key));
     const targets = requested.filter((k) => valid.has(k));
     if (!targets.length) { cb.onNotify('请先勾选要绘制的页面。', 'info'); return; }
     if (targets.some(isPageBusy)) { cb.onNotify('所选页面中有正在处理中的页面，请等待完成或取消勾选该页。', 'info'); return; }
-    busy = true; drawUI();
+    busyWorks.add(boundWorkId); drawUI();
     try {
-      await api('POST', `/api/works/${encodeURIComponent(workId)}/draw`, { page_keys: targets, request_id: reqId() });
+      await api('POST', `/api/works/${encodeURIComponent(boundWorkId)}/draw`, { page_keys: targets, request_id: reqId() });
+      if (workId !== boundWorkId) return;
       selectionUserTouched = false; lastStateSig = ''; prevPageStates.clear();
       const msg = targets.length === 1
         ? `已开始绘制页面 ${targets[0]}，可在「画稿与审阅」实时查看进展。`
@@ -133,27 +173,40 @@ export function createStoryboard(cb) {
       cb.onNotify(msg, 'good');
       cb.onSwitchTab('gallery');
       await cb.onRefreshWork();
-    } catch (err) { cb.onNotify(err.message, 'error'); }
-    finally { busy = false; drawUI(); }
+    } catch (err) { if (workId === boundWorkId) cb.onNotify(err.message, 'error'); }
+    finally { busyWorks.delete(boundWorkId); if (workId === boundWorkId) drawUI(); }
   }
 
   async function rewritePage(pageKey, instruction) {
-    if (!workId || !instruction.trim() || busy) return;
+    if (!workId || !instruction.trim() || busyWorks.has(workId)) return;
     if (dirty && !(await saveStoryboard())) return;
-    busy = true; drawUI();
-    cb.onNotify(`正在请创作助手改写页面 ${pageKey}…`, 'info');
+    const boundWorkId = workId;
+    if (!boundWorkId || busyWorks.has(boundWorkId)) return;
+    busyWorks.add(boundWorkId);
+    stopRewrite();
+    rewriteState = { workId: boundWorkId, pageKey, message: '正在连接创作助手…', startedAt: Date.now() };
+    rewriteTimer = setInterval(syncRewriteBar, 1000);
+    rewriteTimer?.unref?.();
+    drawUI();
     try {
-      const res = await api('POST', `/api/works/${encodeURIComponent(workId)}/storyboard/pages/${encodeURIComponent(pageKey)}/rewrite`, { instruction: instruction.trim() });
+      const res = await api('POST', `/api/works/${encodeURIComponent(boundWorkId)}/storyboard/pages/${encodeURIComponent(pageKey)}/rewrite`, { instruction: instruction.trim() });
+      if (workId !== boundWorkId) return;
       serverSpec = clone(res.spec);
       draftSpec = clone(res.spec);
       serverRev = res.revision;
       stalePages = new Set(res.stale_pages || []);
       dirty = false;
       selectionUserTouched = false; lastStateSig = ''; prevPageStates.clear();
+      stopRewrite();
       cb.onNotify(res.summary ? `页面已改写：${res.summary}` : '页面分镜已改写。', 'good');
       await cb.onRefreshWork();
-    } catch (err) { cb.onNotify(err.message, 'error'); }
-    finally { busy = false; drawUI(); }
+    } catch (err) {
+      if (workId === boundWorkId) { stopRewrite(); cb.onNotify(err.message, 'error'); }
+    } finally {
+      if (rewriteState?.workId === boundWorkId) stopRewrite();
+      busyWorks.delete(boundWorkId);
+      if (workId === boundWorkId) drawUI();
+    }
   }
 
   function renderPanel(page, panel, pIdx) {
@@ -212,6 +265,7 @@ export function createStoryboard(cb) {
     };
 
     const st = pageDrawState(page.page_key), pkBusy = isPageBusy(page.page_key);
+    const isRewriting = Boolean(rewriteState && rewriteState.workId === workId && rewriteState.pageKey === page.page_key);
     const drawChk = el('input', {
       type: 'checkbox', checked: selectedDrawPages.has(page.page_key),
       'aria-label': `参与绘制 ${page.page_key}`, dataset: { drawCheck: page.page_key },
@@ -233,7 +287,7 @@ export function createStoryboard(cb) {
         el('div', { className: 'page-toolbar' },
           el('label', { className: 'check-inline page-draw-check' }, drawChk, '参与绘制'),
           el('button', {
-            type: 'button', className: 'sm', text: pkBusy ? '绘制中…' : '绘制此页', disabled: busy || pkBusy,
+            type: 'button', className: 'sm', text: pkBusy ? '绘制中…' : '绘制此页', disabled: isBusy() || pkBusy,
             dataset: { drawPageBtn: page.page_key }, onClick: () => startDraw([page.page_key]),
           }),
           roleSel,
@@ -258,9 +312,16 @@ export function createStoryboard(cb) {
           onClick: () => { page.panels.push({ scene: '', shot_focus: '', dialogue: [], screen_text: '', interface_label: '', diagram: {} }); markDirty(); drawUI(); },
         }) : el('span', { className: 'hint', text: '单页最多 12 格' }),
       ),
+      isRewriting ? el('div', { className: 'page-live-bar', role: 'status', dataset: { rewriteLive: page.page_key } },
+        el('div', { className: 'page-live-info' },
+          el('span', { className: 'pulse-dot', 'aria-hidden': 'true' }),
+          el('span', { className: 'page-live-msg', text: `正在改写 ${page.page_key} 分镜：${rewriteState.message}` }),
+        ),
+        el('span', { className: 'chat-activity-elapsed', text: `已用 ${Math.max(0, Math.floor((Date.now() - rewriteState.startedAt) / 1000))}s` }),
+      ) : null,
       el('div', { className: 'revise-bar' },
         rewriteInput,
-        el('button', { type: 'button', className: 'sm', text: '重写本页', disabled: busy, onClick: () => rewritePage(page.page_key, rewriteInput.value) }),
+        el('button', { type: 'button', className: 'sm', text: isRewriting ? '改写中…' : '重写本页', disabled: isBusy(), onClick: () => rewritePage(page.page_key, rewriteInput.value) }),
       ),
     );
   }
@@ -299,11 +360,11 @@ export function createStoryboard(cb) {
           type: 'button', className: 'sm', text: '放弃修改', hidden: !dirty || !serverSpec, dataset: { discardBtn: '1' },
           onClick: () => { draftSpec = clone(serverSpec); dirty = false; syncDefaultSelection(); drawUI(); },
         }),
-        el('button', { type: 'button', className: 'sm', text: '保存分镜', disabled: busy, dataset: { saveBtn: '1' }, onClick: saveStoryboard }),
+        el('button', { type: 'button', className: 'sm', text: isSaving() ? '保存中…' : '保存分镜', disabled: isBusy(), dataset: { saveBtn: '1' }, onClick: saveStoryboard }),
         el('button', {
           type: 'button', className: 'sm primary', text: `绘制选中页（${selCount}）`,
           title: selCount === 0 ? '请先勾选要绘制的页面' : (selHasBusy ? '选中页面中有正在处理中的页面，请等待完成或取消勾选该页' : `绘制选中的 ${selCount} 页`),
-          disabled: busy || selCount === 0 || selHasBusy, dataset: { drawBtn: '1' }, onClick: () => startDraw(),
+          disabled: isBusy() || selCount === 0 || selHasBusy, dataset: { drawBtn: '1' }, onClick: () => startDraw(),
         }),
       ),
     ));
@@ -361,6 +422,7 @@ export function createStoryboard(cb) {
   function render(detail, opts = {}) {
     const nextId = detail?.work?.id || null;
     const switched = nextId !== workId;
+    if (switched) stopRewrite();
     const force = Boolean(opts?.force);
     const prevRev = serverRev;
     workId = nextId;
@@ -392,12 +454,12 @@ export function createStoryboard(cb) {
       const orderedSel = getOrderedSelected(), selHasBusy = orderedSel.some(isPageBusy);
       const drawBtn = root.querySelector('[data-draw-btn]');
       if (drawBtn) {
-        drawBtn.disabled = busy || orderedSel.length === 0 || selHasBusy;
+        drawBtn.disabled = isBusy() || orderedSel.length === 0 || selHasBusy;
         drawBtn.setAttribute('title', orderedSel.length === 0 ? '请先勾选要绘制的页面' : (selHasBusy ? '选中页面中有正在处理中的页面，请等待完成或取消勾选该页' : `绘制选中的 ${orderedSel.length} 页`));
       }
       root.querySelectorAll?.('[data-draw-page-btn]')?.forEach((b) => {
         const pkBusy = isPageBusy(b.dataset?.drawPageBtn || '');
-        b.disabled = busy || pkBusy; b.textContent = pkBusy ? '绘制中…' : '绘制此页';
+        b.disabled = isBusy() || pkBusy; b.textContent = pkBusy ? '绘制中…' : '绘制此页';
       });
       return;
     }
@@ -426,5 +488,5 @@ export function createStoryboard(cb) {
     drawUI(switched);
   }
 
-  return { render, isDirty: () => dirty, resetDirty: () => { dirty = false; } };
+  return { render, updateChatProgress, isDirty: () => dirty, resetDirty: () => { dirty = false; } };
 }

@@ -313,6 +313,8 @@ legend { font-weight: 600; padding: 0 6px; font-size: 13px; }
   position: sticky; top: 0; z-index: 5; background: var(--surface); padding: 6px 0 12px;
   display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
 }
+.gallery-toolbar { margin-bottom: 4px; }
+.pub-req-hint { margin: 6px 0 0; }
 
 .gallery-img-wrap { position: relative; margin: 10px 0; background: var(--shelf); border-radius: 8px; overflow: hidden; border: 1px solid var(--line); }
 .gallery-img { display: block; width: 100%; height: auto; cursor: zoom-in; }

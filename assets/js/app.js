@@ -17,7 +17,7 @@ const TABS = {
 let library = { projects: [], standalone_works: [], trash_count: 0 };
 let activeWorkId = null, workDetail = null, sse = null, isShutdown = false;
 let noticeTimer = null, refreshWorkTimer = null, refreshLibTimer = null, libSeq = 0;
-let appSettings = null, connModels = [];
+let appSettings = null, connModels = [], exportingZip = false;
 
 function allWorks(lib) {
   return [...(lib.projects || []).flatMap((p) => p.works || []), ...(lib.standalone_works || [])];
@@ -117,7 +117,9 @@ narrowMq.addEventListener('change', syncShelfPlacement);
 function updateTopbar() {
   $('workTitle').textContent = workDetail?.work?.title || '漫画工作台';
   const hasAdopted = Boolean(workDetail?.pages?.some((p) => p.adopted_candidate_id));
-  $('downloadZip').disabled = !workDetail || !hasAdopted;
+  const zipBtn = $('downloadZip');
+  zipBtn.disabled = exportingZip || !workDetail || !hasAdopted;
+  zipBtn.textContent = exportingZip ? '导出中…' : '下载成品 ZIP';
 }
 
 const sidebar = createSidebar({
@@ -141,6 +143,7 @@ const chat = createChat({
   onStoryboardResetDirty: () => storyboard.resetDirty(),
   onOpenLightbox: openLightbox,
   onSettingsUpdated: (saved) => { syncModelConfig({ settings: saved }); refreshWork(); },
+  onGeneratePublication: () => { switchTab('publication', true); publication.triggerGenerate(); },
 });
 
 const storyboard = createStoryboard({
@@ -155,6 +158,7 @@ const gallery = createGallery({
   onNotify: notify,
   onRefreshWork: () => refreshWork(),
   onOpenLightbox: openLightbox,
+  onConfirm: confirmModal,
   onDiscussCandidate: (info) => { chat.attachCandidate(info); if (narrowMq.matches) setPane('chat'); chat.focusComposer(); },
   formatModel: formatModelName,
 });
@@ -162,6 +166,9 @@ const gallery = createGallery({
 const publication = createPublication({
   onNotify: notify,
   onRefreshWork: () => refreshWork(),
+  formatModel: formatModelName,
+  getModelConfig: () => appSettings,
+  onDiscussPublication: () => { if (narrowMq.matches) setPane('chat'); chat.startPublicationDiscussion(); },
 });
 
 const settings = createSettings({
@@ -303,7 +310,13 @@ function scheduleLibRefresh() {
 function handleSseEvent({ event, data }) {
   if (isShutdown || !event) return;
   if (event === 'chat.delta') { chat.appendDelta(data?.work_id, data?.delta); return; }
-  if (event === 'chat.progress') { chat.updateChatProgress(data || {}); return; }
+  if (event === 'chat.progress') {
+    const p = data || {};
+    chat.updateChatProgress(p);
+    storyboard.updateChatProgress(p);
+    publication.updateChatProgress(p);
+    return;
+  }
   if (event === 'chat.done') { chat.clearStream(); scheduleLibRefresh(); if (data?.work_id === activeWorkId) scheduleWorkRefresh(); return; }
   if (event === 'job.progress') {
     const p = data || {};
@@ -350,13 +363,17 @@ $('lightboxDialog').addEventListener('click', (e) => { if (e.target === $('light
 Object.entries(TABS).forEach(([k, pair]) => pair.btn.addEventListener('click', () => switchTab(k, false)));
 
 $('downloadZip').addEventListener('click', async () => {
-  if (!workDetail?.work?.id) return;
+  if (exportingZip || !workDetail?.work?.id) return;
   const fp = workDetail.export_fingerprint ? `?fingerprint=${encodeURIComponent(workDetail.export_fingerprint)}` : '';
+  exportingZip = true; updateTopbar();
   try {
     await downloadFile(`/api/works/${encodeURIComponent(workDetail.work.id)}/export${fp}`, `${workDetail.work.title || 'comic'}.zip`);
+    notify('成品 ZIP 已开始下载。', 'good');
   } catch (err) {
     notify(err.message, 'error');
     if (err.message.includes('刷新')) await refreshWork();
+  } finally {
+    exportingZip = false; updateTopbar();
   }
 });
 

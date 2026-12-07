@@ -1532,6 +1532,116 @@ test('desktop batch draw releases finished/failed pages immediately, shrinks ban
   }
 });
 
+test('desktop adopt-all with diff confirmation, storyboard rewrite live progress, and publication bidirectional discuss + angle pairing', async ({ page }) => {
+  test.skip(!writable, 'Only mutate isolated fixture library');
+  const createdRes = await page.request.post(`${session.base}/api/works`, { headers, data: { title: '一键采用与发布进度回归', project_id: null } });
+  expect(createdRes.ok()).toBeTruthy();
+  const workId = (await createdRes.json()).id;
+
+  const waitWorkIdle = async (predicate) => {
+    let detail = null;
+    await expect.poll(async () => {
+      detail = await apiGet(page.request, `/api/works/${encodeURIComponent(workId)}`);
+      return !detail.active_job && predicate(detail);
+    }, { timeout: 20000 }).toBeTruthy();
+    return detail;
+  };
+
+  try {
+    const spec = {
+      title: '一键采用与发布进度回归',
+      subtitle: '从索引卡片到数据库',
+      footer: '知识漫画工坊',
+      core_question: '为什么索引能让查找变快？',
+      art_direction: '暖白纸面手绘线稿',
+      characters: [{ name: '馆长', appearance: '蓝色围巾的图书管理员' }],
+      pages: [
+        {
+          page_key: 'p1', role: 'main', subtitle: '', page_label: '', purpose: '目录卡片对比',
+          panels: [{ scene: '馆长展示索引目录柜', shot_focus: '中景', dialogue: [{ speaker: '馆长', text: '一键采用差异确认测试专用对白' }], interface_label: '索引目录柜', screen_text: "SELECT shelf FROM catalog WHERE key = 'B-12'", diagram: { rows: [{ items: ['目录卡片', '书架位置'] }] } }],
+        },
+        {
+          page_key: 'app1', role: 'appendix', subtitle: '一页总结', page_label: '总结附页', purpose: '回顾索引核心要点',
+          panels: [{ scene: '馆长在白板前总结两步查书流程', shot_focus: '全景', dialogue: [{ speaker: '馆长', text: '先查索引再取书' }], interface_label: '要点回顾', screen_text: 'O(log N)', diagram: {} }],
+        },
+      ],
+    };
+    expect((await page.request.put(`${session.base}/api/works/${encodeURIComponent(workId)}/storyboard`, { headers, data: { spec } })).ok()).toBeTruthy();
+    expect((await page.request.post(`${session.base}/api/works/${encodeURIComponent(workId)}/draw`, { headers, data: { request_id: `adopt-all-init-${workId}` } })).ok()).toBeTruthy();
+    await waitWorkIdle((d) => d.pages.length === 2 && d.pages.every((p) => p.candidates.length === 1));
+
+    const errors = await openWorkbench(page);
+    await page.locator(`#libraryNav button[data-work-id="${workId}"]`).click();
+    await expect(page.locator('#workTitle')).toHaveText('一键采用与发布进度回归');
+
+    // 1. Gallery top adopt-all bar: diff page triggers confirmation listing reason -> confirm adopts all & disables button
+    await page.getByRole('tab', { name: '画稿与审阅' }).click();
+    const galleryBar = page.locator('#paneGallery [data-gallery-bar="1"]');
+    await expect(galleryBar).toBeVisible();
+    await expect(galleryBar).toContainText('已采用 0 / 2 页');
+    const adoptAllBtn = galleryBar.locator('[data-adopt-all-btn="1"]');
+    await expect(adoptAllBtn).toHaveText('一键采用全部（2）');
+    await adoptAllBtn.click();
+
+    await expect(page.locator('#confirmDialog')).toBeVisible();
+    await expect(page.locator('#confirmMessage')).toContainText('文字核验有差异');
+    await page.locator('#confirmOkBtn').click();
+
+    await expect(galleryBar).toContainText('已采用 2 / 2 页', { timeout: 10000 });
+    await expect(adoptAllBtn).toHaveText('已全部采用');
+    await expect(adoptAllBtn).toBeDisabled();
+
+    // 2. Storyboard single-page rewrite: persistent [data-rewrite-live="p1"] & 改写中… -> completes and updates purpose
+    await page.getByRole('tab', { name: '分镜与文案' }).click();
+    const p1SbCard = page.locator('#paneStoryboard article[data-page-key="p1"]');
+    await p1SbCard.getByLabel('重写 p1 要求').fill('慢速单页改写测试：强化目录对比');
+    await p1SbCard.getByRole('button', { name: '重写本页', exact: true }).click();
+
+    const rewriteLive = p1SbCard.locator('[data-rewrite-live="p1"]');
+    await expect(rewriteLive).toBeVisible({ timeout: 5000 });
+    await expect(rewriteLive).toContainText('正在重构本页镜头与对白…');
+    await expect(p1SbCard.getByRole('button', { name: '改写中…', exact: true })).toBeDisabled();
+
+    await expect(rewriteLive).toHaveCount(0, { timeout: 15000 });
+    await expect(page.locator('#notice')).toContainText('已按要求强化目录对比场景');
+
+    // 3. Publication bidirectional discussion handoff, slow live progress & angle pairing
+    await page.getByRole('tab', { name: '发布文案' }).click();
+    const panePub = page.locator('#panePublication');
+    await expect(panePub).toContainText('生成时会自动带入左侧讨论记录、参考材料与分镜内容');
+    await panePub.getByRole('button', { name: '去讨论区聊思路', exact: true }).click();
+
+    const composer = page.locator('#composerInput');
+    await expect(composer).toHaveValue(/这篇漫画已经成型了/);
+    await expect(composer).toBeFocused();
+    await expect(page.locator('#generatePublicationBtn')).toBeVisible();
+    await expect(page.locator('#generatePublicationBtn')).toBeEnabled();
+
+    await panePub.getByLabel('发布文案写作要求').fill('慢速文案进度测试：保留作者真实判断');
+    await page.locator('#generatePublicationBtn').click();
+
+    const pubLive = panePub.locator('[data-pub-live="1"]');
+    await expect(pubLive).toBeVisible({ timeout: 5000 });
+    await expect(pubLive).toContainText('正在提炼作者观点与发布切入角度…');
+    await expect(panePub.getByRole('button', { name: '生成中…', exact: true })).toBeDisabled();
+
+    await expect(pubLive).toHaveCount(0, { timeout: 15000 });
+    const titleSection = panePub.locator('section[data-pub-part="titles"]');
+    const bodySection = panePub.locator('section[data-pub-part="bodies"]');
+    await expect(titleSection).toContainText('角度 1');
+    await expect(bodySection).toContainText('角度 1');
+
+    // Pair selection selects matching title & body together
+    await titleSection.getByRole('button', { name: '选用同角度成套', exact: true }).first().click();
+    await expect(panePub.locator('.pub-preview')).toContainText('合成标题 1');
+    await expect(panePub.locator('.pub-preview')).toContainText('第 1 版合成发布正文');
+    expect(errors).toEqual([]);
+  } finally {
+    await page.request.delete(`${session.base}/api/works/${encodeURIComponent(workId)}`, { headers });
+    await page.request.post(`${session.base}/api/trash/empty`, { headers, data: { kind: 'work', id: workId } });
+  }
+});
+
 test('exit button cleanly shuts down isolated server', async ({ page }) => {
   test.skip(!writable, 'Only shut down isolated fixture server');
   const errors = await openWorkbench(page);

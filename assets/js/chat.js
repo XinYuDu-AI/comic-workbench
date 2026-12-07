@@ -30,12 +30,12 @@ const stripStreamMarkers = (raw) => String(raw || '')
 export function createChat(cb) {
   const messagesEl = $('messages'), composerEl = $('composerInput'), projectBadge = $('composerProject');
   const attachEl = $('composerAttachment'), modelSel = $('composerModelSelect'), effortSel = $('composerEffortSelect');
-  const draftStatus = $('draftStatus'), sendBtn = $('sendDiscussBtn'), sbBtn = $('generateStoryboardBtn');
+  const draftStatus = $('draftStatus'), sendBtn = $('sendDiscussBtn'), sbBtn = $('generateStoryboardBtn'), pubBtn = $('generatePublicationBtn');
   const matInput = $('materialsInput'), matStatus = $('materialsStatus'), saveMatBtn = $('saveMaterialsBtn');
   const refsList = $('workRefsList'), refFile = $('workRefFile'), uploadRefBtn = $('uploadWorkRefBtn');
   const jobBanner = $('activeJobBanner'), interBox = $('interactionsBox'), activityEl = $('chatActivityBar');
 
-  let workId = null, sending = false, acting = false, streamText = '', streamNode = null, streamRaf = null, draftTimer = null;
+  let workId = null, sending = false, acting = false, hasStoryboard = false, streamText = '', streamNode = null, streamRaf = null, draftTimer = null;
   let lastSavedDraft = '', lastSavedMaterials = '', activeJobs = [], allPagesBusy = false;
   let draftDirty = false, matDirty = false, pendingUserText = '', pendingAttachment = null, attachedCand = null, lastMsgCount = 0;
   let currentSettings = null, availableModels = [], desiredConfig = null, saveSeq = 0, pendingSettingsSave = null;
@@ -402,6 +402,7 @@ export function createChat(cb) {
     const hasText = Boolean(composerEl.value.trim()), hasMat = Boolean(matInput.value.trim());
     sendBtn.disabled = sending || acting || (!hasText && !attachedCand);
     sbBtn.disabled = sending || acting || (!workId && !hasText && !hasMat);
+    if (pubBtn) { pubBtn.hidden = !hasStoryboard; pubBtn.disabled = sending || acting || !workId || !hasStoryboard; }
     saveMatBtn.disabled = sending || acting || (!workId && !hasMat);
     uploadRefBtn.disabled = sending || acting || (!workId && !refFile?.files?.length);
     for (const { btn, pageKey } of actionButtons) btn.disabled = Boolean(sending || acting || isPageBusy(pageKey));
@@ -411,6 +412,7 @@ export function createChat(cb) {
     const nextId = detail?.work?.id || null, switched = nextId !== workId;
     if (switched) { clearDraftTimer(); clearStream(); stopActivity(); pendingUserText = ''; pendingAttachment = null; attachedCand = null; lastMsgCount = 0; progressByJob.clear(); busyPagesByJob.clear(); activeJobs = []; if (refFile) refFile.value = ''; }
     workId = nextId;
+    hasStoryboard = Boolean(detail?.storyboard);
     projectBadge.hidden = !detail?.project;
     if (detail?.project) projectBadge.textContent = `项目 · ${detail.project.name}`;
 
@@ -560,12 +562,32 @@ export function createChat(cb) {
     } finally { if (activityState?.kind === 'storyboard') stopActivity(); sbBtn.textContent = '生成分镜'; sending = false; syncButtons(); }
   }
 
+  function startPublicationDiscussion() {
+    if (!composerEl.value.trim()) {
+      composerEl.value = '这篇漫画已经成型了，我想聊聊我对它的真实看法，帮我一起琢磨更有共鸣的发布切入角度：';
+      draftDirty = true;
+      syncButtons();
+    }
+    composerEl.focus();
+    if (typeof composerEl.setSelectionRange === 'function') {
+      const len = composerEl.value.length;
+      composerEl.setSelectionRange(len, len);
+    }
+  }
+
   sendBtn.addEventListener('click', handleDiscuss);
   sbBtn.addEventListener('click', handleGenerateStoryboard);
+  pubBtn?.addEventListener('click', async () => {
+    if (sending || acting || !workId || !hasStoryboard) return;
+    clearDraftTimer();
+    if (pendingSettingsSave) await pendingSettingsSave.catch(() => {});
+    await saveDraftNow();
+    cb.onGeneratePublication?.();
+  });
   saveMatBtn.addEventListener('click', async () => {
     const text = matInput.value, hadWork = Boolean(workId);
     if (sending || (!hadWork && !text.trim())) return;
-    sending = true; syncButtons();
+    sending = true; saveMatBtn.textContent = '保存中…'; syncButtons();
     try {
       await persistMaterials(await ensureWorkReady(), text);
       if (!hadWork) await cb.onRefreshWork();
@@ -573,12 +595,12 @@ export function createChat(cb) {
       if (matInput.value !== lastSavedMaterials) matDirty = true;
       cb.onNotify(err.message, 'error');
       if (!hadWork && workId) await cb.onRefreshWork();
-    } finally { sending = false; syncButtons(); }
+    } finally { saveMatBtn.textContent = '保存参考材料'; sending = false; syncButtons(); }
   });
   uploadRefBtn.addEventListener('click', async () => {
     const file = refFile?.files?.[0], hadWork = Boolean(workId);
     if (sending || !file) return;
-    sending = true; syncButtons();
+    sending = true; uploadRefBtn.textContent = '上传中…'; syncButtons();
     try {
       const dataUrl = await readFileAsBase64(file), targetId = await ensureWorkReady();
       await api('POST', `/api/works/${encodeURIComponent(targetId)}/references`, {
@@ -588,9 +610,9 @@ export function createChat(cb) {
     } catch (err) {
       cb.onNotify(err.message, 'error');
       if (!hadWork && workId) await cb.onRefreshWork();
-    } finally { sending = false; syncButtons(); }
+    } finally { uploadRefBtn.textContent = '上传参考图'; sending = false; syncButtons(); }
   });
 
   syncButtons();
-  return { render, renderModelConfig, appendDelta, clearStream, updateProgress, updateChatProgress, attachCandidate, flushDraft: saveDraftNow, focusComposer: () => composerEl.focus() };
+  return { render, renderModelConfig, appendDelta, clearStream, updateProgress, updateChatProgress, attachCandidate, startPublicationDiscussion, flushDraft: saveDraftNow, focusComposer: () => composerEl.focus() };
 }

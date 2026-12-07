@@ -20,12 +20,12 @@ const LINE_CAPS = {
   'js/api.js': 240,
   'js/markdown.js': 240,
   'js/sidebar.js': 280,
-  'js/chat.js': 600,
-  'js/storyboard.js': 440,
-  'js/gallery.js': 630,
-  'js/publication.js': 240,
+  'js/chat.js': 640,
+  'js/storyboard.js': 500,
+  'js/gallery.js': 750,
+  'js/publication.js': 320,
   'js/settings.js': 280,
-  'js/app.js': 405,
+  'js/app.js': 430,
 };
 
 async function loadJsModule(filename) {
@@ -990,6 +990,7 @@ async function withChatHarness(opts, fn) {
       for (const fn of this.listeners[type] || []) await fn({ target: this, preventDefault() {}, ...ev });
     }
     focus() { doc.activeElement = this; }
+    setSelectionRange(start, end) { this.selectionStart = start; this.selectionEnd = end; }
     get textContent() {
       return this.nodeType === 3 ? this.data : this.childNodes.map((c) => c.textContent).join('');
     }
@@ -1000,7 +1001,7 @@ async function withChatHarness(opts, fn) {
 
   const ids = [
     'messages', 'composerInput', 'composerProject', 'composerAttachment', 'chatActivityBar', 'draftStatus', 'sendDiscussBtn',
-    'generateStoryboardBtn', 'materialsInput', 'materialsStatus', 'saveMaterialsBtn',
+    'generateStoryboardBtn', 'generatePublicationBtn', 'materialsInput', 'materialsStatus', 'saveMaterialsBtn',
     'workRefsList', 'workRefFile', 'uploadWorkRefBtn', 'workRefMode', 'activeJobBanner', 'interactionsBox',
   ];
   const els = Object.fromEntries(ids.map((id) => [id, new ChatEl(1, id.endsWith('Btn') ? 'button' : 'div')]));
@@ -1068,6 +1069,7 @@ async function withChatHarness(opts, fn) {
       },
       onSwitchTab: (tab) => { switchedTabs.push(tab); opts.onSwitchTab?.(tab); },
       onStoryboardResetDirty: () => { resetDirtyCount += 1; opts.onStoryboardResetDirty?.(); },
+      onGeneratePublication: () => { opts.onGeneratePublication?.(); },
       onOpenLightbox: () => {},
       onSettingsUpdated: (saved) => { updatedSettings.push(saved); opts.onSettingsUpdated?.(saved); },
     });
@@ -1773,6 +1775,7 @@ test('app.js + chat.js runtime integration ignores stale in-flight GET /api/libr
     showModal() { this.open = true; }
     close() { this.open = false; }
     focus() { doc.activeElement = this; }
+    setSelectionRange(start, end) { this.selectionStart = start; this.selectionEnd = end; }
     get textContent() {
       return this.nodeType === 3 ? this.data : this.childNodes.map((c) => c.textContent).join('');
     }
@@ -2020,6 +2023,7 @@ test('gallery.js updates target card in-place on chip switch & error dismiss, pr
   let paneRemoveCount = 0;
 
   const cardHeight = (card) => {
+    if (card?.dataset?.galleryBar) return 0;
     const base = cardHeights.get(card.dataset.pageKey) || 600;
     const issueCount = findElements(card).filter((n) => n.className.split(/\s+/).includes('issue-item')).length;
     return base + issueCount * 70;
@@ -2177,9 +2181,11 @@ test('gallery.js updates target card in-place on chip switch & error dismiss, pr
     await new Promise((r) => setTimeout(r, 10));
 
     // Scroll to the very bottom of p6 (c6-1 has 5 issues -> height 950px, maxScroll = 3350)
+    const getCards = () => paneGallery.children.filter((c) => c.dataset.pageKey);
+    assert.equal(paneGallery.children[0].dataset.galleryBar, '1');
     paneGallery.scrollTop = 3350;
     assert.equal(paneGallery.scrollTop, 3350);
-    const beforeCards = [...paneGallery.children];
+    const beforeCards = getCards();
     assert.equal(beforeCards.length, 6);
     assert.equal(cardHeight(beforeCards[5]), 950);
     assert.equal(beforeCards[5].querySelector('.gallery-img').src, 'blob:/api/works/w1/candidates/c6-1/image');
@@ -2193,9 +2199,9 @@ test('gallery.js updates target card in-place on chip switch & error dismiss, pr
 
     assert.equal(paneRemoveCount, 0, 'switching candidate chip must not clear paneGallery');
     for (let i = 0; i < 5; i += 1) {
-      assert.strictEqual(paneGallery.children[i], beforeCards[i], `p${i + 1} card must not be rebuilt`);
+      assert.strictEqual(getCards()[i], beforeCards[i], `p${i + 1} card must not be rebuilt`);
     }
-    const afterP6 = paneGallery.children[5];
+    const afterP6 = getCards()[5];
     assert.notStrictEqual(afterP6, beforeCards[5], 'target p6 card should be replaced in-place');
     assert.equal(cardHeight(afterP6), 600);
     assert.equal(paneGallery.scrollTop, 3000, 'shrinking bottom card must clamp cleanly to new maxScroll without jumping to 0');
@@ -2212,25 +2218,25 @@ test('gallery.js updates target card in-place on chip switch & error dismiss, pr
     assert.equal(p6Img.src, 'blob:/api/works/w1/candidates/c6-2/image');
 
     // 2. Click cached "版本 1（已采用）" (0 -> 5 issues, p6 grows 600px -> 950px) -> synchronously swaps to c6-1 & keeps p6 top anchored at 100
-    const cardsBeforeBack = [...paneGallery.children];
+    const cardsBeforeBack = getCards();
     const v1Btn = findElements(afterP6, 'button').find((b) => b.textContent === '版本 1（已采用）');
     await v1Btn.trigger('click');
     assert.equal(paneRemoveCount, 0);
-    for (let i = 0; i < 5; i += 1) assert.strictEqual(paneGallery.children[i], cardsBeforeBack[i]);
-    assert.equal(paneGallery.children[5].querySelector('.gallery-img').src, 'blob:/api/works/w1/candidates/c6-1/image', 'cached candidate must set img.src synchronously');
-    assert.equal(cardHeight(paneGallery.children[5]), 950);
+    for (let i = 0; i < 5; i += 1) assert.strictEqual(getCards()[i], cardsBeforeBack[i]);
+    assert.equal(getCards()[5].querySelector('.gallery-img').src, 'blob:/api/works/w1/candidates/c6-1/image', 'cached candidate must set img.src synchronously');
+    assert.equal(cardHeight(getCards()[5]), 950);
     assert.equal(paneGallery.scrollTop, 3000);
-    assert.equal(paneGallery.children[5].getBoundingClientRect().top, 100);
+    assert.equal(getCards()[5].getBoundingClientRect().top, 100);
 
     // 2b. Non-clamped target height change (scrollTop = 2900 < new maxScroll 3000): p6 top stays pinned with 0px shift on both shrink & grow
     paneGallery.scrollTop = 2900;
-    assert.equal(paneGallery.children[5].getBoundingClientRect().top, 200);
-    await findElements(paneGallery.children[5], 'button').find((b) => b.textContent === '版本 2').trigger('click');
+    assert.equal(getCards()[5].getBoundingClientRect().top, 200);
+    await findElements(getCards()[5], 'button').find((b) => b.textContent === '版本 2').trigger('click');
     assert.equal(paneGallery.scrollTop, 2900);
-    assert.equal(paneGallery.children[5].getBoundingClientRect().top, 200);
-    await findElements(paneGallery.children[5], 'button').find((b) => b.textContent === '版本 1（已采用）').trigger('click');
+    assert.equal(getCards()[5].getBoundingClientRect().top, 200);
+    await findElements(getCards()[5], 'button').find((b) => b.textContent === '版本 1（已采用）').trigger('click');
     assert.equal(paneGallery.scrollTop, 2900);
-    assert.equal(paneGallery.children[5].getBoundingClientRect().top, 200);
+    assert.equal(getCards()[5].getBoundingClientRect().top, 200);
     paneGallery.scrollTop = 3000;
 
     // 3. Dismiss inline page error on p6 -> replaces only p6 in-place and preserves scrollTop
@@ -2240,17 +2246,17 @@ test('gallery.js updates target card in-place on chip switch & error dismiss, pr
     });
     assert.equal(paneRemoveCount, 0);
     assert.equal(paneGallery.scrollTop, 3000);
-    const cardsBeforeClose = [...paneGallery.children];
+    const cardsBeforeClose = getCards();
     const closeBtn = findElements(cardsBeforeClose[5], 'button').find((b) => b.textContent === '关闭');
     assert.ok(closeBtn);
     await closeBtn.trigger('click');
     assert.equal(paneRemoveCount, 0);
-    for (let i = 0; i < 5; i += 1) assert.strictEqual(paneGallery.children[i], cardsBeforeClose[i]);
+    for (let i = 0; i < 5; i += 1) assert.strictEqual(getCards()[i], cardsBeforeClose[i]);
     assert.equal(paneGallery.scrollTop, 3000);
 
     // 4. SSE refresh on same workId where an earlier page (p2) grows by +150px -> in-place update + scroll anchor compensates to keep p6 pinned!
     cardHeights.set('p2', 600);
-    const p6TopBeforeSse = paneGallery.children[5].getBoundingClientRect().top;
+    const p6TopBeforeSse = getCards()[5].getBoundingClientRect().top;
     const origReplaceWith = GalleryEl.prototype.replaceWith;
     GalleryEl.prototype.replaceWith = function wrappedReplace(node) {
       if (this.dataset.pageKey === 'p2') cardHeights.set('p2', 750);
@@ -2263,21 +2269,21 @@ test('gallery.js updates target card in-place on chip switch & error dismiss, pr
     }
     assert.equal(paneRemoveCount, 0, 'same page_key list SSE refresh must update cards in-place without clear()');
     assert.equal(paneGallery.scrollTop, 3150, 'scrollTop must compensate +150px so visible p6 stays anchored');
-    assert.equal(paneGallery.children[5].getBoundingClientRect().top, p6TopBeforeSse);
+    assert.equal(getCards()[5].getBoundingClientRect().top, p6TopBeforeSse);
 
     // 5. Same workId with changed page list (p7 added) -> falls back to clear() + rebuild, still restores anchor!
     const w1WithP7 = { ...w1Detail, pages: [...w1Detail.pages, makePage(7)] };
     gallery.render(w1WithP7);
-    assert.equal(paneGallery.children.length, 7);
+    assert.equal(getCards().length, 7);
     assert.equal(paneGallery.scrollTop, 3150, 'same-work structural change must still restore scroll anchor');
 
     // 6. Switch to a different work -> clears DOM, resets scrollTop to 0, and does NOT reuse w1 image placeholder!
     gallery.render(w2Detail);
     assert.equal(paneGallery.scrollTop, 0, 'switching work must reset scrollTop to 0');
-    assert.equal(paneGallery.children[0].querySelector('.gallery-img').src, '', 'different work must not reuse old work placeholder src');
+    assert.equal(getCards()[0].querySelector('.gallery-img').src, '', 'different work must not reuse old work placeholder src');
     w2Gate.resolve();
     await new Promise((r) => setTimeout(r, 10));
-    assert.equal(paneGallery.children[0].querySelector('.gallery-img').src, 'blob:/api/works/w2/candidates/w2-c1/image');
+    assert.equal(getCards()[0].querySelector('.gallery-img').src, 'blob:/api/works/w2/candidates/w2-c1/image');
 
     // 7. Graceful degradation without getBoundingClientRect: preserves scrollTop on same-work refresh and resets on work switch
     paneGallery.getBoundingClientRect = undefined;
@@ -4138,7 +4144,7 @@ test('settings.js renders clean model names without descriptions, English reason
 
 test('gallery.js ref-guide banner visibility, one-click add (work vs project), anti-double-click, dismiss memory, and in-place scroll anchor preservation', async () => {
   let paneRemoveCount = 0;
-  const cardHeight = (node) => (node?.dataset?.refGuide ? 80 : 600);
+  const cardHeight = (node) => (node?.dataset?.galleryBar ? 48 : (node?.dataset?.refGuide ? 80 : 600));
   const paneMaxScroll = () => Math.max(0, paneGallery.children.reduce((sum, c) => sum + cardHeight(c), 0) - 600);
 
   class BannerEl {
@@ -4280,34 +4286,35 @@ test('gallery.js ref-guide banner visibility, one-click add (work vs project), a
     gallery.render({ work: { id: 'w1', project_id: 'proj-1' }, project: { id: 'proj-1', references: [{ id: 'pr1' }] }, references: [], pages: mkPages(true) });
     assert.equal(findBanner(), null);
 
-    // 3. Standalone work with adopted page & 0 refs -> banner appears at top of #paneGallery
+    // 3. Standalone work with adopted page & 0 refs -> toolbar at index 0, banner right below it at index 1
     currentDetail = { work: { id: 'w-ind', project_id: null }, references: [], pages: mkPages(true) };
     gallery.render(currentDetail);
     const banner1 = findBanner();
     assert.ok(banner1);
-    assert.strictEqual(paneGallery.children[0], banner1);
+    assert.equal(paneGallery.children[0].dataset.galleryBar, '1');
+    assert.strictEqual(paneGallery.children[1], banner1);
     assert.ok(banner1.textContent.includes('当前尚未设置角色参考图'));
     assert.ok(banner1.textContent.includes('「1/2 · p1」'));
 
-    // 4. With banner present, chip switch & SSE refresh stay in-place (paneRemoveCount === 0) and keep scroll anchor!
-    paneGallery.scrollTop = 680; // p2 top is 100 + 80 + 600 - 680 = 100
-    const p2Before = paneGallery.children[2];
+    // 4. With toolbar & banner present, chip switch & SSE refresh stay in-place (paneRemoveCount === 0) and keep scroll anchor!
+    paneGallery.scrollTop = 728; // p2 top is 100 + 48 + 80 + 600 - 728 = 100
+    const p2Before = paneGallery.children[3];
     assert.equal(p2Before.dataset.pageKey, 'p2');
     assert.equal(p2Before.getBoundingClientRect().top, 100);
     paneRemoveCount = 0;
 
     // Switch candidate chip on p1 -> only p1 replaced, banner & p2 untouched, zero clear()
-    const p1Card = paneGallery.children[1];
+    const p1Card = paneGallery.children[2];
     await findElements(p1Card, 'button').find((b) => b.textContent === '版本 2').trigger('click');
     assert.equal(paneRemoveCount, 0, 'chip switch with ref-guide banner must not clear paneGallery');
-    assert.strictEqual(paneGallery.children[0], banner1);
-    assert.strictEqual(paneGallery.children[2], p2Before);
+    assert.strictEqual(paneGallery.children[1], banner1);
+    assert.strictEqual(paneGallery.children[3], p2Before);
 
-    // Same-work SSE refresh -> cards and banner updated in-place, zero clear(), scroll anchor preserved
+    // Same-work SSE refresh -> cards, toolbar and banner updated in-place, zero clear(), scroll anchor preserved
     gallery.render(currentDetail);
     assert.equal(paneRemoveCount, 0, 'SSE refresh with ref-guide banner must update in-place without clear()');
-    assert.equal(paneGallery.scrollTop, 680);
-    assert.equal(paneGallery.children[2].getBoundingClientRect().top, 100);
+    assert.equal(paneGallery.scrollTop, 728);
+    assert.equal(paneGallery.children[3].getBoundingClientRect().top, 100);
 
     // 5. One-click add reference on standalone work -> anti-double-click + POST /api/works/:id/references + hides on refresh
     postGate = deferred();
@@ -4340,12 +4347,12 @@ test('gallery.js ref-guide banner visibility, one-click add (work vs project), a
     const wOther = { work: { id: 'w-other', project_id: null }, references: [], pages: mkPages(true) };
     gallery.render(wDismiss);
     assert.ok(findBanner());
-    paneGallery.scrollTop = 680; // p2 top = 100
-    assert.equal(paneGallery.children[2].getBoundingClientRect().top, 100);
+    paneGallery.scrollTop = 728; // p2 top = 100 (48 + 80 + 600 - 728)
+    assert.equal(paneGallery.children[3].getBoundingClientRect().top, 100);
     await findElements(findBanner(), 'button').find((b) => b.textContent === '暂不需要').trigger('click');
     assert.equal(findBanner(), null);
-    assert.equal(paneGallery.scrollTop, 600, 'dismissing banner must adjust scrollTop by -80px so p2 stays anchored');
-    assert.equal(paneGallery.children[1].getBoundingClientRect().top, 100);
+    assert.equal(paneGallery.scrollTop, 648, 'dismissing banner must adjust scrollTop by -80px so p2 stays anchored');
+    assert.equal(paneGallery.children[2].getBoundingClientRect().top, 100);
 
     // Same-work refresh keeps dismissed
     gallery.render(wDismiss);
@@ -4597,6 +4604,7 @@ test('app.js boots with parallel settings/connection fetch and keeps composer an
     showModal() { this.open = true; }
     close() { this.open = false; }
     focus() { doc.activeElement = this; }
+    setSelectionRange(start, end) { this.selectionStart = start; this.selectionEnd = end; }
     get textContent() { return this.nodeType === 3 ? this.data : this.childNodes.map((c) => c.textContent).join(''); }
     set textContent(v) { this.childNodes = v === '' ? [] : [new SyncEl(3, String(v))]; }
   }
@@ -5227,4 +5235,771 @@ test('chat.js shrinks #activeJobBanner remaining pages on page_done/page_failed 
     assert.ok(findElements(reloaded[0], 'button').every((b) => !b.disabled));
     assert.ok(findElements(reloaded[1], 'button').every((b) => b.disabled));
   });
+});
+
+test('publication.js shows live progress bar with model pill & timer, updates in place, supports angle pairing, saving state, discuss handoff, and work-switch cleanup', async () => {
+  let removeChildCount = 0;
+  class PubEl {
+    constructor(nodeType, tagOrText) {
+      this.nodeType = nodeType;
+      this.tag = nodeType === 1 ? tagOrText.toLowerCase() : null;
+      this.data = nodeType === 3 ? String(tagOrText) : null;
+      this.className = '';
+      this.dataset = {};
+      this.attrs = {};
+      this.childNodes = [];
+      this.parentNode = null;
+      this.listeners = {};
+      this.value = '';
+      this.disabled = false;
+      this.hidden = false;
+    }
+    get firstChild() { return this.childNodes[0] || null; }
+    append(...nodes) { for (const n of nodes) this.appendChild(typeof n === 'string' ? new PubEl(3, n) : n); }
+    appendChild(child) { child.parentNode = this; this.childNodes.push(child); return child; }
+    removeChild(child) {
+      removeChildCount += 1;
+      const i = this.childNodes.indexOf(child);
+      if (i !== -1) { this.childNodes.splice(i, 1); child.parentNode = null; }
+      return child;
+    }
+    setAttribute(k, v) { this.attrs[k] = String(v); }
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+    addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
+    async trigger(type, ev = {}) { for (const fn of this.listeners[type] || []) await fn({ target: this, ...ev }); }
+    get textContent() { return this.nodeType === 3 ? this.data : this.childNodes.map((c) => c.textContent).join(''); }
+    set textContent(v) { this.childNodes = v === '' ? [] : [new PubEl(3, String(v))]; }
+  }
+
+  const panePub = new PubEl(1, 'div');
+  const prevDoc = globalThis.document;
+  const prevFetch = globalThis.fetch;
+  const calls = [];
+  const notices = [];
+  let discussCalls = 0;
+  let genGate = null, saveGate = null;
+
+  const generatedPub = {
+    requirements: '保持克制',
+    stale: false,
+    titles: [
+      { id: 't1', angle: '反常识机制', text: '标题 A', created_at: '2026-01-01T00:00:00Z' },
+      { id: 't2', angle: '故事共鸣', text: '标题 B', created_at: '2026-01-01T00:00:00Z' },
+      { id: 't3', angle: '孤立角度', text: '标题 C', created_at: '2026-01-01T00:00:00Z' },
+    ],
+    bodies: [
+      { id: 'b1', angle: '反常识机制', text: '正文 A', created_at: '2026-01-01T00:00:00Z' },
+      { id: 'b2', angle: '故事共鸣', text: '正文 B', created_at: '2026-01-01T00:00:00Z' },
+    ],
+    hashtags: [{ id: 'h1', text: '#知识漫画 #索引' }],
+    selected: { title_id: null, body_id: null, hashtag_id: 'h1' },
+  };
+  let curPub = { requirements: '', stale: false, titles: [], bodies: [], hashtags: [], selected: { title_id: null, body_id: null, hashtag_id: null } };
+
+  globalThis.document = {
+    getElementById: (id) => (id === 'panePublication' ? panePub : null),
+    createElement: (tag) => new PubEl(1, tag),
+    createTextNode: (text) => new PubEl(3, text),
+  };
+  globalThis.fetch = async (url, opts = {}) => {
+    const method = opts.method || 'GET';
+    const body = opts.body ? JSON.parse(opts.body) : null;
+    calls.push({ method, url, body });
+    if (method === 'POST' && url.endsWith('/publication/generate')) {
+      if (genGate) await genGate.promise;
+      curPub = JSON.parse(JSON.stringify(generatedPub));
+      return jsonResp(curPub);
+    }
+    if (method === 'PUT' && url.endsWith('/publication/selection')) {
+      curPub = { ...curPub, selected: { ...curPub.selected, ...body.selection } };
+      return jsonResp(curPub);
+    }
+    if (method === 'POST' && url.endsWith('/publication/options')) {
+      if (saveGate) await saveGate.promise;
+      curPub = { ...curPub, titles: [...curPub.titles, { id: 't-new', text: body.text }] };
+      return jsonResp(curPub);
+    }
+    return jsonResp(curPub);
+  };
+
+  const byClass = (node, cls) => findElements(node).filter((n) => n.className.split(/\s+/).includes(cls));
+  const btnOf = (label) => findElements(panePub, 'button').find((b) => b.textContent === label);
+
+  try {
+    const { createPublication } = await loadJsModule('publication.js');
+    const pub = createPublication({
+      onNotify: (msg, kind) => notices.push({ msg, kind }),
+      onRefreshWork: async () => {
+        pub.render({ work: { id: 'w1' }, storyboard: { revision: 1 }, publication: curPub });
+      },
+      formatModel: (id) => (id === 'gpt-5' ? 'GPT-5' : '默认模型'),
+      getModelConfig: () => ({ model: 'gpt-5', reasoning_effort: 'high' }),
+      onDiscussPublication: () => { discussCalls += 1; },
+    });
+
+    pub.render({ work: { id: 'w1' }, storyboard: { revision: 1 }, publication: curPub });
+    assert.ok(panePub.textContent.includes('生成时会自动带入左侧讨论记录、参考材料与分镜内容'));
+    await btnOf('去讨论区聊思路').trigger('click');
+    assert.equal(discussCalls, 1);
+
+    // 1. triggerGenerate shows .page-live-bar with pulse dot, model pill, timer & disabled 生成中… button
+    genGate = deferred();
+    const genRun = pub.triggerGenerate();
+    await Promise.resolve();
+    assert.equal(btnOf('生成中…').disabled, true);
+    const liveBar = byClass(panePub, 'page-live-bar')[0];
+    assert.ok(liveBar && liveBar.dataset.pubLive === '1');
+    assert.equal(byClass(liveBar, 'pulse-dot').length, 1);
+    assert.equal(byClass(liveBar, 'job-config-pill')[0].textContent, 'GPT-5 · high');
+    assert.ok(byClass(liveBar, 'page-live-msg')[0].textContent.includes('正在整合分镜与讨论脉络…'));
+    assert.equal(byClass(liveBar, 'chat-activity-elapsed')[0].textContent, '已用 0s');
+
+    // 2. updateChatProgress updates live bar in place with zero DOM rebuild & filters wrong kind/work_id
+    const beforeRemoves = removeChildCount;
+    pub.updateChatProgress({ work_id: 'w-other', kind: 'publication', message: '错作品' });
+    pub.updateChatProgress({ work_id: 'w1', kind: 'rewrite', message: '错类型' });
+    assert.ok(!byClass(liveBar, 'page-live-msg')[0].textContent.includes('错'));
+
+    pub.updateChatProgress({ work_id: 'w1', kind: 'publication', message: '正在提炼作者观点', detail: '3 个角度' });
+    assert.equal(removeChildCount, beforeRemoves, 'updateChatProgress must update in place without rebuilding DOM');
+    assert.equal(byClass(liveBar, 'page-live-msg')[0].textContent, '正在生成发布文案：正在提炼作者观点 · 3 个角度');
+
+    genGate.resolve();
+    await genRun;
+    assert.equal(byClass(panePub, 'page-live-bar').length, 0);
+    assert.equal(btnOf('生成文案候选').disabled, false);
+
+    // 3. Angle pairing: titles/bodies with matching angle show 选用同角度成套,孤立角度 does not; clicking pairs title+body & keeps hashtag
+    const titleSec = findElements(panePub, 'section').find((s) => s.dataset.pubPart === 'titles');
+    const pairBtns = findElements(titleSec, 'button').filter((b) => b.textContent === '选用同角度成套');
+    assert.equal(pairBtns.length, 2, 'only titles with matching body angle should show 选用同角度成套');
+    await pairBtns[0].trigger('click');
+    const selCall = calls.findLast((c) => c.method === 'PUT' && c.url.endsWith('/publication/selection'));
+    assert.deepEqual(selCall.body.selection, { title_id: 't1', body_id: 'b1' });
+    assert.equal(curPub.selected.hashtag_id, 'h1', 'existing selected hashtag must stay preserved');
+
+    // 4. Manual add option shows 保存中… only on that section
+    const titleInput = findElements(titleSec, 'input')[0];
+    titleInput.value = '手写新标题';
+    await titleInput.trigger('input');
+    saveGate = deferred();
+    const saveRun = findElements(titleSec, 'button').find((b) => b.textContent === '保存为新候选').trigger('click');
+    await Promise.resolve();
+    const savingTitleSec = findElements(panePub, 'section').find((s) => s.dataset.pubPart === 'titles');
+    const bodySec = findElements(panePub, 'section').find((s) => s.dataset.pubPart === 'bodies');
+    assert.ok(findElements(savingTitleSec, 'button').some((b) => b.textContent === '保存中…' && b.disabled));
+    assert.ok(findElements(bodySec, 'button').some((b) => b.textContent === '保存为新候选' && b.disabled));
+    saveGate.resolve();
+    await saveRun;
+
+    // 5. Work switch while generating clears timer/bar and prevents stale response from overwriting new work
+    genGate = deferred();
+    const genRun2 = pub.triggerGenerate();
+    await Promise.resolve();
+    assert.equal(byClass(panePub, 'page-live-bar').length, 1);
+    pub.render({ work: { id: 'w2' }, storyboard: { revision: 1 }, publication: { requirements: '', stale: false, titles: [], bodies: [], hashtags: [], selected: {} } });
+    assert.equal(byClass(panePub, 'page-live-bar').length, 0);
+    assert.equal(btnOf('生成文案候选').disabled, false);
+    genGate.resolve();
+    await genRun2;
+    assert.equal(byClass(panePub, 'page-live-bar').length, 0);
+
+    // 6. Work switch while run() (manual save) is in flight must not lock new work buttons during or after completion
+    pub.render({ work: { id: 'w1' }, storyboard: { revision: 1 }, publication: curPub });
+    const tSec = findElements(panePub, 'section').find((s) => s.dataset.pubPart === 'titles');
+    const tInp = findElements(tSec, 'input')[0];
+    tInp.value = '在途标题';
+    await tInp.trigger('input');
+    saveGate = deferred();
+    const inFlightSave = findElements(tSec, 'button').find((b) => b.textContent === '保存为新候选').trigger('click');
+    await Promise.resolve();
+    pub.render({ work: { id: 'w2' }, storyboard: { revision: 1 }, publication: { requirements: '', stale: false, titles: [], bodies: [], hashtags: [], selected: {} } });
+    assert.equal(btnOf('生成文案候选').disabled, false, 'switching away during w1 run() must not disable w2 generate button');
+    const w2TitleSec = findElements(panePub, 'section').find((s) => s.dataset.pubPart === 'titles');
+    assert.equal(findElements(w2TitleSec, 'button').find((b) => b.textContent === '保存为新候选').disabled, false);
+    saveGate.resolve();
+    await inFlightSave;
+    assert.equal(btnOf('生成文案候选').disabled, false, 'w1 run() settling must keep w2 buttons unlocked');
+    assert.equal(findElements(findElements(panePub, 'section').find((s) => s.dataset.pubPart === 'titles'), 'button').find((b) => b.textContent === '保存为新候选').disabled, false);
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test('storyboard.js renders persistent per-page rewrite live bar, updates in place, separates saving vs rewriting button states, and cleans up on work switch', async () => {
+  let removeChildCount = 0;
+  class SbEl {
+    constructor(nodeType, tagOrText) {
+      this.nodeType = nodeType;
+      this.tag = nodeType === 1 ? tagOrText.toLowerCase() : null;
+      this.data = nodeType === 3 ? String(tagOrText) : null;
+      this.className = '';
+      this.dataset = {};
+      this.attrs = {};
+      this.childNodes = [];
+      this.parentNode = null;
+      this.listeners = {};
+      this.value = '';
+      this.checked = false;
+      this.disabled = false;
+      this.hidden = false;
+      this.scrollTop = 0;
+    }
+    get firstChild() { return this.childNodes[0] || null; }
+    append(...nodes) { for (const n of nodes) this.appendChild(typeof n === 'string' ? new SbEl(3, n) : n); }
+    appendChild(child) { child.parentNode = this; this.childNodes.push(child); return child; }
+    removeChild(child) {
+      removeChildCount += 1;
+      const i = this.childNodes.indexOf(child);
+      if (i !== -1) { this.childNodes.splice(i, 1); child.parentNode = null; }
+      return child;
+    }
+    setAttribute(k, v) { this.attrs[k] = String(v); }
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+    addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
+    async trigger(type, ev = {}) { for (const fn of this.listeners[type] || []) await fn({ target: this, ...ev }); }
+    querySelector(sel) {
+      const m = sel.match(/^\[data-([a-z-]+)\]$/);
+      if (!m) return null;
+      const key = m[1].replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+      return findElements(this).find((n) => Object.prototype.hasOwnProperty.call(n.dataset, key)) || null;
+    }
+    querySelectorAll() { return []; }
+    get textContent() { return this.nodeType === 3 ? this.data : this.childNodes.map((c) => c.textContent).join(''); }
+    set textContent(v) { this.childNodes = v === '' ? [] : [new SbEl(3, String(v))]; }
+  }
+
+  const paneSb = new SbEl(1, 'div');
+  const prevDoc = globalThis.document;
+  const prevFetch = globalThis.fetch;
+  const notices = [];
+  let saveGate = null, rwGate = null;
+
+  const baseSpec = {
+    title: '单页改写测试', subtitle: '', footer: '', core_question: '', art_direction: '',
+    title_display: 'first_page', subtitle_display: 'page_override', characters: [],
+    pages: [
+      { page_key: 'p1', role: 'main', subtitle: '', page_label: '', purpose: '原目的', panels: [{ scene: '场景1', shot_focus: '', dialogue: [], screen_text: '', interface_label: '', diagram: {} }] },
+      { page_key: 'p2', role: 'main', subtitle: '', page_label: '', purpose: '第2页', panels: [{ scene: '场景2', shot_focus: '', dialogue: [], screen_text: '', interface_label: '', diagram: {} }] },
+    ],
+  };
+
+  globalThis.document = {
+    getElementById: (id) => (id === 'paneStoryboard' ? paneSb : null),
+    createElement: (tag) => new SbEl(1, tag),
+    createTextNode: (text) => new SbEl(3, text),
+  };
+  globalThis.fetch = async (url, opts = {}) => {
+    const method = opts.method || 'GET';
+    if (method === 'PUT' && url.endsWith('/storyboard')) {
+      if (saveGate) await saveGate.promise;
+      return jsonResp({ revision: 2, spec: baseSpec, stale_pages: [] });
+    }
+    if (method === 'POST' && url.includes('/rewrite')) {
+      if (rwGate) await rwGate.promise;
+      const next = JSON.parse(JSON.stringify(baseSpec));
+      next.pages[0].purpose = '已改写目的';
+      return jsonResp({ revision: 3, spec: next, stale_pages: ['p1'], summary: '完成改写' });
+    }
+    return jsonResp({ ok: true });
+  };
+
+  const byClass = (node, cls) => findElements(node).filter((n) => n.className.split(/\s+/).includes(cls));
+  const cardOf = (pk) => findElements(paneSb, 'article').find((a) => a.dataset.pageKey === pk);
+
+  try {
+    const { createStoryboard } = await loadJsModule('storyboard.js');
+    const sb = createStoryboard({
+      onNotify: (msg, kind) => notices.push({ msg, kind }),
+      onRefreshWork: async () => {},
+      onSwitchTab: () => {},
+    });
+    sb.render({ work: { id: 'w1', title: '单页改写测试' }, storyboard: { revision: 1, spec: baseSpec, stale_pages: [] }, pages: [] });
+
+    // 1. Save storyboard shows 保存中… on save button only
+    saveGate = deferred();
+    const saveRun = findElements(paneSb, 'button').find((b) => b.dataset.saveBtn === '1').trigger('click');
+    await Promise.resolve();
+    assert.equal(findElements(paneSb, 'button').find((b) => b.dataset.saveBtn === '1').textContent, '保存中…');
+    assert.ok(findElements(cardOf('p1'), 'button').some((b) => b.textContent === '重写本页' && b.disabled));
+    saveGate.resolve();
+    await saveRun;
+    assert.equal(findElements(paneSb, 'button').find((b) => b.dataset.saveBtn === '1').textContent, '保存分镜');
+
+    // 2. Rewrite p1 shows persistent .page-live-bar above .revise-bar, button 改写中…, no info toast, save button remains 保存分镜
+    notices.length = 0;
+    rwGate = deferred();
+    const p1Card = cardOf('p1');
+    const rwInput = findElements(p1Card, 'input').find((i) => i.getAttribute('aria-label') === '重写 p1 要求');
+    rwInput.value = '把第 1 格改成终端对比';
+    const rwRun = findElements(p1Card, 'button').find((b) => b.textContent === '重写本页').trigger('click');
+    await Promise.resolve();
+    assert.ok(!notices.some((n) => n.kind === 'info'), 'rewrite must use persistent live bar instead of 5s info toast');
+    assert.equal(findElements(paneSb, 'button').find((b) => b.dataset.saveBtn === '1').textContent, '保存分镜');
+    const activeP1 = cardOf('p1');
+    const liveBar = byClass(activeP1, 'page-live-bar')[0];
+    const reviseBar = byClass(activeP1, 'revise-bar')[0];
+    assert.ok(liveBar && liveBar.dataset.rewriteLive === 'p1');
+    assert.ok(activeP1.childNodes.indexOf(liveBar) < activeP1.childNodes.indexOf(reviseBar));
+    assert.equal(findElements(activeP1, 'button').find((b) => b.textContent === '改写中…').disabled, true);
+    assert.equal(byClass(cardOf('p2'), 'page-live-bar').length, 0);
+
+    // 3. updateChatProgress updates in place (zero removeChild) and filters wrong kind/work_id/page_key
+    const beforeRemoves = removeChildCount;
+    sb.updateChatProgress({ work_id: 'w-other', kind: 'rewrite', page_key: 'p1', message: '错作品' });
+    sb.updateChatProgress({ work_id: 'w1', kind: 'publication', page_key: 'p1', message: '错类型' });
+    sb.updateChatProgress({ work_id: 'w1', kind: 'rewrite', page_key: 'p2', message: '错页' });
+    assert.ok(!byClass(liveBar, 'page-live-msg')[0].textContent.includes('错'));
+
+    sb.updateChatProgress({ work_id: 'w1', kind: 'rewrite', page_key: 'p1', message: '正在重构本页镜头与对白…' });
+    assert.equal(removeChildCount, beforeRemoves, 'updateChatProgress must update in place with zero DOM rebuild');
+    assert.equal(byClass(liveBar, 'page-live-msg')[0].textContent, '正在改写 p1 分镜：正在重构本页镜头与对白…');
+
+    rwGate.resolve();
+    await rwRun;
+    assert.equal(byClass(cardOf('p1'), 'page-live-bar').length, 0);
+    assert.ok(notices.some((n) => n.kind === 'good' && n.msg.includes('完成改写')));
+
+    // 4. Work switch while rewriting cleans up live bar, keeps w2 unlocked during & after w1 completion, and ignores stale response
+    rwGate = deferred();
+    const p1Card2 = cardOf('p1');
+    findElements(p1Card2, 'input').find((i) => i.getAttribute('aria-label') === '重写 p1 要求').value = '二次改写';
+    const rwRun2 = findElements(p1Card2, 'button').find((b) => b.textContent === '重写本页').trigger('click');
+    await Promise.resolve();
+    assert.equal(byClass(paneSb, 'page-live-bar').length, 1);
+    sb.render({ work: { id: 'w2', title: '作品2' }, storyboard: { revision: 1, spec: baseSpec, stale_pages: [] }, pages: [] });
+    assert.equal(byClass(paneSb, 'page-live-bar').length, 0);
+    assert.equal(findElements(paneSb, 'button').find((b) => b.dataset.saveBtn === '1').disabled, false, 'w2 save button must stay enabled while w1 rewrite is in flight');
+    assert.equal(findElements(paneSb, 'button').find((b) => b.dataset.drawBtn === '1').disabled, false, 'w2 draw button must stay enabled while w1 rewrite is in flight');
+    assert.equal(findElements(cardOf('p1'), 'button').find((b) => b.textContent === '重写本页').disabled, false, 'w2 rewrite button must stay enabled while w1 rewrite is in flight');
+    rwGate.resolve();
+    await rwRun2;
+    assert.equal(byClass(paneSb, 'page-live-bar').length, 0);
+    assert.equal(findElements(paneSb, 'button').find((b) => b.dataset.saveBtn === '1').disabled, false);
+    assert.equal(findElements(paneSb, 'button').find((b) => b.dataset.drawBtn === '1').disabled, false);
+    assert.equal(findElements(cardOf('p1'), 'button').find((b) => b.textContent === '重写本页').disabled, false);
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test('gallery.js top adopt-all toolbar handles clean direct adopt, risk confirm/cancel, busy/all-adopted states, and single-page submitting/downloading labels', async () => {
+  class GalEl {
+    constructor(nodeType, tagOrText) {
+      this.nodeType = nodeType;
+      this.tag = nodeType === 1 ? tagOrText.toLowerCase() : null;
+      this.data = nodeType === 3 ? String(tagOrText) : null;
+      this.className = '';
+      this.dataset = {};
+      this.attrs = {};
+      this.childNodes = [];
+      this.parentNode = null;
+      this.listeners = {};
+      this.value = '';
+      this.checked = false;
+      this.disabled = false;
+      this.hidden = false;
+      this.open = false;
+      this.scrollTop = 0;
+    }
+    get children() { return this.childNodes.filter((c) => c.nodeType === 1); }
+    get firstChild() { return this.childNodes[0] || null; }
+    append(...nodes) { for (const n of nodes) this.appendChild(typeof n === 'string' ? new GalEl(3, n) : n); }
+    prepend(n) { n.parentNode = this; this.childNodes.unshift(n); }
+    appendChild(child) { child.parentNode = this; this.childNodes.push(child); return child; }
+    removeChild(child) { const i = this.childNodes.indexOf(child); if (i !== -1) { this.childNodes.splice(i, 1); child.parentNode = null; } return child; }
+    remove() { if (this.parentNode) this.parentNode.removeChild(this); }
+    replaceWith(node) { const i = this.parentNode?.childNodes.indexOf(this) ?? -1; if (i !== -1) { node.parentNode = this.parentNode; this.parentNode.childNodes[i] = node; this.parentNode = null; } }
+    setAttribute(k, v) { this.attrs[k] = String(v); }
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+    addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
+    async trigger(type, ev = {}) { for (const fn of this.listeners[type] || []) await fn({ target: this, ...ev }); }
+    click() {}
+    get textContent() { return this.nodeType === 3 ? this.data : this.childNodes.map((c) => c.textContent).join(''); }
+    set textContent(v) { this.childNodes = v === '' ? [] : [new GalEl(3, String(v))]; }
+  }
+
+  const paneGallery = new GalEl(1, 'div');
+  const prevDoc = globalThis.document;
+  const prevFetch = globalThis.fetch;
+  const prevCreate = URL.createObjectURL;
+  const prevRevoke = URL.revokeObjectURL;
+  const postCalls = [];
+  const confirms = [];
+  const notices = [];
+  let confirmResult = false;
+  let adoptGate = null, dlGate = null;
+
+  globalThis.document = {
+    body: new GalEl(1, 'body'),
+    getElementById: (id) => (id === 'paneGallery' ? paneGallery : null),
+    createElement: (tag) => new GalEl(1, tag),
+    createTextNode: (text) => new GalEl(3, text),
+  };
+  globalThis.fetch = async (url, opts = {}) => {
+    const method = opts.method || 'GET';
+    if (method === 'POST') {
+      postCalls.push({ url, body: JSON.parse(opts.body) });
+      if (adoptGate) await adoptGate.promise;
+      return jsonResp({ ok: true });
+    }
+    if (url.includes('/image') && dlGate) await dlGate.promise;
+    return { ok: true, status: 200, headers: { get: () => 'image/png' }, blob: async () => ({ url }) };
+  };
+  URL.createObjectURL = (b) => `blob:${b.url || 'dl'}`;
+  URL.revokeObjectURL = () => {};
+
+  const adoptAllBtn = () => findElements(paneGallery, 'button').find((b) => b.dataset.adoptAllBtn === '1');
+  const cardOf = (pk) => paneGallery.children.find((c) => c.dataset.pageKey === pk);
+  const btnIn = (node, label) => findElements(node, 'button').find((b) => b.textContent === label);
+
+  try {
+    const { createGallery } = await loadGalleryModule();
+    const gallery = createGallery({
+      onNotify: (msg, kind) => notices.push({ msg, kind }),
+      onRefreshWork: async () => {},
+      onOpenLightbox: () => {},
+      onConfirm: async (title, msg, okLabel) => { confirms.push({ title, msg, okLabel }); return confirmResult; },
+    });
+
+    // 1. Clean pages (all pass + current) -> direct POST /pages/adopt-all with zero confirm dialog
+    gallery.render({
+      work: { id: 'w1', project_id: null }, references: [{ id: 'r1' }],
+      pages: [
+        { page_key: 'p1', display_mark: '1/2', role: 'main', has_current_candidate: true, stale: false, adopted_candidate_id: null, candidates: [{ id: 'c1', text_check: { decision: 'pass', issues: [] } }] },
+        { page_key: 'p2', display_mark: '2/2', role: 'main', has_current_candidate: true, stale: false, adopted_candidate_id: null, candidates: [{ id: 'c2', text_check: { decision: 'pass', issues: [] } }] },
+      ],
+    });
+    assert.equal(paneGallery.children[0].dataset.galleryBar, '1');
+    assert.ok(paneGallery.children[0].textContent.includes('已采用 0 / 2 页'));
+    assert.equal(adoptAllBtn().textContent, '一键采用全部（2）');
+    assert.equal(adoptAllBtn().disabled, false);
+
+    await adoptAllBtn().trigger('click');
+    assert.equal(confirms.length, 0, 'clean pages must adopt directly without confirmation');
+    assert.equal(postCalls.length, 1);
+    assert.equal(postCalls[0].url, '/api/works/w1/pages/adopt-all');
+    assert.deepEqual(postCalls[0].body, { items: [{ page_key: 'p1', candidate_id: 'c1' }, { page_key: 'p2', candidate_id: 'c2' }] });
+    assert.ok(notices.some((n) => n.kind === 'good' && n.msg.includes('已一键采用 2 页画稿')));
+
+    // 2. Risk pages (differ + stale/non-current) -> shows confirm listing reasons; cancel skips API; confirm calls API
+    postCalls.length = 0;
+    gallery.render({
+      work: { id: 'w2', project_id: null }, references: [{ id: 'r1' }],
+      pages: [
+        { page_key: 'p1', display_mark: '1/2', role: 'main', has_current_candidate: true, stale: false, adopted_candidate_id: null, candidates: [{ id: 'c1', text_check: { decision: 'differ', issues: [] } }] },
+        { page_key: 'p2', display_mark: '2/2', role: 'main', has_current_candidate: false, stale: false, adopted_candidate_id: null, candidates: [{ id: 'c2', text_check: { decision: 'pass', issues: [] } }] },
+      ],
+    });
+    confirmResult = false;
+    await adoptAllBtn().trigger('click');
+    assert.equal(confirms.length, 1);
+    assert.ok(confirms[0].msg.includes('文字核验有差异'));
+    assert.ok(confirms[0].msg.includes('分镜已改，画稿过期'));
+    assert.equal(postCalls.length, 0, 'cancelling confirm must not call adopt-all');
+
+    confirmResult = true;
+    await adoptAllBtn().trigger('click');
+    assert.equal(postCalls.length, 1);
+    assert.equal(postCalls[0].url, '/api/works/w2/pages/adopt-all');
+
+    // 3. Busy pending page -> 一键采用全部（待空闲）disabled; all adopted -> 已全部采用 disabled
+    gallery.render({
+      work: { id: 'w3', project_id: null }, references: [{ id: 'r1' }],
+      busy_pages: { p1: { job_id: 'j1', kind: 'redraw', status: 'running' } },
+      pages: [
+        { page_key: 'p1', display_mark: '1/1', role: 'main', has_current_candidate: true, stale: false, adopted_candidate_id: null, candidates: [{ id: 'c1', text_check: { decision: 'pass', issues: [] } }] },
+      ],
+    });
+    assert.equal(adoptAllBtn().textContent, '一键采用全部（待空闲）');
+    assert.equal(adoptAllBtn().disabled, true);
+
+    gallery.render({
+      work: { id: 'w4', project_id: null }, references: [{ id: 'r1' }],
+      pages: [
+        {
+          page_key: 'p1', display_mark: '1/1', role: 'main', has_current_candidate: true, stale: false, adopted_candidate_id: 'c1',
+          candidates: [
+            { id: 'c2', text_check: { decision: 'pass', issues: [] } },
+            { id: 'c1', text_check: { decision: 'pass', issues: [] } },
+          ],
+        },
+      ],
+    });
+    assert.ok(paneGallery.children[0].textContent.includes('已采用 1 / 1 页'));
+    assert.equal(adoptAllBtn().textContent, '已全部采用');
+    assert.equal(adoptAllBtn().disabled, true);
+
+    // 3b. Switching candidate chip on an adopted page immediately updates top bar to 一键采用全部（1）enabled
+    await btnIn(cardOf('p1'), '版本 2').trigger('click');
+    assert.equal(adoptAllBtn().textContent, '一键采用全部（1）');
+    assert.equal(adoptAllBtn().disabled, false);
+
+    // 3c. Partial drawn & adopted (1/2 adopted, 1 page undrawn) must NOT display 已全部采用
+    gallery.render({
+      work: { id: 'w4b', project_id: null }, references: [{ id: 'r1' }],
+      pages: [
+        { page_key: 'p1', display_mark: '1/2', role: 'main', has_current_candidate: true, stale: false, adopted_candidate_id: 'c1', candidates: [{ id: 'c1', text_check: { decision: 'pass', issues: [] } }] },
+        { page_key: 'p2', display_mark: '2/2', role: 'main', has_current_candidate: false, stale: false, adopted_candidate_id: null, candidates: [] },
+      ],
+    });
+    assert.ok(paneGallery.children[0].textContent.includes('已采用 1 / 2 页'));
+    assert.equal(adoptAllBtn().textContent, '一键采用全部');
+    assert.notEqual(adoptAllBtn().textContent, '已全部采用');
+    assert.equal(adoptAllBtn().disabled, true);
+
+    // 4. Single-page submitting & downloading states (采用中…, 加入中…, 下载中…)
+    gallery.render({
+      work: { id: 'w5', project_id: null }, references: [{ id: 'r1' }],
+      pages: [
+        { page_key: 'p1', display_mark: '1/1', role: 'main', has_current_candidate: true, stale: false, adopted_candidate_id: null, candidates: [{ id: 'c1', text_check: { decision: 'pass', issues: [] } }] },
+      ],
+    });
+    adoptGate = deferred();
+    const singleAdopt = btnIn(cardOf('p1'), '设为采用').trigger('click');
+    await Promise.resolve();
+    assert.equal(btnIn(cardOf('p1'), '采用中…').disabled, true);
+    adoptGate.resolve();
+    await singleAdopt;
+
+    adoptGate = null;
+    dlGate = deferred();
+    const dlRun = btnIn(cardOf('p1'), '下载原图').trigger('click');
+    await Promise.resolve();
+    assert.equal(btnIn(cardOf('p1'), '下载中…').disabled, true);
+    dlGate.resolve();
+    await dlRun;
+    assert.equal(btnIn(cardOf('p1'), '下载原图').disabled, false);
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.fetch = prevFetch;
+    URL.createObjectURL = prevCreate;
+    URL.revokeObjectURL = prevRevoke;
+  }
+});
+
+test('chat.js + app.js wire publication discussion handoff, generatePublicationBtn, material/ref button states, ZIP export guard, and chat.progress fan-out', async () => {
+  // Part A: chat.js unit assertions
+  let matGate = null, refGate = null, genPubCount = 0;
+  await withChatHarness({
+    onFetch: async (method, url) => {
+      if (method === 'PUT' && url.endsWith('/materials')) { if (matGate) await matGate.promise; return jsonResp({ materials: '材料' }); }
+      if (method === 'POST' && url.endsWith('/references')) { if (refGate) await refGate.promise; return jsonResp({ id: 'ref1' }); }
+      return jsonResp({ ok: true });
+    },
+    onGeneratePublication: () => { genPubCount += 1; },
+  }, async ({ chat, els }) => {
+    // Hidden without storyboard, shown with storyboard
+    chat.render({ work: { id: 'w1', title: '测试', materials: '', composer_draft: '' }, storyboard: null, messages: [], active_jobs: [], pending_interactions: [] });
+    assert.equal(els.generatePublicationBtn.hidden, true);
+
+    chat.render({ work: { id: 'w1', title: '测试', materials: '', composer_draft: '' }, storyboard: { revision: 1 }, messages: [], active_jobs: [], pending_interactions: [] });
+    assert.equal(els.generatePublicationBtn.hidden, false);
+    assert.equal(els.generatePublicationBtn.disabled, false);
+
+    // startPublicationDiscussion fills default prompt when empty and focuses, preserves non-empty input
+    chat.startPublicationDiscussion();
+    assert.ok(els.composerInput.value.includes('这篇漫画已经成型了'));
+    assert.equal(globalThis.document.activeElement, els.composerInput);
+
+    els.composerInput.value = '我已写好自己的观点';
+    chat.startPublicationDiscussion();
+    assert.equal(els.composerInput.value, '我已写好自己的观点');
+    assert.equal(globalThis.document.activeElement, els.composerInput);
+
+    // Clicking generatePublicationBtn flushes draft and invokes callback
+    await els.generatePublicationBtn.trigger('click');
+    assert.equal(genPubCount, 1);
+
+    // Saving materials & uploading ref show 保存中… / 上传中…
+    matGate = deferred();
+    els.materialsInput.value = '新材料';
+    const matRun = els.saveMaterialsBtn.trigger('click');
+    await Promise.resolve();
+    assert.equal(els.saveMaterialsBtn.textContent, '保存中…');
+    matGate.resolve();
+    await matRun;
+    assert.equal(els.saveMaterialsBtn.textContent, '保存参考材料');
+
+    refGate = deferred();
+    els.workRefFile.files = [{ name: 'hero.png' }];
+    const refRun = els.uploadWorkRefBtn.trigger('click');
+    await new Promise((r) => setTimeout(r, 5));
+    assert.equal(els.uploadWorkRefBtn.textContent, '上传中…');
+    refGate.resolve();
+    await refRun;
+    assert.equal(els.uploadWorkRefBtn.textContent, '上传参考图');
+  });
+
+  // Part B: app.js integration for chat.progress fan-out + ZIP export guard
+  class AppEl {
+    constructor(nodeType, tagOrText) {
+      this.nodeType = nodeType;
+      this.tag = nodeType === 1 ? tagOrText.toLowerCase() : null;
+      this.data = nodeType === 3 ? String(tagOrText) : null;
+      this.className = '';
+      this.dataset = {};
+      this.attrs = {};
+      this.childNodes = [];
+      this.parentNode = null;
+      this.listeners = {};
+      this.value = '';
+      this.checked = false;
+      this.disabled = false;
+      this.hidden = false;
+      this.open = false;
+      this.scrollTop = 0;
+      this.scrollHeight = 100;
+    }
+    get children() { return this.childNodes.filter((c) => c.nodeType === 1); }
+    get firstChild() { return this.childNodes[0] || null; }
+    get firstElementChild() { return this.children[0] || null; }
+    append(...nodes) { for (const n of nodes) this.appendChild(typeof n === 'string' ? new AppEl(3, n) : n); }
+    prepend(n) { n.parentNode = this; this.childNodes.unshift(n); }
+    appendChild(child) {
+      if (child.nodeType === 11) { while (child.childNodes.length) this.appendChild(child.childNodes.shift()); return child; }
+      child.parentNode = this; this.childNodes.push(child); return child;
+    }
+    removeChild(child) { const i = this.childNodes.indexOf(child); if (i !== -1) { this.childNodes.splice(i, 1); child.parentNode = null; } return child; }
+    remove() { if (this.parentNode) this.parentNode.removeChild(this); }
+    replaceWith(node) { const i = this.parentNode?.childNodes.indexOf(this) ?? -1; if (i !== -1) { node.parentNode = this.parentNode; this.parentNode.childNodes[i] = node; this.parentNode = null; } }
+    contains(t) { return t === this || this.childNodes.some((c) => c === t || (c.nodeType === 1 && c.contains(t))); }
+    querySelector() { return null; }
+    querySelectorAll() { return []; }
+    setAttribute(k, v) { this.attrs[k] = String(v); }
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+    removeAttribute(k) { delete this.attrs[k]; }
+    addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
+    removeEventListener(type, fn) { this.listeners[type] = (this.listeners[type] || []).filter((f) => f !== fn); }
+    async trigger(type, ev = {}) { for (const fn of this.listeners[type] || []) await fn({ target: this, preventDefault() {}, stopPropagation() {}, ...ev }); }
+    showModal() { this.open = true; }
+    close() { this.open = false; }
+    focus() { doc.activeElement = this; }
+    setSelectionRange(s, e) { this.selectionStart = s; this.selectionEnd = e; }
+    click() {}
+    get textContent() { return this.nodeType === 3 ? this.data : this.childNodes.map((c) => c.textContent).join(''); }
+    set textContent(v) { this.childNodes = v === '' ? [] : [new AppEl(3, String(v))]; }
+  }
+
+  const byId = new Map();
+  const getEl = (id) => {
+    if (!byId.has(id)) byId.set(id, new AppEl(1, id.endsWith('Btn') ? 'button' : 'div'));
+    return byId.get(id);
+  };
+  getEl('workRefMode').value = 'appearance';
+  const doc = {
+    body: new AppEl(1, 'body'), activeElement: null, getElementById: getEl, addEventListener() {},
+    createDocumentFragment: () => new AppEl(11, '#fragment'),
+    createElement: (tag) => new AppEl(1, tag), createTextNode: (t) => new AppEl(3, t),
+  };
+
+  const sseQueue = [];
+  let sseWaiter = null, sseClosed = false;
+  const pushSse = (event, data) => {
+    const chunk = new TextEncoder().encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    if (sseWaiter) { const w = sseWaiter; sseWaiter = null; w.resolve({ value: chunk, done: false }); }
+    else sseQueue.push(chunk);
+  };
+  const closeSse = () => {
+    sseClosed = true;
+    if (sseWaiter) { const w = sseWaiter; sseWaiter = null; const e = new Error('aborted'); e.name = 'AbortError'; w.reject(e); }
+  };
+
+  let pubGate = null, zipGate = null, zipCount = 0;
+  const spec = {
+    title: '集成联动', subtitle: '', footer: '', core_question: '', art_direction: '',
+    title_display: 'first_page', subtitle_display: 'page_override', characters: [],
+    pages: [{ page_key: 'p1', role: 'main', subtitle: '', page_label: '', purpose: '演示', panels: [{ scene: '场景', shot_focus: '', dialogue: [], screen_text: '', interface_label: '', diagram: {} }] }],
+  };
+  const prev = {
+    document: globalThis.document, window: globalThis.window, location: globalThis.location,
+    history: globalThis.history, sessionStorage: globalThis.sessionStorage, fetch: globalThis.fetch,
+    createObjectURL: URL.createObjectURL, revokeObjectURL: URL.revokeObjectURL,
+  };
+  const store = new Map();
+  globalThis.document = doc;
+  globalThis.window = { matchMedia: () => ({ matches: false, addEventListener() {} }), innerWidth: 1280, innerHeight: 800 };
+  globalThis.location = { hash: '', pathname: '/', search: '' };
+  globalThis.history = { replaceState() {} };
+  globalThis.sessionStorage = { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, String(v)), removeItem: (k) => store.delete(k) };
+  URL.createObjectURL = () => 'blob:zip';
+  URL.revokeObjectURL = () => {};
+  globalThis.fetch = async (url, opts = {}) => {
+    const method = opts.method || 'GET';
+    if (url === '/api/events') {
+      if (sseClosed) { const e = new Error('aborted'); e.name = 'AbortError'; throw e; }
+      return {
+        ok: true, status: 200, headers: { get: () => 'text/event-stream' },
+        body: { getReader: () => ({ read: () => (sseQueue.length ? Promise.resolve({ value: sseQueue.shift(), done: false }) : new Promise((resolve, reject) => { sseWaiter = { resolve, reject }; })) }) },
+      };
+    }
+    if (url === '/api/connection') return jsonResp({ ready: true, models: [{ id: 'gpt-5', name: 'GPT-5' }] });
+    if (url === '/api/settings') return jsonResp({ revision: 1, model: 'gpt-5', reasoning_effort: 'high' });
+    if (url === '/api/library') return jsonResp({ projects: [], standalone_works: [{ id: 'w1', title: '集成联动', project_id: null }], trash_count: 0 });
+    if (url === '/api/works/w1') {
+      return jsonResp({
+        work: { id: 'w1', title: '集成联动', materials: '', composer_draft: '' },
+        project: null, messages: [], storyboard: { revision: 1, spec, stale_pages: [] },
+        pages: [{ page_key: 'p1', display_mark: '1/1', role: 'main', has_current_candidate: true, stale: false, adopted_candidate_id: 'c1', candidates: [{ id: 'c1', text_check: { decision: 'pass', issues: [] } }] }],
+        references: [{ id: 'r1' }], publication: { requirements: '', stale: false, titles: [], bodies: [], hashtags: [], selected: {} },
+        active_jobs: [], pending_interactions: [], export_fingerprint: 'fp-1',
+      });
+    }
+    if (method === 'POST' && url.endsWith('/publication/generate')) {
+      if (pubGate) await pubGate.promise;
+      return jsonResp({ requirements: '', stale: false, titles: [{ id: 't1', angle: '切入A', text: '标A' }], bodies: [{ id: 'b1', angle: '切入A', text: '正A' }], hashtags: [], selected: {} });
+    }
+    if (url.includes('/export')) {
+      zipCount += 1;
+      if (zipGate) await zipGate.promise;
+      return { ok: true, status: 200, headers: { get: () => 'application/zip' }, blob: async () => ({}) };
+    }
+    return jsonResp({ ok: true });
+  };
+
+  try {
+    await import(buildModuleDataUrl('app.js', new Map(), `app-s2-${Date.now()}`));
+    await new Promise((r) => setTimeout(r, 30));
+
+    // 1. Clicking #generatePublicationBtn switches to publication tab & triggers publication generation + SSE chat.progress fan-out
+    pubGate = deferred();
+    const pubClick = getEl('generatePublicationBtn').trigger('click');
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(getEl('tabPublication').getAttribute('aria-selected'), 'true');
+    assert.equal(getEl('panePublication').hidden, false);
+    pushSse('chat.progress', { work_id: 'w1', kind: 'publication', message: 'SSE 推送发布进度' });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(getEl('panePublication').textContent.includes('SSE 推送发布进度'));
+    pubGate.resolve();
+    await pubClick;
+
+    // 2. #downloadZip disables & shows 导出中… while exporting, blocks double-click, restores & notifies on finish
+    zipGate = deferred();
+    const zipBtn = getEl('downloadZip');
+    const dl1 = zipBtn.trigger('click');
+    await Promise.resolve();
+    assert.equal(zipBtn.disabled, true);
+    assert.equal(zipBtn.textContent, '导出中…');
+    await zipBtn.trigger('click');
+    assert.equal(zipCount, 1, 'double-click on downloadZip must be ignored while exporting');
+    zipGate.resolve();
+    await dl1;
+    assert.equal(zipBtn.disabled, false);
+    assert.equal(zipBtn.textContent, '下载成品 ZIP');
+    assert.ok(getEl('notice').textContent.includes('成品 ZIP 已开始下载。'));
+    await findElements(getEl('notice'), 'button').find((b) => b.textContent === '关闭')?.trigger('click');
+  } finally {
+    closeSse();
+    await new Promise((r) => setTimeout(r, 10));
+    globalThis.document = prev.document;
+    globalThis.window = prev.window;
+    globalThis.location = prev.location;
+    globalThis.history = prev.history;
+    globalThis.sessionStorage = prev.sessionStorage;
+    globalThis.fetch = prev.fetch;
+    URL.createObjectURL = prev.createObjectURL;
+    URL.revokeObjectURL = prev.revokeObjectURL;
+  }
 });

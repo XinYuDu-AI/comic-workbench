@@ -5,23 +5,109 @@ const PARTS = [
   { part: 'bodies', selKey: 'body_id', label: '正文', placeholder: '输入新正文候选…', multiline: true, hasAngle: true },
   { part: 'hashtags', selKey: 'hashtag_id', label: 'Hashtag', placeholder: '例如：#知识漫画 #工程原理', multiline: false },
 ];
+const EFFORTS = new Set(['low', 'medium', 'high', 'xhigh']);
+const normEffort = (v) => (EFFORTS.has(v) ? v : 'high');
+const hasCls = (n, cls) => String(n?.className || '').split(/\s+/).includes(cls);
+const findDesc = (node, pred) => {
+  for (const c of node?.childNodes || []) if (c?.nodeType === 1) { if (pred(c)) return c; const hit = findDesc(c, pred); if (hit) return hit; }
+  return null;
+};
 
 export function createPublication(cb) {
   const root = document.getElementById('panePublication');
-  let workId = null, pub = null, hasStoryboard = false, busy = false;
-  let reqDraft = '', serverReq = '';
+  let workId = null, pub = null, hasStoryboard = false;
+  let reqDraft = '', serverReq = '', genState = null, genTimer = null;
+  const busyWorks = new Set(), savingPartByWork = new Map();
   const manualDrafts = { titles: '', bodies: '', hashtags: '', angle: '' };
+  const isBusy = () => Boolean(workId && (busyWorks.has(workId) || genState?.workId === workId));
 
-  async function run(fn, msg = '') {
-    if (busy) return;
-    busy = true; drawUI();
+  function currentCfgLabel() {
+    const s = cb.getModelConfig?.();
+    if (!s || typeof s !== 'object') return '';
+    const m = typeof cb.formatModel === 'function' ? cb.formatModel(s.model) : (String(s.model || '').trim() || '默认模型');
+    return `${m} · ${normEffort(s.reasoning_effort)}`;
+  }
+
+  function stopGen() {
+    if (genTimer) { clearInterval(genTimer); genTimer = null; }
+    genState = null;
+  }
+
+  function syncLiveBar() {
+    if (!genState) return;
+    const bar = findDesc(root, (n) => n.dataset?.pubLive === '1');
+    if (!bar) return;
+    const msgEl = findDesc(bar, (n) => hasCls(n, 'page-live-msg'));
+    const secEl = findDesc(bar, (n) => hasCls(n, 'chat-activity-elapsed'));
+    if (msgEl) msgEl.textContent = `正在生成发布文案：${genState.message}`;
+    if (secEl) secEl.textContent = `已用 ${Math.max(0, Math.floor((Date.now() - genState.startedAt) / 1000))}s`;
+  }
+
+  function renderGenLiveBar() {
+    if (!genState || genState.workId !== workId) return null;
+    const sec = Math.max(0, Math.floor((Date.now() - genState.startedAt) / 1000));
+    return el('div', { className: 'page-live-bar', role: 'status', dataset: { pubLive: '1' } },
+      el('div', { className: 'page-live-info' },
+        el('span', { className: 'pulse-dot', 'aria-hidden': 'true' }),
+        el('span', { className: 'page-live-msg', text: `正在生成发布文案：${genState.message}` }),
+      ),
+      el('div', { className: 'page-live-actions' },
+        genState.cfg ? el('span', { className: 'pill job-config-pill', text: genState.cfg }) : null,
+        el('span', { className: 'chat-activity-elapsed', text: `已用 ${sec}s` }),
+      ),
+    );
+  }
+
+  function updateChatProgress(payload) {
+    if (!genState || !payload || payload.kind !== 'publication') return;
+    if (payload.work_id && payload.work_id !== (genState.workId || workId)) return;
+    const msg = [payload.message, payload.detail].filter(Boolean).join(' · ');
+    if (msg) { genState.message = msg; syncLiveBar(); }
+  }
+
+  async function run(fn, msg = '', part = '') {
+    if (!workId || isBusy()) return;
+    const boundWorkId = workId;
+    busyWorks.add(boundWorkId);
+    if (part) savingPartByWork.set(boundWorkId, part);
+    drawUI();
     try {
-      pub = await fn();
+      const res = await fn(boundWorkId);
+      if (workId !== boundWorkId) return;
+      pub = res;
       serverReq = pub?.requirements || '';
       if (msg) cb.onNotify(msg, 'good');
       await cb.onRefreshWork();
-    } catch (err) { cb.onNotify(err.message, 'error'); }
-    finally { busy = false; drawUI(); }
+    } catch (err) { if (workId === boundWorkId) cb.onNotify(err.message, 'error'); }
+    finally {
+      busyWorks.delete(boundWorkId);
+      savingPartByWork.delete(boundWorkId);
+      if (workId === boundWorkId) drawUI();
+    }
+  }
+
+  async function triggerGenerate() {
+    if (!workId || !hasStoryboard || isBusy()) return;
+    const boundWorkId = workId;
+    stopGen();
+    genState = { workId: boundWorkId, message: '正在整合分镜与讨论脉络…', startedAt: Date.now(), cfg: currentCfgLabel() };
+    genTimer = setInterval(syncLiveBar, 1000);
+    genTimer?.unref?.();
+    drawUI();
+    try {
+      const res = await api('POST', `/api/works/${encodeURIComponent(boundWorkId)}/publication/generate`, { requirements: reqDraft });
+      if (workId !== boundWorkId) return;
+      pub = res;
+      serverReq = pub?.requirements || '';
+      stopGen();
+      cb.onNotify('发布文案候选已生成，请自由混搭选用。', 'good');
+      await cb.onRefreshWork();
+    } catch (err) {
+      if (workId === boundWorkId) { stopGen(); cb.onNotify(err.message, 'error'); }
+    } finally {
+      if (genState?.workId === boundWorkId) stopGen();
+      if (workId === boundWorkId) drawUI();
+    }
   }
 
   function buildCombined() {
@@ -30,9 +116,20 @@ export function createPublication(cb) {
     return [pick('titles', 'title_id'), pick('bodies', 'body_id'), pick('hashtags', 'hashtag_id')].filter(Boolean).join('\n\n');
   }
 
+  function findAnglePair(part, opt) {
+    const angle = String(opt?.angle || '').trim();
+    if (!angle || (part !== 'titles' && part !== 'bodies')) return null;
+    const otherPart = part === 'titles' ? 'bodies' : 'titles';
+    const matches = (pub?.[otherPart] || []).filter((o) => String(o?.angle || '').trim() === angle);
+    if (!matches.length) return null;
+    const paired = (opt.created_at && matches.find((o) => o.created_at === opt.created_at)) || matches[matches.length - 1];
+    return part === 'titles' ? { title_id: opt.id, body_id: paired.id } : { title_id: paired.id, body_id: opt.id };
+  }
+
   function renderSection(cfg) {
     const items = pub?.[cfg.part] || [];
     const selId = pub?.selected?.[cfg.selKey] || null;
+    const locked = isBusy();
     const angleInput = cfg.hasAngle ? el('input', {
       type: 'text', className: 'field', placeholder: '切入角度（可选）', value: manualDrafts.angle,
       'aria-label': '正文切入角度',
@@ -54,8 +151,8 @@ export function createPublication(cb) {
       el('div', { className: 'card-header' },
         el('h3', { text: `${cfg.label}候选（${items.length}）` }),
         selId ? el('button', {
-          type: 'button', className: 'sm quiet', text: '清空已选', disabled: busy,
-          onClick: () => run(() => api('PUT', `/api/works/${encodeURIComponent(workId)}/publication/selection`, {
+          type: 'button', className: 'sm quiet', text: '清空已选', disabled: locked,
+          onClick: () => run((wid) => api('PUT', `/api/works/${encodeURIComponent(wid)}/publication/selection`, {
             selection: { [cfg.selKey]: null }, requirements: reqDraft,
           })),
         }) : null,
@@ -67,6 +164,7 @@ export function createPublication(cb) {
     } else {
       items.forEach((opt, idx) => {
         const selected = opt.id === selId;
+        const pair = findAnglePair(cfg.part, opt);
         sec.append(el('div', { className: `pub-option${selected ? ' selected' : ''}` },
           el('div', { className: 'row-between' },
             el('div', { className: 'row-wrap' },
@@ -75,6 +173,13 @@ export function createPublication(cb) {
               selected ? el('span', { className: 'pill good', text: '已选用' }) : null,
             ),
             el('div', { className: 'row-wrap' },
+              pair ? el('button', {
+                type: 'button', className: 'sm', text: '选用同角度成套', disabled: locked,
+                title: `同时选用同为「${opt.angle}」的标题与正文，保留当前标签，之后仍可自由混搭`,
+                onClick: () => run((wid) => api('PUT', `/api/works/${encodeURIComponent(wid)}/publication/selection`, {
+                  selection: pair, requirements: reqDraft,
+                }), `已按「${opt.angle}」成套选用标题与正文，仍可随时单独替换。`),
+              }) : null,
               el('button', {
                 type: 'button', className: 'sm', text: '基于此条修改',
                 onClick: () => {
@@ -84,10 +189,10 @@ export function createPublication(cb) {
                 },
               }),
               el('button', {
-                type: 'button', className: `sm${selected ? '' : ' primary'}`, disabled: busy,
+                type: 'button', className: `sm${selected ? '' : ' primary'}`, disabled: locked,
                 text: selected ? '取消选用' : '选用',
                 'aria-label': `${selected ? '取消选用' : '选用'}${cfg.label}候选${idx + 1}`,
-                onClick: () => run(() => api('PUT', `/api/works/${encodeURIComponent(workId)}/publication/selection`, {
+                onClick: () => run((wid) => api('PUT', `/api/works/${encodeURIComponent(wid)}/publication/selection`, {
                   selection: { [cfg.selKey]: selected ? null : opt.id }, requirements: reqDraft,
                 })),
               }),
@@ -104,19 +209,18 @@ export function createPublication(cb) {
         angleInput,
         textInput,
         el('div', { className: 'row-end' }, el('button', {
-          type: 'button', className: 'sm', text: '保存为新候选', disabled: busy,
+          type: 'button', className: 'sm', text: savingPartByWork.get(workId) === cfg.part ? '保存中…' : '保存为新候选', disabled: locked,
           'aria-label': `保存${cfg.label}为新候选`,
           onClick: () => {
             const text = manualDrafts[cfg.part].trim();
             if (!text) return;
-            run(async () => {
-              const res = await api('POST', `/api/works/${encodeURIComponent(workId)}/publication/options`, {
+            return run(async (wid) => {
+              const res = await api('POST', `/api/works/${encodeURIComponent(wid)}/publication/options`, {
                 part: cfg.part, text, angle: cfg.hasAngle ? manualDrafts.angle.trim() : '', requirements: reqDraft,
               });
-              manualDrafts[cfg.part] = '';
-              if (cfg.hasAngle) manualDrafts.angle = '';
+              if (workId === wid) { manualDrafts[cfg.part] = ''; if (cfg.hasAngle) manualDrafts.angle = ''; }
               return res;
-            }, `已新增${cfg.label}候选。`);
+            }, `已新增${cfg.label}候选。`, cfg.part);
           },
         })),
       ),
@@ -141,14 +245,23 @@ export function createPublication(cb) {
     root.append(el('section', { className: 'card' },
       el('div', { className: 'card-header' },
         el('h3', { text: '发布文案生成与要求' }),
-        el('button', {
-          type: 'button', className: 'sm primary', text: '生成文案候选', disabled: busy || !hasStoryboard,
-          title: hasStoryboard ? '按当前分镜生成标题、正文和标签候选' : '请先生成或保存分镜',
-          onClick: () => run(() => api('POST', `/api/works/${encodeURIComponent(workId)}/publication/generate`, { requirements: reqDraft }), '发布文案候选已生成，请自由混搭选用。'),
-        }),
+        el('div', { className: 'row-wrap' },
+          el('button', {
+            type: 'button', className: 'sm', text: '去讨论区聊思路', disabled: !workId,
+            onClick: () => cb.onDiscussPublication?.(),
+          }),
+          el('button', {
+            type: 'button', className: 'sm primary', text: genState ? '生成中…' : '生成文案候选',
+            disabled: isBusy() || !hasStoryboard,
+            title: hasStoryboard ? '结合讨论记录与分镜生成标题、正文和标签候选' : '请先生成或保存分镜',
+            onClick: triggerGenerate,
+          }),
+        ),
       ),
+      renderGenLiveBar(),
       el('label', { text: '写作要求（可选）' }),
       reqBox,
+      el('p', { className: 'hint pub-req-hint', text: '生成时会自动带入左侧讨论记录、参考材料与分镜内容，优先保留你在讨论里聊出的真实看法。' }),
     ));
 
     const combined = buildCombined();
@@ -174,6 +287,7 @@ export function createPublication(cb) {
   function render(detail) {
     const nextId = detail?.work?.id || null;
     const switched = nextId !== workId;
+    if (switched) stopGen();
     workId = nextId;
     pub = detail?.publication || null;
     hasStoryboard = Boolean(detail?.storyboard);
@@ -188,5 +302,5 @@ export function createPublication(cb) {
     drawUI();
   }
 
-  return { render };
+  return { render, updateChatProgress, triggerGenerate };
 }

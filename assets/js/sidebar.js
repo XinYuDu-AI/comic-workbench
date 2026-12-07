@@ -197,9 +197,12 @@ export function createSidebar(cb) {
     catch (err) { $('trashError').textContent = err.message; }
   });
 
+  let uploadingProjRef = false;
   $('uploadProjectRefBtn').addEventListener('click', async () => {
     const file = $('projectRefFile').files?.[0];
-    if (!editingProjectId || !file) return;
+    if (uploadingProjRef || !editingProjectId || !file) return;
+    const btn = $('uploadProjectRefBtn');
+    uploadingProjRef = true; btn.disabled = true; btn.textContent = '上传中…';
     try {
       await api('POST', `/api/projects/${encodeURIComponent(editingProjectId)}/references`, {
         name: file.name.replace(/\.[^.]+$/, '') || '项目参考图',
@@ -210,6 +213,7 @@ export function createSidebar(cb) {
       await cb.onRefreshLibrary();
       refreshProjRefs(editingProjectId);
     } catch (err) { $('projectError').textContent = err.message; }
+    finally { uploadingProjRef = false; btn.disabled = false; btn.textContent = '上传参考图'; }
   });
 
   $('projectForm').addEventListener('submit', async (e) => {

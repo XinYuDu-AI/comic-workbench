@@ -146,6 +146,9 @@ class FixtureBackend(ExecutionBackend):
                 time.sleep(0.8)
             props = (request.output_schema or {}).get("properties") or {}
             if "summary" in props and "page" in props:
+                if "慢速单页改写测试" in request.prompt:
+                    on_event({"type": "progress", "phase": "thinking", "message": "正在重构本页镜头与对白…"})
+                    time.sleep(0.8)
                 rewritten = make_fixture_spec()["pages"][0]
                 rewritten["purpose"] = "改写后的本页叙事目标"
                 return ExecutionResult(
@@ -269,6 +272,9 @@ class FixtureBackend(ExecutionBackend):
             }
             return ExecutionResult(text=json.dumps(payload, ensure_ascii=False), capabilities={"text"})
         if op == "publication":
+            if "慢速文案进度测试" in request.prompt:
+                on_event({"type": "progress", "phase": "thinking", "message": "正在提炼作者观点与发布切入角度…"})
+                time.sleep(0.9)
             payload = {
                 "titles": [{"angle": f"角度 {i}", "text": f"合成标题 {i}"} for i in range(1, 4)],
                 "bodies": [
