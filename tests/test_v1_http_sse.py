@@ -161,7 +161,7 @@ class FakeHTTPBackend(ExecutionBackend):
             )
         if op == "publication":
             payload = {
-                "titles": [{"text": "标题方案一"}, {"text": "标题方案二"}],
+                "titles": [{"angle": "实操", "text": "标题方案一"}, {"angle": "反常识", "text": "标题方案二"}],
                 "bodies": [{"angle": "实操", "text": "正文方案一"}],
                 "hashtags": [{"text": "#知识漫画 #工程实践"}],
             }
@@ -696,6 +696,12 @@ class TestHTTPAuthSecurityAndStatic(unittest.TestCase):
             ("POST", f"/api/works/{wid}/pages/page-1/redraw", {"note": "ok", "refine_prompt": "yes"}),
             ("POST", f"/api/works/{wid}/pages/page-1/redraw", {"source_candidate_id": 123}),
             ("POST", f"/api/works/{wid}/pages/page-1/adopt", {"candidate_id": None}),
+            ("POST", f"/api/works/{wid}/pages/adopt-all", {}),
+            ("POST", f"/api/works/{wid}/pages/adopt-all", {"items": None}),
+            ("POST", f"/api/works/{wid}/pages/adopt-all", {"items": "bad"}),
+            ("POST", f"/api/works/{wid}/pages/adopt-all", {"items": []}),
+            ("POST", f"/api/works/{wid}/pages/adopt-all", {"items": ["not-obj"]}),
+            ("POST", f"/api/works/{wid}/pages/adopt-all", {"items": [{"page_key": "page-1", "candidate_id": ""}]}),
             ("POST", f"/api/works/{wid}/candidates/c1/check", {"deep_review": "yes"}),
             ("POST", f"/api/works/{wid}/candidates/c1/check", {"request_id": 123}),
             ("POST", f"/api/works/{wid}/publication/generate", {"requirements": 123}),
@@ -1224,6 +1230,83 @@ class TestFullRESTFlowAndSSE(unittest.TestCase):
             sse_sock.close()
         self.h.thread.join(timeout=3.0)
         self.assertFalse(self.h.thread.is_alive())
+
+    def test_adopt_all_http_route_atomic_and_errors(self) -> None:
+        st, work = self.h.json_req("POST", "/api/works", {"title": "HTTP 批量采用"})
+        self.assertEqual(st, 200)
+        wid = work["id"]
+        two_page_spec = sample_storyboard("批量采用测试")
+        two_page_spec["pages"].append({
+            "page_key": "page-2",
+            "role": "main",
+            "subtitle": "",
+            "page_label": "",
+            "purpose": "第二页",
+            "panels": [{
+                "scene": "第二页场景",
+                "shot_focus": "近景",
+                "dialogue": [{"speaker": "小蓝", "text": "连接成功！"}],
+                "interface_label": "状态栏",
+                "screen_text": "200 OK",
+                "diagram": {},
+            }],
+        })
+        st, _ = self.h.json_req("PUT", f"/api/works/{wid}/storyboard", {"spec": two_page_spec})
+        self.assertEqual(st, 200)
+
+        # Draw initial v1 and redraw v2 for both pages
+        st, _ = self.h.json_req("POST", f"/api/works/{wid}/draw", {"request_id": "adopt-all-draw"})
+        self.assertEqual(st, 200)
+        self.assertTrue(self.h.app.pipeline.wait_active(timeout=5.0))
+        st, d1 = self.h.json_req("GET", f"/api/works/{wid}")
+        old_p1 = d1["pages"][0]["adopted_candidate_id"]
+        old_p2 = d1["pages"][1]["adopted_candidate_id"]
+
+        for pk in ("page-1", "page-2"):
+            st, _ = self.h.json_req("POST", f"/api/works/{wid}/pages/{pk}/redraw", {"request_id": f"rd-{pk}"})
+            self.assertEqual(st, 200)
+        self.assertTrue(self.h.app.pipeline.wait_active(timeout=5.0))
+        st, d2 = self.h.json_req("GET", f"/api/works/{wid}")
+        new_p1 = d2["pages"][0]["candidates"][0]["id"]
+        new_p2 = d2["pages"][1]["candidates"][0]["id"]
+        self.assertNotEqual(new_p1, old_p1)
+        self.assertNotEqual(new_p2, old_p2)
+
+        # 422 on missing/non-list/duplicate page_key
+        for bad_payload in (
+            {},
+            {"items": "not-list"},
+            {"items": []},
+            {"items": [{"page_key": "page-1", "candidate_id": new_p1}, {"page_key": "page-1", "candidate_id": old_p1}]},
+        ):
+            st, body = self.h.json_req("POST", f"/api/works/{wid}/pages/adopt-all", bad_payload)
+            self.assertEqual(st, 422, bad_payload)
+            self.assertIn("error", body)
+
+        # 404 on missing candidate (atomic: page-1 stays old_p1) & missing work
+        st, _ = self.h.json_req("POST", f"/api/works/{wid}/pages/adopt-all", {
+            "items": [{"page_key": "page-1", "candidate_id": new_p1}, {"page_key": "page-2", "candidate_id": "missing-cid"}],
+        })
+        self.assertEqual(st, 404)
+        st, _ = self.h.json_req("POST", "/api/works/no-such-work/pages/adopt-all", {
+            "items": [{"page_key": "page-1", "candidate_id": new_p1}],
+        })
+        self.assertEqual(st, 404)
+        st, d_check = self.h.json_req("GET", f"/api/works/{wid}")
+        self.assertEqual(d_check["pages"][0]["adopted_candidate_id"], old_p1)
+        self.assertEqual(d_check["pages"][1]["adopted_candidate_id"], old_p2)
+
+        # 200 atomic batch adopt
+        st, res = self.h.json_req("POST", f"/api/works/{wid}/pages/adopt-all", {
+            "items": [{"page_key": "page-1", "candidate_id": new_p1}, {"page_key": "page-2", "candidate_id": new_p2}],
+        })
+        self.assertEqual(st, 200)
+        self.assertEqual(res["work_id"], wid)
+        self.assertEqual(res["count"], 2)
+        self.assertEqual([x["adopted_candidate_id"] for x in res["adopted"]], [new_p1, new_p2])
+        st, d_after = self.h.json_req("GET", f"/api/works/{wid}")
+        self.assertEqual(d_after["pages"][0]["adopted_candidate_id"], new_p1)
+        self.assertEqual(d_after["pages"][1]["adopted_candidate_id"], new_p2)
 
 
 class TestEntrypointRuntimeAndArchitecture(unittest.TestCase):

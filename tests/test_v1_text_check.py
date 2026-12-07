@@ -1128,7 +1128,7 @@ class PromptsAndSchemaTests(unittest.TestCase):
         rewrite_obj = {'page': spec['pages'][0], 'summary': '重写了第1页对白节奏。'}
         validate_json_output(json.dumps(rewrite_obj, ensure_ascii=False), prompts.PAGE_REWRITE_SCHEMA)
         pub_obj = {
-            'titles': [{'text': '标题1'}],
+            'titles': [{'angle': '机制拆解', 'text': '标题1'}],
             'bodies': [{'angle': '机制拆解', 'text': '正文1'}],
             'hashtags': [{'text': '#知识漫画 #缓存'}],
         }
@@ -1136,6 +1136,11 @@ class PromptsAndSchemaTests(unittest.TestCase):
         validate_json_output(json.dumps(_review_payload(), ensure_ascii=False), text_check.REVIEW_SCHEMA)
         with self.assertRaises(ExecutionError):
             validate_json_output(json.dumps({**pub_obj, 'extra': 1}, ensure_ascii=False), prompts.PUBLICATION_SCHEMA)
+        with self.assertRaises(ExecutionError):
+            validate_json_output(
+                json.dumps({**pub_obj, 'titles': [{'text': '缺少angle的标题'}]}, ensure_ascii=False),
+                prompts.PUBLICATION_SCHEMA,
+            )
 
     def test_prompt_builders_and_stream_title_extraction(self):
         spec = _sample_storyboard()

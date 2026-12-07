@@ -147,11 +147,12 @@ class ChatService:
 
     def _load_context(self, work_id: str) -> dict[str, Any]:
         work = self._require_work(work_id)
-        ps = None
+        ps, project_description = None, ""
         if work["project_id"] and (
-            proj := self.db.query_one("SELECT settings_json FROM projects WHERE id = ? AND deleted_at IS NULL", (work["project_id"],))
+            proj := self.db.query_one("SELECT description, settings_json FROM projects WHERE id = ? AND deleted_at IS NULL", (work["project_id"],))
         ):
             ps = _parse_ps(proj["settings_json"])
+            project_description = proj["description"] or ""
         messages = self.db.query_all(
             "SELECT id, work_id, role, content, created_at, meta_json FROM messages WHERE work_id = ? ORDER BY id ASC",
             (work_id,),
@@ -161,7 +162,7 @@ class ChatService:
             if int(work["active_storyboard_rev"]) > 0 else None
         )
         return {
-            "work": work, "project_settings": ps, "messages": messages,
+            "work": work, "project_settings": ps, "project_description": project_description, "messages": messages,
             "storyboard": json.loads(sb_row["spec_json"]) if sb_row else None,
             "storyboard_row": sb_row, "settings": self.db.get_settings(),
         }
@@ -460,14 +461,22 @@ class ChatService:
         cur_pub = _parse_pub(self.db.query_one("SELECT * FROM publications WHERE work_id = ?", (work_id,)))
         req_text = cur_pub["requirements"] if req_opt is None else req_opt
         counts = (ctx["project_settings"] or DEFAULT_PROJECT_SETTINGS)["publication_counts"]
-        parsed = self._run_json(work_id, ctx, "publication", prompts.publication_prompt(ctx["storyboard"], requirements=req_text, counts=counts), prompts.PUBLICATION_SCHEMA, task_id)
+        tid = task_id or new_id()
+        on_progress = self._progress_emitter(work_id, tid, "publication")
+        prompt = prompts.publication_prompt(
+            ctx["storyboard"], requirements=req_text, counts=counts,
+            materials=ctx["work"]["materials"], history=ctx["messages"],
+            project_description=ctx.get("project_description", ""), existing_publication=cur_pub,
+        )
+        parsed = self._run_json(work_id, ctx, "publication", prompt, prompts.PUBLICATION_SCHEMA, tid, on_event=on_progress)
+        on_progress({"type": "progress", "phase": "saving", "message": "正在保存发布文案候选…"})
         ts = now_iso()
         with self.db.transaction():
             pub = _parse_pub(self.db.query_one("SELECT * FROM publications WHERE work_id = ?", (work_id,)))
             digest = self.publication_content_digest(work_id)
             pub["requirements"], pub["content_sha256"] = req_text, digest
-            pub["titles"].extend({"id": new_id(), "text": i["text"].strip(), "content_sha256": digest, "created_at": ts} for i in parsed["titles"])
-            pub["bodies"].extend({"id": new_id(), "angle": i["angle"].strip(), "text": i["text"].strip(), "content_sha256": digest, "created_at": ts} for i in parsed["bodies"])
+            pub["titles"].extend({"id": new_id(), "angle": str(i.get("angle") or "").strip(), "text": i["text"].strip(), "content_sha256": digest, "created_at": ts} for i in parsed["titles"])
+            pub["bodies"].extend({"id": new_id(), "angle": str(i.get("angle") or "").strip(), "text": i["text"].strip(), "content_sha256": digest, "created_at": ts} for i in parsed["bodies"])
             pub["hashtags"].extend({"id": new_id(), "text": i["text"].strip(), "content_sha256": digest, "created_at": ts} for i in parsed["hashtags"])
             self._upsert_pub(work_id, pub, ts)
         self._emit("publication.updated", {"work_id": work_id})

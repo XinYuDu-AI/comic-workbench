@@ -232,7 +232,7 @@ class TestV1PipelineAndApp(unittest.TestCase):
                 return ExecutionResult(text=_blind_blocks_from_spec(spec_v2, pk))
             if req.operation == "publication":
                 return ExecutionResult(text=json.dumps({
-                    "titles": [{"text": "3 分钟看懂 TCP 三次握手"}, {"text": "为什么不是两次握手？"}],
+                    "titles": [{"angle": "场景切入", "text": "3 分钟看懂 TCP 三次握手"}, {"angle": "反常识追问", "text": "为什么不是两次握手？"}],
                     "bodies": [{"angle": "场景切入", "text": "用生活对话讲透网络握手。"}],
                     "hashtags": [{"text": "#计算机网络 #知识漫画"}],
                 }, ensure_ascii=False))
@@ -1931,12 +1931,140 @@ class TestV1PipelineAndApp(unittest.TestCase):
             p2_release.set()
             app.close()
 
+    def test_adopt_candidates_atomic_batch_and_fail_closed(self) -> None:
+        spec = _sample_spec("批量采用测试")
+        n_img = {"n": 0}
+        h_lock = threading.Lock()
+
+        def handler(req: ExecutionRequest, _on_event: Callable[[dict[str, Any]], None]) -> ExecutionResult:
+            pk = req.work_dir.name
+            if req.operation == "image":
+                with h_lock:
+                    n_img["n"] += 1
+                    n = n_img["n"]
+                out = req.work_dir / f"{pk}_{n}.png"
+                out.write_bytes(_png_bytes((n * 35 % 255, 90, 170)))
+                return ExecutionResult(text="ok", artifacts=[out], capabilities={"image"}, image_attempts=1)
+            if req.operation == "text_read":
+                return ExecutionResult(text=_blind_blocks_from_spec(spec, pk))
+            raise AssertionError(req.operation)
+
+        events: list[tuple[str, dict[str, Any]]] = []
+        app = WorkbenchApp(self.root / "data_adopt_all", backend=ScriptedBackend(handler), emit=lambda e, p: events.append((e, p)))
+        try:
+            work = app.library.create_work("批量采用原子性")
+            wid = work["id"]
+            app.chat.save_storyboard(wid, spec)
+            # Initial draw creates & auto-adopts v1 for p1 and p2
+            app.pipeline.start_draw(wid, sync=True)
+            d1 = app.get_work_detail(wid)
+            old_p1 = d1["pages"][0]["adopted_candidate_id"]
+            old_p2 = d1["pages"][1]["adopted_candidate_id"]
+            self.assertIsNotNone(old_p1)
+            self.assertIsNotNone(old_p2)
+
+            # Redraw both pages -> new candidates v2 are NOT auto-adopted
+            app.pipeline.redraw_page(wid, "p1", sync=True)
+            app.pipeline.redraw_page(wid, "p2", sync=True)
+            d2 = app.get_work_detail(wid)
+            new_p1 = d2["pages"][0]["candidates"][0]["id"]
+            new_p2 = d2["pages"][1]["candidates"][0]["id"]
+            self.assertNotEqual(new_p1, old_p1)
+            self.assertNotEqual(new_p2, old_p2)
+            self.assertEqual(d2["pages"][0]["adopted_candidate_id"], old_p1)
+            self.assertEqual(d2["pages"][1]["adopted_candidate_id"], old_p2)
+
+            # Validation failures fail closed with ZERO partial updates
+            for bad_items in (
+                [],
+                "not-a-list",
+                [{"page_key": "p1", "candidate_id": new_p1}] * 21,
+                ["bad-item"],
+                [{"page_key": "", "candidate_id": new_p1}],
+                [{"page_key": "p1", "candidate_id": "  "}],
+                [{"page_key": "p1", "candidate_id": new_p1}, {"page_key": "p1", "candidate_id": old_p1}],
+            ):
+                with self.assertRaises(ValueError):
+                    app.pipeline.adopt_candidates(wid, bad_items)  # type: ignore[arg-type]
+
+            with self.assertRaises(NotFoundError):
+                app.pipeline.adopt_candidates("missing-work", [{"page_key": "p1", "candidate_id": new_p1}])
+            # First item valid, second item missing / mismatched page_key -> atomic fail-closed
+            with self.assertRaises(NotFoundError):
+                app.pipeline.adopt_candidates(wid, [
+                    {"page_key": "p1", "candidate_id": new_p1},
+                    {"page_key": "p2", "candidate_id": "no-such-cand"},
+                ])
+            with self.assertRaises(NotFoundError):
+                app.pipeline.adopt_candidates(wid, [
+                    {"page_key": "p1", "candidate_id": new_p1},
+                    {"page_key": "p2", "candidate_id": new_p1},
+                ])
+            # Tampered second candidate image -> ValueError, first page remains old_p1
+            p2_path = app.db.safe_path(d2["pages"][1]["candidates"][0]["image_path"])
+            orig_p2_bytes = p2_path.read_bytes()
+            p2_path.write_bytes(b"corrupted-p2")
+            try:
+                with self.assertRaisesRegex(ValueError, "校验失败"):
+                    app.pipeline.adopt_candidates(wid, [
+                        {"page_key": "p1", "candidate_id": new_p1},
+                        {"page_key": "p2", "candidate_id": new_p2},
+                    ])
+            finally:
+                p2_path.write_bytes(orig_p2_bytes)
+
+            # Missing page row for second item -> NotFoundError, first page remains old_p1
+            p2_row = app.db.query_one("SELECT * FROM pages WHERE work_id=? AND page_key='p2'", (wid,))
+            assert p2_row is not None
+            with app.db.transaction():
+                app.db.execute("DELETE FROM pages WHERE work_id=? AND page_key='p2'", (wid,))
+            try:
+                with self.assertRaises(NotFoundError):
+                    app.pipeline.adopt_candidates(wid, [
+                        {"page_key": "p1", "candidate_id": new_p1},
+                        {"page_key": "p2", "candidate_id": new_p2},
+                    ])
+            finally:
+                with app.db.transaction():
+                    app.db.execute(
+                        "INSERT INTO pages(id, work_id, page_key, role, sort_order, adopted_candidate_id, adopted_at) VALUES(?,?,?,?,?,?,?)",
+                        (p2_row["id"], wid, "p2", p2_row["role"], p2_row["sort_order"], p2_row["adopted_candidate_id"], p2_row["adopted_at"]),
+                    )
+
+            d_unchanged = app.get_work_detail(wid)
+            self.assertEqual(d_unchanged["pages"][0]["adopted_candidate_id"], old_p1)
+            self.assertEqual(d_unchanged["pages"][1]["adopted_candidate_id"], old_p2)
+
+            # Valid atomic batch adopt updates both pages and emits one page.adopted event
+            events.clear()
+            res = app.pipeline.adopt_candidates(wid, [
+                {"page_key": "p1", "candidate_id": new_p1},
+                {"page_key": "p2", "candidate_id": new_p2},
+            ])
+            self.assertEqual(res["work_id"], wid)
+            self.assertEqual(res["count"], 2)
+            self.assertEqual(len(res["adopted"]), 2)
+            self.assertEqual(res["adopted"][0]["page_key"], "p1")
+            self.assertEqual(res["adopted"][0]["adopted_candidate_id"], new_p1)
+            self.assertEqual(res["adopted"][1]["page_key"], "p2")
+            self.assertEqual(res["adopted"][1]["adopted_candidate_id"], new_p2)
+            self.assertEqual(res["adopted"][0]["adopted_at"], res["adopted"][1]["adopted_at"])
+            adopted_evs = [pl for ev, pl in events if ev == "page.adopted"]
+            self.assertEqual(len(adopted_evs), 1)
+            self.assertEqual(adopted_evs[0], res)
+
+            d_after = app.get_work_detail(wid)
+            self.assertEqual(d_after["pages"][0]["adopted_candidate_id"], new_p1)
+            self.assertEqual(d_after["pages"][1]["adopted_candidate_id"], new_p2)
+        finally:
+            app.close()
+
     def test_ast_import_dag_and_line_limits(self) -> None:
         pipe_path = PKG_ROOT / "comic_workbench" / "pipeline.py"
         app_path = PKG_ROOT / "comic_workbench" / "app.py"
         pipe_lines = len(pipe_path.read_text(encoding="utf-8").splitlines())
         app_lines = len(app_path.read_text(encoding="utf-8").splitlines())
-        self.assertLessEqual(pipe_lines, 695, f"pipeline.py exceeds 695 lines: {pipe_lines}")
+        self.assertLessEqual(pipe_lines, 720, f"pipeline.py exceeds 720 lines: {pipe_lines}")
         self.assertLessEqual(app_lines, 220, f"app.py exceeds 220 lines: {app_lines}")
 
         def collect_imports(path: Path) -> tuple[set[str], set[str]]:

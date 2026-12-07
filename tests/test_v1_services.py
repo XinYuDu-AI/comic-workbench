@@ -869,7 +869,7 @@ class TestChatAndExportServices(BaseServiceTest):
 
         def handle(req: ExecutionRequest, _ev: Callable[[dict], None]) -> ExecutionResult:
             return ExecutionResult(text=json.dumps({
-                "titles": [{"text": "标题 A"}, {"text": "标题 B"}],
+                "titles": [{"angle": "角度 1", "text": "标题 A"}, {"angle": "角度 2", "text": "标题 B"}],
                 "bodies": [{"angle": f"角度 {i}", "text": f"正文 {i}"} for i in range(1, 5)],
                 "hashtags": [{"text": "#TCP #网络"}, {"text": "#程序员 #漫画"}],
             }, ensure_ascii=False))
@@ -1031,7 +1031,7 @@ class TestChatAndExportServices(BaseServiceTest):
                 return ExecutionResult(text=json.dumps(_sample_spec(), ensure_ascii=False))
             if req.operation == "publication":
                 return ExecutionResult(text=json.dumps({
-                    "titles": [{"text": "标题 1"}],
+                    "titles": [{"angle": "直击", "text": "标题 1"}],
                     "bodies": [{"angle": "直击", "text": "正文 1"}],
                     "hashtags": [{"text": "#知识漫画"}],
                 }, ensure_ascii=False))
@@ -1063,6 +1063,7 @@ class TestChatAndExportServices(BaseServiceTest):
         work = self.library.create_work("实时进度作品")
         wid = work["id"]
         fail_next_storyboard = False
+        fail_next_publication = False
 
         def handle(req: ExecutionRequest, on_event: Callable[[dict], None]) -> ExecutionResult:
             on_event({"type": "activity"})  # non-progress noise must be ignored
@@ -1083,9 +1084,15 @@ class TestChatAndExportServices(BaseServiceTest):
                     return ExecutionResult(text=json.dumps({**_sample_spec(), "title_display": "invalid_mode"}, ensure_ascii=False))
                 return ExecutionResult(text=json.dumps(_sample_spec(), ensure_ascii=False))
             if req.operation == "publication":
-                on_event({"type": "progress", "phase": "search", "message": "发布文案不应推送 chat.progress"})
+                on_event({"type": "progress", "phase": "thinking", "message": "正在提炼核心观点与发布角度…", "detail": "publication"})
+                if fail_next_publication:
+                    return ExecutionResult(text=json.dumps({
+                        "titles": [{"text": "缺少 angle 字段"}],
+                        "bodies": [{"angle": "拆解", "text": "正文 1"}],
+                        "hashtags": [{"text": "#知识漫画"}],
+                    }, ensure_ascii=False))
                 return ExecutionResult(text=json.dumps({
-                    "titles": [{"text": "标题 1"}],
+                    "titles": [{"angle": "拆解", "text": "标题 1"}],
                     "bodies": [{"angle": "拆解", "text": "正文 1"}],
                     "hashtags": [{"text": "#知识漫画"}],
                 }, ensure_ascii=False))
@@ -1169,10 +1176,145 @@ class TestChatAndExportServices(BaseServiceTest):
             },
         ])
 
-        # 4. generate_publication still uses _noop (emits no chat.progress)
+        # 4. generate_publication emits backend progress + phase="saving" BEFORE publication.updated
         self.events.clear()
-        chat.generate_publication(wid, requirements="简短有力")
-        self.assertEqual([ev for ev, _ in self.events], ["publication.updated"])
+        chat.generate_publication(wid, requirements="简短有力", task_id="task-pub-1")
+        self.assertEqual([ev for ev, _ in self.events], ["chat.progress", "chat.progress", "publication.updated"])
+        pub_prog = [pl for ev, pl in self.events if ev == "chat.progress"]
+        self.assertEqual(pub_prog, [
+            {
+                "work_id": wid, "task_id": "task-pub-1", "kind": "publication", "page_key": "",
+                "phase": "thinking", "message": "正在提炼核心观点与发布角度…", "detail": "publication",
+            },
+            {
+                "work_id": wid, "task_id": "task-pub-1", "kind": "publication", "page_key": "",
+                "phase": "saving", "message": "正在保存发布文案候选…", "detail": "",
+            },
+        ])
+
+        # JSON validation failure in generate_publication must NOT emit phase="saving" or publication.updated
+        fail_next_publication = True
+        self.events.clear()
+        with self.assertRaises(ExecutionError):
+            chat.generate_publication(wid, requirements="触发校验失败")
+        fail_pub_tid = backend.requests[-1].task_id
+        self.assertEqual([ev for ev, _ in self.events], ["chat.progress"])
+        self.assertEqual(self.events[0][1]["task_id"], fail_pub_tid)
+        self.assertEqual(self.events[0][1]["kind"], "publication")
+        self.assertEqual(self.events[0][1]["phase"], "thinking")
+        fail_next_publication = False
+
+    def test_publication_context_history_filtering_anti_ai_and_title_angle(self) -> None:
+        proj = self.library.create_project("协议深潜系列", "给一线开发者看的底层原理连载")
+        work = self.library.create_work("三次握手真意", proj["id"])
+        self.library.update_work(work["id"], materials="RFC 9293 摘录：延迟到达的旧 SYN 会制造半开连接。")
+        spec = _sample_spec()
+
+        # Verify discussion_prompt adds natural publication discussion hint only when storyboard exists & no attached image
+        no_sb_prompt = prompts.discussion_prompt("资料", [], "先聊聊选题")
+        self.assertNotIn("发布观点碰撞", no_sb_prompt)
+        with_sb_prompt = prompts.discussion_prompt("资料", [], "这篇我想聊点真实感受", storyboard=spec)
+        self.assertIn("发布观点碰撞", with_sb_prompt)
+        self.assertIn("整理为发布文案", with_sb_prompt)
+        att_prompt = prompts.discussion_prompt(
+            "资料", [], "看看第1页", storyboard=spec, attached_page={"page_key": "p1", "display_mark": "1/2"},
+        )
+        self.assertNotIn("发布观点碰撞", att_prompt)
+
+        replies = iter([
+            "同意，核心不在背流程，而在为什么不能两次。",
+            "第1页笔记本画面像双屏，建议改为单面屏。\n"
+            + '[[ACTION: {"recommended_mode":"clean_redraw","positive_instruction":"单面屏朝内","storyboard_rewrite_instruction":""}]]',
+            "说得太对了，真正让人卡壳的是旧包幽灵重现。",
+            json.dumps({
+                "titles": [
+                    {"angle": " 反常识追问 ", "text": " 为什么 TCP 非要多一次握手？ "},
+                    {"angle": "踩坑复盘", "text": "旧 SYN 幽灵包如何拖垮服务"},
+                ],
+                "bodies": [
+                    {"angle": "反常识追问", "text": "当年面试背三次握手时我也觉得多余。\n直到线上遇到延迟重传包。"},
+                    {"angle": "踩坑复盘", "text": "很多连接泄露不是代码写漏了，而是协议边界没对齐。"},
+                ],
+                "hashtags": [{"text": "#计算机网络 #TCP"}],
+            }, ensure_ascii=False),
+            json.dumps({
+                "titles": [{"angle": "现实对照", "text": "像电话确认听清一样建立连接"}],
+                "bodies": [{"angle": "现实对照", "text": "双向信道确认从不是多此一举。"}],
+                "hashtags": [{"text": "#知识漫画 #网络协议"}],
+            }, ensure_ascii=False),
+        ])
+        backend = FakeBackend(lambda _req, _ev: ExecutionResult(text=next(replies)))
+        chat = ChatService(self.db, backend, emit=self.emit)
+        chat.save_storyboard(work["id"], spec)
+        c_p1 = _insert_candidate(self.db, work["id"], "p1", _make_img(color=(15, 25, 35)), page_manuscript_sha256(spec, "p1"))
+
+        # General brainstorming -> page-scoped visual diagnosis -> legacy empty-meta assistant reply -> publish angle chat
+        chat.send_message(work["id"], "我想把重点放在为什么不能两次握手。")
+        chat.send_message(work["id"], "P1视觉诊断：第1格笔记本画成双屏了。", candidate_id=c_p1, page_key="p1")
+        ts = now_iso()
+        with self.db.transaction():
+            self.db.execute(
+                "INSERT INTO messages(work_id, role, content, created_at, meta_json) VALUES(?, 'user', ?, ?, ?)",
+                (work["id"], "P1旧库截图问错字。", ts, json.dumps({"attachment": {"page_key": "p1", "display_mark": "1/2"}}, ensure_ascii=False)),
+            )
+            self.db.execute(
+                "INSERT INTO messages(work_id, role, content, created_at, meta_json) VALUES(?, 'assistant', ?, ?, ?)",
+                (work["id"], "P1旧库无meta视觉修字回复。", ts, ""),
+            )
+        chat.send_message(work["id"], "发布时我想强调：三次握手本质是防历史旧包幽灵。")
+
+        pub1 = chat.generate_publication(work["id"], requirements="克制直接，面向工程师")
+        p1_prompt = backend.requests[-1].prompt
+        self.assertIn("【所属系列说明】\n给一线开发者看的底层原理连载", p1_prompt)
+        self.assertIn("【参考资料】\nRFC 9293 摘录：延迟到达的旧 SYN 会制造半开连接。", p1_prompt)
+        self.assertIn("【作者构思与发布讨论记录】", p1_prompt)
+        self.assertIn("我想把重点放在为什么不能两次握手。", p1_prompt)
+        self.assertIn("发布时我想强调：三次握手本质是防历史旧包幽灵。", p1_prompt)
+        # Page-scoped visual diagnostic turns (both current & legacy empty-meta assistant) MUST be excluded
+        for excluded in ("P1视觉诊断", "第1页笔记本画面像双屏", "P1旧库截图问错字", "P1旧库无meta视觉修字回复"):
+            self.assertNotIn(excluded, p1_prompt)
+        # Anti-AI tone rules & paired angle instructions present; no existing candidates section on first run
+        self.assertIn("同源成套构思与自由混搭", p1_prompt)
+        self.assertIn("你是否也曾遇到", p1_prompt)
+        self.assertIn("今天用一幅漫画带你秒懂", p1_prompt)
+        self.assertIn("不要按分格逐格复述", p1_prompt)
+        self.assertNotIn("【已有候选摘要", p1_prompt)
+        # Persisted titles carry trimmed angle
+        self.assertEqual(pub1["titles"][0]["angle"], "反常识追问")
+        self.assertEqual(pub1["titles"][0]["text"], "为什么 TCP 非要多一次握手？")
+        self.assertEqual(pub1["titles"][1]["angle"], "踩坑复盘")
+
+        # Second generation injects existing candidate summary to avoid repetition
+        pub2 = chat.generate_publication(work["id"])
+        p2_prompt = backend.requests[-1].prompt
+        self.assertIn("【已有候选摘要（请提供新视角或更锋利的表达，避免重复车轱辘话）】", p2_prompt)
+        self.assertIn("[反常识追问] 为什么 TCP 非要多一次握手？", p2_prompt)
+        self.assertIn("[反常识追问] 当年面试背三次握手时我也觉得多余。", p2_prompt)
+        self.assertEqual(pub2["titles"][-1]["angle"], "现实对照")
+
+        # Boundary checks: long materials (>12000), long history (>16000 keeps tail), >12 existing items keeps latest 12
+        long_mat = "头" * 12000 + "TAIL_MAT_MARKER"
+        long_hist = [
+            {"role": "user", "content": "OLD_HIST_MARKER " + ("旧" * 16500)},
+            {"role": "user", "content": "LATEST_PUBLISH_IDEA"},
+        ]
+        many_existing = {
+            "titles": [{"angle": f"A{i}", "text": f"TITLE_{i}"} for i in range(15)],
+            "bodies": [{"angle": f"B{i}", "text": f"BODY_{i}\n第二行"} for i in range(15)],
+        }
+        trunc_prompt = prompts.publication_prompt(
+            spec, materials=long_mat, history=long_hist, existing_publication=many_existing,
+        )
+        self.assertNotIn("TAIL_MAT_MARKER", trunc_prompt)
+        self.assertIn("保留前 12000 字", trunc_prompt)
+        self.assertNotIn("OLD_HIST_MARKER", trunc_prompt)
+        self.assertIn("LATEST_PUBLISH_IDEA", trunc_prompt)
+        self.assertNotIn("TITLE_0", trunc_prompt)
+        self.assertNotIn("TITLE_2", trunc_prompt)
+        self.assertIn("TITLE_3", trunc_prompt)
+        self.assertIn("TITLE_14", trunc_prompt)
+        self.assertNotIn("BODY_2", trunc_prompt)
+        self.assertIn("BODY_14", trunc_prompt)
 
 
 class TestImportDAG(unittest.TestCase):

@@ -282,6 +282,8 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                 return (lambda p: app.pipeline.redraw_page(wid, pk, request_id=_opt_str(p, "request_id", ""), note=_opt_str(p, "note", ""), refine_prompt=_opt_bool(p, "refine_prompt", False), source_candidate_id=_opt_str(p, "source_candidate_id", ""))), MAX_BODY, True
             case ["api", "works", wid, "pages", pk, "adopt"]:
                 return (lambda p: app.pipeline.adopt_candidate(wid, pk, _req_str(p, "candidate_id"))), MAX_BODY, False
+            case ["api", "works", wid, "pages", "adopt-all"]:
+                return (lambda p: app.pipeline.adopt_candidates(wid, p["items"] if isinstance(p.get("items"), list) else _bad("参数 items 必须是数组。"))), MAX_BODY, False
             case ["api", "works", wid, "candidates", cid, "check"]:
                 return (lambda p: app.pipeline.check_candidate(wid, cid, deep_review=_opt_bool(p, "deep_review", False), request_id=_opt_str(p, "request_id", ""))), MAX_BODY, True
             case ["api", "works", wid, "publication", "generate"]:

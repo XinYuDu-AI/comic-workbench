@@ -658,6 +658,32 @@ class ProductionPipeline:
         self._emit("page.adopted", {"work_id": work_id, "page_key": page_key, "candidate_id": candidate_id})
         return {"work_id": work_id, "page_key": page_key, "adopted_candidate_id": candidate_id, "adopted_at": ts, "candidate": cand}
 
+    def adopt_candidates(self, work_id: str, items: list[dict[str, Any]]) -> dict[str, Any]:
+        self._require_work(work_id)
+        if not isinstance(items, list) or not items or len(items) > 20:
+            _bad("待采用列表必须包含 1 到 20 项。")
+        pairs, seen = [], set()
+        for item in items:
+            pk, cid = (item.get("page_key"), item.get("candidate_id")) if isinstance(item, dict) else (None, None)
+            if not isinstance(pk, str) or not (pk := pk.strip()) or not isinstance(cid, str) or not (cid := cid.strip()):
+                _bad("待采用项必须是对象，并包含有效的 page_key 与 candidate_id。")
+            if pk in seen:
+                _bad(f"页面「{pk}」在待采用列表中重复。")
+            seen.add(pk)
+            pairs.append((pk, cid))
+        for pk, cid in pairs:
+            self._require_cand(work_id, cid, pk)
+            if self.db.query_one("SELECT id FROM pages WHERE work_id=? AND page_key=?", (work_id, pk)) is None:
+                raise dbm.NotFoundError(f"找不到页面：{pk}")
+        ts = dbm.now_iso()
+        with self.db.transaction():
+            for pk, cid in pairs:
+                self.db.execute("UPDATE pages SET adopted_candidate_id=?, adopted_at=? WHERE work_id=? AND page_key=?", (cid, ts, work_id, pk))
+            self.db.execute("UPDATE works SET updated_at=? WHERE id=?", (ts, work_id))
+        adopted = [{"page_key": pk, "adopted_candidate_id": cid, "adopted_at": ts} for pk, cid in pairs]
+        self._emit("page.adopted", {"work_id": work_id, "adopted": adopted, "count": len(adopted)})
+        return {"work_id": work_id, "adopted": adopted, "count": len(adopted)}
+
     def read_candidate_image(self, work_id: str, candidate_id: str) -> tuple[bytes, str, str]:
         self._require_work(work_id)
         cand, path = self._require_cand(work_id, candidate_id)

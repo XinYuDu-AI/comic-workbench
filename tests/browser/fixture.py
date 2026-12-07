@@ -270,7 +270,7 @@ class FixtureBackend(ExecutionBackend):
             return ExecutionResult(text=json.dumps(payload, ensure_ascii=False), capabilities={"text"})
         if op == "publication":
             payload = {
-                "titles": [{"text": f"合成标题 {i}"} for i in range(1, 4)],
+                "titles": [{"angle": f"角度 {i}", "text": f"合成标题 {i}"} for i in range(1, 4)],
                 "bodies": [
                     {
                         "angle": f"角度 {i}",

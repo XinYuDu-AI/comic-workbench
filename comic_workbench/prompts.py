@@ -96,7 +96,7 @@ STORYBOARD_SCHEMA: dict[str, Any] = _obj({
 })
 PAGE_REWRITE_SCHEMA: dict[str, Any] = _obj({'page': _PAGE_SCHEMA, 'summary': _s(1000, True)})
 PUBLICATION_SCHEMA: dict[str, Any] = _obj({
-    'titles': _arr(_obj({'text': _NONEMPTY}), lo=1, hi=10),
+    'titles': _arr(_obj({'angle': _STR, 'text': _NONEMPTY}), lo=1, hi=10),
     'bodies': _arr(_obj({'angle': _STR, 'text': _NONEMPTY}), lo=1, hi=10),
     'hashtags': _arr(_obj({'text': _NONEMPTY}), lo=1, hi=10),
 })
@@ -140,7 +140,9 @@ def _message_page_info(item: dict[str, Any]) -> tuple[str, str]:
     return '', ''
 
 
-def _format_history(history: list[dict[str, Any]], *, target_page_key: str = '') -> str:
+def _format_history(
+    history: list[dict[str, Any]], *, target_page_key: str = '', include_page_scoped: bool = True,
+) -> str:
     target_pk = (target_page_key or '').strip()
     lines: list[str] = []
     last_user_pk, last_user_mark = '', ''
@@ -155,6 +157,8 @@ def _format_history(history: list[dict[str, Any]], *, target_page_key: str = '')
             msg_pk, msg_mark = last_user_pk, last_user_mark
         c = str(i.get('content') or i.get('text') or '').strip()
         if not c:
+            continue
+        if not include_page_scoped and msg_pk:
             continue
         if target_pk and msg_pk and msg_pk != target_pk:
             continue
@@ -351,6 +355,11 @@ def discussion_prompt(
         '流程约束：当作者已经拍板要求“开始做分镜”或“生成分镜”时，不要在聊天气泡里重复手打一整篇长文分镜，'
         '只需 2～4 句简短确认核心要点，并提醒作者直接点击下方「生成分镜」按钮生成可编辑的结构化分镜。'
     ) if not attached_block else ''
+    pub_discuss_hint = (
+        '发布观点碰撞：当作者在讨论这篇漫画的发布思路、对作品的真实看法或想带给读者的思考角度时，'
+        '请像平等聊天的朋友一样深入碰撞观点，不要输出 JSON，也不要写套路营销文案；'
+        '聊顺后提醒作者可直接点击「整理为发布文案」或在右侧「发布文案」生成候选。'
+    ) if (not attached_block and storyboard) else ''
     storyboard_block = ''
     if storyboard:
         if scoped_mode:
@@ -364,6 +373,7 @@ def discussion_prompt(
     return _join([
         '请用自然、清晰的中文直接与作者讨论知识漫画的选题、核心机制、最小例子、叙事节奏与分页方案。不要输出 JSON，不要套用固定模板，也不要提前调用画图或命令工具。',
         header_confirm_hint,
+        pub_discuss_hint,
         attached_block,
         f'【参考资料】\n{m}' if (m := (materials or '').strip()) else '',
         storyboard_block,
@@ -722,12 +732,61 @@ def visual_review_prompt(
     ])
 
 
-def publication_prompt(storyboard: dict[str, Any], requirements: str = '', counts: dict[str, Any] | None = None) -> str:
+def _format_existing_publication(existing_publication: dict[str, Any] | None) -> str:
+    if not isinstance(existing_publication, dict):
+        return ''
+    lines: list[str] = []
+    titles = [t for t in (existing_publication.get('titles') or []) if isinstance(t, dict) and str(t.get('text') or '').strip()]
+    bodies = [b for b in (existing_publication.get('bodies') or []) if isinstance(b, dict) and str(b.get('text') or '').strip()]
+    if titles:
+        lines.append('已有标题：')
+        for item in titles[-12:]:
+            ang = str(item.get('angle') or '').strip()
+            txt = ' '.join(str(item.get('text') or '').split())[:100]
+            lines.append(f'- [{ang}] {txt}' if ang else f'- {txt}')
+    if bodies:
+        lines.append('已有正文（角度与首句摘要）：')
+        for item in bodies[-12:]:
+            ang = str(item.get('angle') or '').strip()
+            raw_txt = str(item.get('text') or '').strip()
+            first = next((ln.strip() for ln in raw_txt.splitlines() if ln.strip()), '')
+            snippet = first[:80] + ('…' if len(first) > 80 else '')
+            lines.append(f'- [{ang}] {snippet}' if ang else f'- {snippet}')
+    return '\n'.join(lines)
+
+
+def publication_prompt(
+    storyboard: dict[str, Any],
+    requirements: str = '',
+    counts: dict[str, Any] | None = None,
+    *,
+    materials: str = '',
+    history: list[dict[str, Any]] | None = None,
+    project_description: str = '',
+    existing_publication: dict[str, Any] | None = None,
+) -> str:
     """Build multi-candidate publication copy prompt (titles, bodies, hashtags)."""
     n_t, n_b, n_h = (v if type(v := (counts or {}).get(k, 3)) is int and 1 <= v <= 10 else 3 for k in ('titles', 'bodies', 'hashtags'))
+    mat = (materials or '').strip()
+    if len(mat) > 12000:
+        mat = mat[:12000].rstrip() + '\n（参考资料较长，已截断保留前 12000 字）'
+    hist = _format_history(history or [], include_page_scoped=False).strip()
+    if len(hist) > 16000:
+        hist = '（较早讨论已省略，以下保留末尾最新 16000 字）\n' + hist[-16000:].lstrip()
+    existing_summary = _format_existing_publication(existing_publication)
     return _join([
-        f'请根据下面的知识漫画分镜，生成可直接用于社交媒体发布的混搭候选文案，严格输出符合 Schema 的 JSON：titles 恰好 {n_t} 条、bodies 恰好 {n_b} 条（每条带不同 angle 切入角度）、hashtags 恰好 {n_h} 组。',
-        '【写作要求】不要按分格逐格复述漫画剧情！请提炼核心收获、补充背景/延伸视角，并设计自然的读者互动提问，让标题、正文与标签组可以自由混搭使用。',
+        f'请结合下面的知识漫画分镜、参考资料与作者讨论记录，生成可直接用于社交媒体发布的候选文案，严格输出符合 Schema 的 JSON：titles 恰好 {n_t} 条、bodies 恰好 {n_b} 条、hashtags 恰好 {n_h} 组。',
+        ('【同源成套构思与自由混搭】\n'
+         '- titles 与 bodies 的每一条都须填写简短清晰的 angle 切入角度（如「反常识追问」「踩坑复盘」「机制拆解」「现实对照」等）。\n'
+         '- 第 k 条标题与第 k 条正文优先围绕同一个思考切入点成对构思、锋利呼应，避免为了“万金油混搭”把标题写得空泛软塌；同时保持每条标题、正文与标签组各自语义完整，支持作者在定稿时自由混搭。'),
+        ('【写作视角与反 AI 运营八股铁律】\n'
+         '- 以「作者本人刚画完这篇漫画、和关心这个话题的人说几句真话」的口吻写作；优先吸收讨论记录里作者亲口表达的真实观点、困惑、判断与延伸思考，紧扣漫画核心张力。\n'
+         '- 严禁按分格逐格复述漫画剧情（不要按分格逐格复述），读者自己会看图，正文应给出背景、洞察、现实联想或真正值得琢磨的问题。\n'
+         '- 严禁使用 AI 运营模板腔：禁止出现「你是否也曾遇到……」「今天用一幅漫画带你秒懂」「核心收获有以下三点」「总结来说」「欢迎在评论区聊聊你的看法」「干货满满」等八股套话；拒绝空洞鸡汤与夸张标题党，用克制、具体、有回味的人话收束。'),
+        f'【所属系列说明】\n{pd}' if (pd := (project_description or '').strip()) else '',
+        f'【参考资料】\n{mat}' if mat else '',
+        f'【作者构思与发布讨论记录】\n{hist}' if hist else '',
         '【作品分镜】\n' + stable_json(storyboard),
+        f'【已有候选摘要（请提供新视角或更锋利的表达，避免重复车轱辘话）】\n{existing_summary}' if existing_summary else '',
         f'【作者附加发布要求】\n{r}' if (r := (requirements or '').strip()) else '',
     ])
