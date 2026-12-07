@@ -678,6 +678,11 @@ class TestHTTPAuthSecurityAndStatic(unittest.TestCase):
             ("POST", f"/api/works/{wid}/messages", {"text": "ok", "page_key": 123}),
             ("POST", f"/api/works/{wid}/messages", {"text": "ok", "page_key": None}),
             ("POST", f"/api/works/{wid}/messages", {"text": "ok", "page_key": "page-1"}),
+            ("POST", f"/api/works/{wid}/messages", {"text": "ok", "publication_context": "bad"}),
+            ("POST", f"/api/works/{wid}/messages", {"text": "ok", "publication_context": 123}),
+            ("POST", f"/api/works/{wid}/messages", {"text": "ok", "publication_context": {"unknown": 1}}),
+            ("POST", f"/api/works/{wid}/messages", {"text": "ok", "publication_context": {"mode": "refine", "text": ""}}),
+            ("POST", f"/api/works/{wid}/messages", {"text": "ok", "candidate_id": "c1", "publication_context": {"mode": "discuss"}}),
             ("POST", f"/api/works/{wid}/storyboard/generate", {"instruction": 123}),
             ("PUT", f"/api/works/{wid}/storyboard", {"spec": None}),
             ("PUT", f"/api/works/{wid}/storyboard", {"spec": []}),
@@ -705,6 +710,13 @@ class TestHTTPAuthSecurityAndStatic(unittest.TestCase):
             ("POST", f"/api/works/{wid}/candidates/c1/check", {"deep_review": "yes"}),
             ("POST", f"/api/works/{wid}/candidates/c1/check", {"request_id": 123}),
             ("POST", f"/api/works/{wid}/publication/generate", {"requirements": 123}),
+            ("POST", f"/api/works/{wid}/publication/generate", {"instruction": 123}),
+            ("POST", f"/api/works/{wid}/publication/generate", {"instruction": None}),
+            ("POST", f"/api/works/{wid}/publication/generate", {"record_in_chat": "yes"}),
+            ("POST", f"/api/works/{wid}/publication/generate", {"record_in_chat": None}),
+            ("POST", f"/api/works/{wid}/publication/generate", {"focus_option": "bad"}),
+            ("POST", f"/api/works/{wid}/publication/generate", {"focus_option": 123}),
+            ("POST", f"/api/works/{wid}/publication/generate", {"focus_option": {"mode": "refine", "text": ""}}),
             ("POST", f"/api/works/{wid}/publication/options", {"part": "titles", "text": 123}),
             ("POST", f"/api/works/{wid}/publication/options", {"part": "titles", "text": "ok", "angle": 99}),
             ("PUT", f"/api/works/{wid}/publication/selection", {"selection": None}),
@@ -1307,6 +1319,104 @@ class TestFullRESTFlowAndSSE(unittest.TestCase):
         st, d_after = self.h.json_req("GET", f"/api/works/{wid}")
         self.assertEqual(d_after["pages"][0]["adopted_candidate_id"], new_p1)
         self.assertEqual(d_after["pages"][1]["adopted_candidate_id"], new_p2)
+
+    def test_publication_context_messages_and_chat_synced_generate(self) -> None:
+        st, work = self.h.json_req("POST", "/api/works", {"title": "发布协作 HTTP 测试"})
+        self.assertEqual(st, 200)
+        wid = work["id"]
+        st, _ = self.h.json_req("PUT", f"/api/works/{wid}/storyboard", {"spec": sample_storyboard()})
+        self.assertEqual(st, 200)
+
+        # 1. POST /messages with publication_context (discuss & refine) -> 200
+        st, msg1 = self.h.json_req(
+            "POST",
+            f"/api/works/{wid}/messages",
+            {"text": "帮我聊聊这篇发布时怎么起标题", "publication_context": {"mode": "discuss"}},
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(msg1["user_message"]["meta"]["publication_focus"]["mode"], "discuss")
+
+        focus_opt = {
+            "mode": "refine",
+            "part": "titles",
+            "option_id": "opt-1",
+            "label": "标题候选",
+            "angle": "反常识",
+            "text": "标题方案二",
+        }
+        st, msg2 = self.h.json_req(
+            "POST",
+            f"/api/works/{wid}/messages",
+            {"text": "沿着这条标题继续打磨", "publication_context": focus_opt},
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(msg2["user_message"]["meta"], {"publication_focus": focus_opt})
+
+        # Bad publication_context -> 422
+        for bad_ctx in ("not-obj", {"extra": 1}, {"mode": "refine", "text": "  "}):
+            st, body = self.h.json_req(
+                "POST",
+                f"/api/works/{wid}/messages",
+                {"text": "坏上下文", "publication_context": bad_ctx},
+            )
+            self.assertEqual(st, 422, bad_ctx)
+            self.assertIn("error", body)
+
+        # 2. POST /publication/generate with {requirements, instruction, record_in_chat: true, focus_option} -> 200
+        st, pub = self.h.json_req(
+            "POST",
+            f"/api/works/{wid}/publication/generate",
+            {
+                "requirements": "长期风格：克制有料",
+                "instruction": "围绕反常识角度再出两版标题",
+                "record_in_chat": True,
+                "focus_option": focus_opt,
+            },
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(pub["requirements"], "长期风格：克制有料")
+        self.assertEqual(len(pub["titles"]), 2)
+        self.assertEqual(len(pub["bodies"]), 1)
+        self.assertEqual(len(pub["hashtags"]), 1)
+
+        # Verify GET /api/works/{wid} messages include the new Q&A pair
+        st, detail = self.h.json_req("GET", f"/api/works/{wid}")
+        self.assertEqual(st, 200)
+        msgs = detail["messages"]
+        self.assertEqual(len(msgs), 6)  # 2 chat turns (4 msgs) + 1 synced publication Q&A (2 msgs)
+        self.assertEqual(msgs[-2]["role"], "user")
+        self.assertEqual(msgs[-2]["content"], "围绕反常识角度再出两版标题")
+        self.assertEqual(
+            msgs[-2]["meta"],
+            {"publication_request": True, "publication_focus": focus_opt},
+        )
+        self.assertEqual(msgs[-1]["role"], "assistant")
+        self.assertIn("2 条标题、1 条正文、1 组标签", msgs[-1]["content"])
+        self.assertIn("- **实操**：标题方案一", msgs[-1]["content"])
+        self.assertIn("- **反常识**：标题方案二", msgs[-1]["content"])
+        self.assertEqual(
+            msgs[-1]["meta"],
+            {"publication_result": {"titles": 2, "bodies": 1, "hashtags": 1}},
+        )
+
+        # 3. Calling again with instruction only preserves persisted requirements
+        st, pub2 = self.h.json_req(
+            "POST",
+            f"/api/works/{wid}/publication/generate",
+            {"instruction": "再补一轮更犀利的版本", "record_in_chat": True},
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(pub2["requirements"], "长期风格：克制有料")
+
+        # 4. Invalid parameter types -> 422
+        for bad_payload in (
+            {"instruction": 999},
+            {"record_in_chat": "true"},
+            {"focus_option": ["not-dict"]},
+        ):
+            st, body = self.h.json_req("POST", f"/api/works/{wid}/publication/generate", bad_payload)
+            self.assertEqual(st, 422, bad_payload)
+            self.assertIn("error", body)
 
 
 class TestEntrypointRuntimeAndArchitecture(unittest.TestCase):

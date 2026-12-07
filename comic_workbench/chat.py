@@ -33,6 +33,10 @@ from .models import (
 _UNTITLED = frozenset({"", "未命名主题", "新主题"})
 _PUB_LIMITS = {"titles": 120, "bodies": 4000, "hashtags": 500}
 _SEL_MAP = {"title_id": "titles", "body_id": "bodies", "hashtag_id": "hashtags"}
+_PUB_CTX_FIELDS = frozenset({"mode", "part", "option_id", "label", "angle", "text"})
+_PUB_CTX_MODES = frozenset({"discuss", "refine"})
+_PUB_CTX_PARTS = frozenset({"", "titles", "bodies", "hashtags"})
+_PUB_CTX_CAPS = {"option_id": 80, "label": 80, "angle": 120, "text": 4000}
 
 
 def _bad(msg: str) -> NoReturn:
@@ -102,6 +106,67 @@ def _check_req(requirements: str | None) -> str | None:
     if not isinstance(requirements, str) or len(requirements) > 4000:
         _bad("发布要求必须是文字且不能超过 4000 字。")
     return requirements.strip()
+
+
+def _normalize_pub_context(raw: Any) -> dict[str, Any] | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        _bad("发布文案上下文必须是对象。")
+    if unknown := [k for k in raw if k not in _PUB_CTX_FIELDS]:
+        _bad(f"不支持的发布文案上下文字段：{unknown[0]}")
+    vals: dict[str, str] = {}
+    for field, cap in _PUB_CTX_CAPS.items():
+        if field in raw:
+            val = raw[field]
+            if not isinstance(val, str) or len(val) > cap:
+                _bad(f"发布文案上下文的 {field} 必须是文字且不能超过 {cap} 字。")
+            vals[field] = val.strip()
+        else:
+            vals[field] = ""
+    if "part" in raw:
+        raw_part = raw["part"]
+        if not isinstance(raw_part, str) or raw_part.strip() not in _PUB_CTX_PARTS:
+            _bad("发布文案上下文的 part 必须是 titles、bodies、hashtags 或留空。")
+        part = raw_part.strip()
+    else:
+        part = ""
+    if "mode" in raw:
+        raw_mode = raw["mode"]
+        if not isinstance(raw_mode, str) or raw_mode.strip() not in _PUB_CTX_MODES:
+            _bad("发布文案上下文的 mode 必须是 discuss 或 refine。")
+        mode = raw_mode.strip()
+    else:
+        mode = "refine" if vals["text"] else "discuss"
+    if mode == "refine" and not vals["text"]:
+        _bad("打磨候选内容不能为空。")
+    return {"mode": mode, "part": part, **vals}
+
+
+def _format_publication_chat_summary(parsed: dict[str, Any]) -> str:
+    titles = parsed.get("titles") or []
+    bodies = parsed.get("bodies") or []
+    hashtags = parsed.get("hashtags") or []
+    lines = [
+        f"已为你整理本轮发布文案候选，共生成 {len(titles)} 条标题、{len(bodies)} 条正文、{len(hashtags)} 组标签：",
+    ]
+    if titles:
+        lines.append("")
+        lines.append("本次标题候选：")
+        for item in titles:
+            if not isinstance(item, dict):
+                continue
+            ang = str(item.get("angle") or "").strip()
+            txt = str(item.get("text") or "").strip()
+            if not txt:
+                continue
+            lines.append(f"- **{ang}**：{txt}" if ang else f"- {txt}")
+    lines.append("")
+    lines.append(
+        "已同步写入右侧「发布文案」，可以直接选用同角度成套或自由混搭；"
+        "如果想继续调整某个角度，直接在这里告诉我或点击候选旁的「发到讨论区打磨」。"
+    )
+    return "\n".join(lines)
 
 
 def _jload_dict(raw: str | None) -> dict[str, Any] | None:
@@ -253,6 +318,7 @@ class ChatService:
     def send_message(
         self, work_id: str, text: str, task_id: str | None = None,
         *, candidate_id: str = "", page_key: str = "",
+        publication_context: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         if not isinstance(text, str) or not (clean := text.strip()) or len(clean) > 16000:
             _bad("消息内容不能为空，且不能超过 16000 字。")
@@ -261,6 +327,9 @@ class ChatService:
         cid, pk_arg = candidate_id.strip(), page_key.strip()
         if not cid and pk_arg:
             _bad("附带画稿讨论需要指定候选图。")
+        pub_ctx = _normalize_pub_context(publication_context)
+        if cid and pub_ctx:
+            _bad("不能同时附带画稿与发布文案上下文。")
         ctx, ts = self._load_context(work_id), now_iso()
         img_path: Path | None = None
         attached_meta: dict[str, Any] | None = None
@@ -269,7 +338,12 @@ class ChatService:
             img_path, attached_meta, attached_page = self._resolve_attached_candidate(
                 work_id, cid, pk_arg, ctx["storyboard"]
             )
-        user_meta_json = json.dumps({"attachment": attached_meta}, ensure_ascii=False) if attached_meta else ""
+        if attached_meta:
+            user_meta_json = json.dumps({"attachment": attached_meta}, ensure_ascii=False)
+        elif pub_ctx:
+            user_meta_json = json.dumps({"publication_focus": pub_ctx}, ensure_ascii=False)
+        else:
+            user_meta_json = ""
         with self.db.transaction():
             cur = self.db.execute(
                 "INSERT INTO messages(work_id, role, content, created_at, meta_json) VALUES(?, 'user', ?, ?, ?)",
@@ -282,7 +356,8 @@ class ChatService:
         need_title = ctx["work"]["title"].strip() in _UNTITLED
         prompt = prompts.discussion_prompt(
             ctx["work"]["materials"], ctx["messages"], clean,
-            storyboard=ctx["storyboard"], need_title=need_title, attached_page=attached_page,
+            storyboard=ctx["storyboard"], need_title=need_title,
+            attached_page=attached_page, publication_context=pub_ctx,
         )
         tid = task_id or new_id()
         on_progress = self._progress_emitter(
@@ -454,8 +529,19 @@ class ChatService:
         stale = bool(opts) and (pub["content_sha256"] != cur or any(o.get("content_sha256") != cur for o in sel_opts))
         return {**pub, "current_content_sha256": cur, "stale": stale}
 
-    def generate_publication(self, work_id: str, requirements: str | None = None, task_id: str | None = None) -> dict[str, Any]:
-        req_opt, ctx = _check_req(requirements), self._load_context(work_id)
+    def generate_publication(
+        self, work_id: str, requirements: str | None = None, task_id: str | None = None,
+        *, instruction: str = "", record_in_chat: bool = False,
+        focus_option: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        req_opt = _check_req(requirements)
+        if not isinstance(instruction, str) or len(instruction) > 4000:
+            _bad("整理要求必须是文字且不能超过 4000 字。")
+        if not isinstance(record_in_chat, bool):
+            _bad("参数 record_in_chat 必须是布尔值。")
+        clean_inst = instruction.strip()
+        focus_opt = _normalize_pub_context(focus_option)
+        ctx = self._load_context(work_id)
         if ctx["storyboard"] is None:
             _bad("请先生成或保存分镜，再生成发布文案。")
         cur_pub = _parse_pub(self.db.query_one("SELECT * FROM publications WHERE work_id = ?", (work_id,)))
@@ -467,10 +553,12 @@ class ChatService:
             ctx["storyboard"], requirements=req_text, counts=counts,
             materials=ctx["work"]["materials"], history=ctx["messages"],
             project_description=ctx.get("project_description", ""), existing_publication=cur_pub,
+            instruction=clean_inst, focus_option=focus_opt,
         )
         parsed = self._run_json(work_id, ctx, "publication", prompt, prompts.PUBLICATION_SCHEMA, tid, on_event=on_progress)
         on_progress({"type": "progress", "phase": "saving", "message": "正在保存发布文案候选…"})
         ts = now_iso()
+        assistant_msg: dict[str, Any] | None = None
         with self.db.transaction():
             pub = _parse_pub(self.db.query_one("SELECT * FROM publications WHERE work_id = ?", (work_id,)))
             digest = self.publication_content_digest(work_id)
@@ -479,7 +567,34 @@ class ChatService:
             pub["bodies"].extend({"id": new_id(), "angle": str(i.get("angle") or "").strip(), "text": i["text"].strip(), "content_sha256": digest, "created_at": ts} for i in parsed["bodies"])
             pub["hashtags"].extend({"id": new_id(), "text": i["text"].strip(), "content_sha256": digest, "created_at": ts} for i in parsed["hashtags"])
             self._upsert_pub(work_id, pub, ts)
+            if record_in_chat:
+                user_text = clean_inst or (
+                    "请围绕这条参考候选，帮我打磨并整理新的发布文案候选。"
+                    if (focus_opt and focus_opt.get("text"))
+                    else "请结合讨论记录与分镜，整理发布文案候选。"
+                )
+                user_meta = {"publication_request": True, **({"publication_focus": focus_opt} if focus_opt else {})}
+                self.db.execute(
+                    "INSERT INTO messages(work_id, role, content, created_at, meta_json) VALUES(?, 'user', ?, ?, ?)",
+                    (work_id, user_text, ts, json.dumps(user_meta, ensure_ascii=False)),
+                )
+                assistant_meta = {
+                    "publication_result": {
+                        "titles": len(parsed["titles"]),
+                        "bodies": len(parsed["bodies"]),
+                        "hashtags": len(parsed["hashtags"]),
+                    }
+                }
+                cur = self.db.execute(
+                    "INSERT INTO messages(work_id, role, content, created_at, meta_json) VALUES(?, 'assistant', ?, ?, ?)",
+                    (work_id, _format_publication_chat_summary(parsed), ts, json.dumps(assistant_meta, ensure_ascii=False)),
+                )
+                assistant_row = self.db.query_one("SELECT * FROM messages WHERE id = ?", (cur.lastrowid,))
+                assert assistant_row is not None
+                assistant_msg = _msg_view(assistant_row)
         self._emit("publication.updated", {"work_id": work_id})
+        if record_in_chat and assistant_msg is not None:
+            self._emit("chat.done", {"work_id": work_id, "task_id": tid, "message": assistant_msg, "title": ctx["work"]["title"]})
         return self.get_publication(work_id)
 
     def add_publication_option(

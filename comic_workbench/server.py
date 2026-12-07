@@ -269,7 +269,7 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
             case ["api", "works"]:
                 return (lambda p: app.library.create_work(title=_opt_str(p, "title", "未命名主题"), project_id=_opt_str(p, "project_id", None))), MAX_BODY, True
             case ["api", "works", wid, "messages"]:
-                return (lambda p: app.chat.send_message(wid, _req_str(p, "text"), candidate_id=_opt_str(p, "candidate_id", ""), page_key=_opt_str(p, "page_key", ""))), MAX_BODY, False
+                return (lambda p: app.chat.send_message(wid, _req_str(p, "text"), candidate_id=_opt_str(p, "candidate_id", ""), page_key=_opt_str(p, "page_key", ""), publication_context=_opt_dict(p, "publication_context"))), MAX_BODY, False
             case ["api", "works", wid, "storyboard", "generate"]:
                 return (lambda p: app.chat.generate_storyboard(wid, _opt_str(p, "instruction", ""))), MAX_BODY, True
             case ["api", "works", wid, "storyboard", "pages", pk, "rewrite"]:
@@ -287,7 +287,7 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
             case ["api", "works", wid, "candidates", cid, "check"]:
                 return (lambda p: app.pipeline.check_candidate(wid, cid, deep_review=_opt_bool(p, "deep_review", False), request_id=_opt_str(p, "request_id", ""))), MAX_BODY, True
             case ["api", "works", wid, "publication", "generate"]:
-                return (lambda p: app.chat.generate_publication(wid, requirements=_opt_str(p, "requirements", None))), MAX_BODY, True
+                return (lambda p: app.chat.generate_publication(wid, requirements=_opt_str(p, "requirements", None), instruction=_opt_str(p, "instruction", ""), record_in_chat=_opt_bool(p, "record_in_chat", False), focus_option=_opt_dict(p, "focus_option"))), MAX_BODY, True
             case ["api", "works", wid, "publication", "options"]:
                 return (lambda p: app.chat.add_publication_option(wid, _req_str(p, "part"), _req_str(p, "text"), angle=_opt_str(p, "angle", ""), requirements=_opt_str(p, "requirements", None))), MAX_BODY, False
             case ["api", "jobs", jid, "cancel"]:

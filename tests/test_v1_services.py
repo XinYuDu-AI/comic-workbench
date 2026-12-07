@@ -1316,6 +1316,221 @@ class TestChatAndExportServices(BaseServiceTest):
         self.assertNotIn("BODY_2", trunc_prompt)
         self.assertIn("BODY_14", trunc_prompt)
 
+    def test_publication_discussion_context_prompt_meta_validation_and_isolation(self) -> None:
+        work = self.library.create_work("发布方向讨论作品")
+        spec = _sample_spec()
+        replies = iter([
+            "第2页服务器箭头略细。\n"
+            + '[[ACTION: {"recommended_mode":"revise","positive_instruction":"加粗箭头","storyboard_rewrite_instruction":""}]]',
+            "从陌生读者视角看，直接抛『为什么多一次握手』更有抓手。",
+            "这条标题种子张力很足，可以延伸成 2 个更克制的问句方向。",
+            "第1页聚焦当前镜头即可。",
+        ])
+        backend = FakeBackend(lambda _req, _ev: ExecutionResult(text=next(replies)))
+        chat = ChatService(self.db, backend, emit=self.emit)
+        chat.save_storyboard(work["id"], spec)
+        c_p1 = _insert_candidate(self.db, work["id"], "p1", _make_img(color=(10, 20, 30)), page_manuscript_sha256(spec, "p1"))
+        c_p2 = _insert_candidate(self.db, work["id"], "p2", _make_img(color=(30, 20, 10)), page_manuscript_sha256(spec, "p2"))
+
+        # Turn 1: p2 attached review
+        chat.send_message(work["id"], "P2视觉诊断：箭头太细。", candidate_id=c_p2, page_key="p2")
+
+        # Turn 2: publication_context discuss mode (mode omitted with empty text -> auto-inferred discuss)
+        r_disc = chat.send_message(work["id"], "帮我聊聊这篇怎么发更能引发共鸣", publication_context={})
+        disc_prompt = backend.requests[1].prompt
+        self.assertIn("【发布文案方向讨论模式】", disc_prompt)
+        self.assertIn("资深内容主编", disc_prompt)
+        self.assertIn("不要把话题扯回改分镜", disc_prompt)
+        self.assertIn("整理发布文案", disc_prompt)
+        self.assertNotIn("主标题/副标题显示方式", disc_prompt)
+        self.assertNotIn("生成分镜", disc_prompt)
+        self.assertNotIn("【本次聚焦打磨的候选】", disc_prompt)
+        self.assertEqual(
+            r_disc["user_message"]["meta"],
+            {"publication_focus": {"mode": "discuss", "part": "", "option_id": "", "label": "", "angle": "", "text": ""}},
+        )
+
+        # Turn 3: publication_context refine mode
+        refine_ctx = {
+            "mode": "refine",
+            "part": "titles",
+            "option_id": "opt-t1",
+            "label": "标题候选",
+            "angle": "反常识追问",
+            "text": "为什么 TCP 非要多一次握手？",
+        }
+        r_ref = chat.send_message(work["id"], "我想沿着这条标题再打磨一下", publication_context=refine_ctx)
+        ref_prompt = backend.requests[2].prompt
+        self.assertIn("【发布文案方向讨论模式】", ref_prompt)
+        self.assertIn("【本次聚焦打磨的候选】", ref_prompt)
+        self.assertIn("标题候选", ref_prompt)
+        self.assertIn("反常识追问", ref_prompt)
+        self.assertIn("为什么 TCP 非要多一次握手？", ref_prompt)
+        self.assertNotIn("主标题/副标题显示方式", ref_prompt)
+        self.assertEqual(r_ref["user_message"]["meta"], {"publication_focus": refine_ctx})
+
+        # Turn 4: p1 attached review after publication_context turns -> p2 remains strictly isolated;
+        # publication_context turns are NOT mis-tagged as p2
+        chat.send_message(work["id"], "检查第1页构图。", candidate_id=c_p1, page_key="p1")
+        p1_prompt = backend.requests[3].prompt
+        self.assertNotIn("P2视觉诊断", p1_prompt)
+        self.assertNotIn("第2页服务器箭头略细", p1_prompt)
+        self.assertIn("用户：帮我聊聊这篇怎么发更能引发共鸣", p1_prompt)
+        self.assertIn("用户：我想沿着这条标题再打磨一下", p1_prompt)
+
+        # discussion_prompt directly: attached_page takes precedence over publication_context
+        both_prompt = prompts.discussion_prompt(
+            "资料", [], "看看图", storyboard=spec,
+            attached_page={"page_key": "p1", "display_mark": "1/2"},
+            publication_context=refine_ctx,
+        )
+        self.assertNotIn("【发布文案方向讨论模式】", both_prompt)
+        self.assertIn("【本轮附带审阅画稿】", both_prompt)
+
+        # Validation failures (before DB write)
+        msg_count_before = len(self.db.query_all("SELECT id FROM messages WHERE work_id = ?", (work["id"],)))
+        with self.assertRaisesRegex(ValueError, "不能同时附带画稿与发布文案上下文"):
+            chat.send_message(work["id"], "混传", candidate_id=c_p1, publication_context={"mode": "discuss"})
+        for bad_ctx in (
+            "not-a-dict",
+            123,
+            {"unknown_field": "x"},
+            {"mode": "bogus"},
+            {"mode": "refine", "text": "   "},
+            {"part": "invalid_part"},
+            {"option_id": "x" * 81},
+            {"label": "x" * 81},
+            {"angle": "x" * 121},
+            {"text": "x" * 4001},
+            {"text": 123},
+        ):
+            with self.assertRaises(ValueError, msg=f"bad_ctx={bad_ctx!r}"):
+                chat.send_message(work["id"], "坏参数", publication_context=bad_ctx)  # type: ignore[arg-type]
+        msg_count_after = len(self.db.query_all("SELECT id FROM messages WHERE work_id = ?", (work["id"],)))
+        self.assertEqual(msg_count_after, msg_count_before)
+
+    def test_generate_publication_chat_sync_focus_instruction_and_atomicity(self) -> None:
+        work = self.library.create_work("同步发布作品")
+        spec = _sample_spec()
+        fail_next = False
+
+        def handle(req: ExecutionRequest, _ev: Callable[[dict], None]) -> ExecutionResult:
+            if fail_next:
+                raise ExecutionError("模拟后端执行失败")
+            return ExecutionResult(text=json.dumps({
+                "titles": [
+                    {"angle": "直击犀利", "text": "连接建立前，最怕旧消息借尸还魂"},
+                    {"angle": "", "text": "多一次确认，省掉一半线上排查"},
+                ],
+                "bodies": [{"angle": "直击犀利", "text": "很多人背过三次握手，却没想过延迟旧包会怎样。"}],
+                "hashtags": [{"text": "#计算机网络 #技术漫画"}],
+            }, ensure_ascii=False))
+
+        backend = FakeBackend(handle)
+        chat = ChatService(self.db, backend, emit=self.emit)
+        chat.save_storyboard(work["id"], spec)
+
+        # 1. Initial generate with requirements & record_in_chat=False -> NO messages inserted, NO chat.done
+        self.events.clear()
+        pub0 = chat.generate_publication(work["id"], requirements="长期要求：克制面向工程师", record_in_chat=False)
+        self.assertEqual(pub0["requirements"], "长期要求：克制面向工程师")
+        self.assertEqual(self.db.query_all("SELECT id FROM messages WHERE work_id = ?", (work["id"],)), [])
+        self.assertEqual([ev for ev, _ in self.events if ev in ("publication.updated", "chat.done")], ["publication.updated"])
+
+        # 2. Generate with instruction + focus_option + record_in_chat=True (requirements omitted -> MUST NOT overwrite!)
+        focus = {
+            "part": "titles",
+            "option_id": "t-seed",
+            "label": "标题候选",
+            "angle": "反常识追问",
+            "text": "为什么两次握手不够用？",
+        }
+        self.events.clear()
+        pub1 = chat.generate_publication(
+            work["id"],
+            task_id="task-pub-chat-1",
+            instruction="全部围绕旧包幽灵这个核心张力写，不要提角色名",
+            record_in_chat=True,
+            focus_option=focus,
+        )
+        p_prompt = backend.requests[-1].prompt
+        self.assertIn("【陌生读者视角与防自嗨铁律】", p_prompt)
+        self.assertIn("还没点开漫画的陌生读者", p_prompt)
+        self.assertIn("内部角色名", p_prompt)
+        self.assertIn("【方向锚定最高优先级】", p_prompt)
+        self.assertIn("【作者指定的锚点候选（请围绕此核心方向打磨、延展标题与配套正文）】", p_prompt)
+        self.assertIn("为什么两次握手不够用？", p_prompt)
+        self.assertIn("【本轮整理要求（最高优先级，请严格落实）】\n全部围绕旧包幽灵这个核心张力写，不要提角色名", p_prompt)
+        self.assertEqual(pub1["requirements"], "长期要求：克制面向工程师")
+
+        msgs = self.db.query_all("SELECT * FROM messages WHERE work_id = ? ORDER BY id ASC", (work["id"],))
+        self.assertEqual(len(msgs), 2)
+        self.assertEqual(msgs[0]["role"], "user")
+        self.assertEqual(msgs[0]["content"], "全部围绕旧包幽灵这个核心张力写，不要提角色名")
+        self.assertEqual(
+            json.loads(msgs[0]["meta_json"]),
+            {
+                "publication_request": True,
+                "publication_focus": {
+                    "mode": "refine",
+                    "part": "titles",
+                    "option_id": "t-seed",
+                    "label": "标题候选",
+                    "angle": "反常识追问",
+                    "text": "为什么两次握手不够用？",
+                },
+            },
+        )
+        self.assertEqual(msgs[1]["role"], "assistant")
+        self.assertIn("2 条标题、1 条正文、1 组标签", msgs[1]["content"])
+        self.assertIn("- **直击犀利**：连接建立前，最怕旧消息借尸还魂", msgs[1]["content"])
+        self.assertIn("- 多一次确认，省掉一半线上排查", msgs[1]["content"])
+        self.assertIn("发到讨论区打磨", msgs[1]["content"])
+        self.assertEqual(
+            json.loads(msgs[1]["meta_json"]),
+            {"publication_result": {"titles": 2, "bodies": 1, "hashtags": 1}},
+        )
+
+        emitted_names = [ev for ev, _ in self.events if ev in ("publication.updated", "chat.done")]
+        self.assertEqual(emitted_names, ["publication.updated", "chat.done"])
+        done_pl = [pl for ev, pl in self.events if ev == "chat.done"][-1]
+        self.assertEqual(done_pl["work_id"], work["id"])
+        self.assertEqual(done_pl["task_id"], "task-pub-chat-1")
+        self.assertEqual(done_pl["title"], "同步发布作品")
+        self.assertEqual(done_pl["message"]["id"], msgs[1]["id"])
+        self.assertEqual(done_pl["message"]["meta"], {"publication_result": {"titles": 2, "bodies": 1, "hashtags": 1}})
+
+        # 3. Empty instruction default user prompts (with focus_option vs without focus_option)
+        chat.generate_publication(work["id"], instruction="   ", record_in_chat=True, focus_option=focus)
+        chat.generate_publication(work["id"], instruction="", record_in_chat=True)
+        msgs2 = self.db.query_all("SELECT role, content, meta_json FROM messages WHERE work_id = ? ORDER BY id ASC", (work["id"],))
+        self.assertEqual(len(msgs2), 6)
+        self.assertEqual(msgs2[2]["content"], "请围绕这条参考候选，帮我打磨并整理新的发布文案候选。")
+        self.assertEqual(msgs2[4]["content"], "请结合讨论记录与分镜，整理发布文案候选。")
+        self.assertEqual(json.loads(msgs2[4]["meta_json"]), {"publication_request": True})
+
+        # 4. ExecutionError -> zero orphan messages, no publication.updated / chat.done
+        fail_next = True
+        self.events.clear()
+        with self.assertRaises(ExecutionError):
+            chat.generate_publication(work["id"], instruction="会失败的整理", record_in_chat=True, focus_option=focus)
+        self.assertEqual(
+            len(self.db.query_all("SELECT id FROM messages WHERE work_id = ?", (work["id"],))),
+            6,
+        )
+        self.assertEqual([ev for ev, _ in self.events if ev in ("publication.updated", "chat.done")], [])
+        fail_next = False
+
+        # 5. Parameter validation errors
+        with self.assertRaises(ValueError):
+            chat.generate_publication(work["id"], instruction=123)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            chat.generate_publication(work["id"], instruction="x" * 4001)
+        with self.assertRaises(ValueError):
+            chat.generate_publication(work["id"], record_in_chat="yes")  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            chat.generate_publication(work["id"], focus_option={"mode": "refine", "text": ""})
+
 
 class TestImportDAG(unittest.TestCase):
     def _imports_of(self, rel_path: str) -> tuple[set[str], set[str]]:

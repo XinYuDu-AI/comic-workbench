@@ -321,13 +321,45 @@ def _format_attached_page(attached_page: dict[str, Any] | None) -> str:
     return '\n\n'.join(parts)
 
 
+def _format_publication_context(pub_ctx: dict[str, Any] | None) -> str:
+    if not isinstance(pub_ctx, dict) or not pub_ctx:
+        return ''
+    mode = str(pub_ctx.get('mode') or '').strip()
+    text = str(pub_ctx.get('text') or '').strip()
+    part_labels = {'titles': '标题候选', 'bodies': '正文候选', 'hashtags': '标签候选'}
+    label = str(pub_ctx.get('label') or '').strip() or part_labels.get(str(pub_ctx.get('part') or '').strip(), '参考候选')
+    angle = str(pub_ctx.get('angle') or '').strip()
+    parts = [
+        (
+            '【发布文案方向讨论模式】\n'
+            '本轮请切换为「资深内容主编 + 尚未点开漫画的陌生读者第一视角」，与作者平等碰撞这篇作品的发布核心命题、情绪张力、标题感觉与正文延伸视角。\n'
+            '- 硬边界：本轮专注聊发布方向与表达，不要把话题扯回改分镜、调机位或局部画面细节，不要输出 JSON，也不要写套路营销文案或提前调用画图/命令工具。\n'
+            '- 陌生读者视角：假设读者还没点开漫画，避免在标题里塞入漫画内部角色名（人物名字）或没看画就看不懂的局部道具梗，优先提炼信息流里一眼能代入的普适认知反差与真实问题。\n'
+            '- 收束提醒：方向敲定后，提醒作者可直接点击下方「整理发布文案」将共识落成右侧结构化候选。'
+        ),
+    ]
+    if mode == 'refine' and text:
+        focus_lines = [f'- 类型：{label}']
+        if angle:
+            focus_lines.append(f'- 当前切入角度：{angle}')
+        focus_lines.append(f'- 候选内容：{text}')
+        parts.append(
+            '【本次聚焦打磨的候选】\n'
+            + '\n'.join(focus_lines)
+            + '\n请先点出这条种子的亮点与张力所在，再给出 2～3 个具体的延伸方向或改写思路，帮助作者敲定方向。'
+        )
+    return '\n\n'.join(parts)
+
+
 def discussion_prompt(
     materials: str, history: list[dict[str, Any]], user_message: str,
     storyboard: dict[str, Any] | None = None, need_title: bool = False,
     attached_page: dict[str, Any] | None = None,
+    publication_context: dict[str, Any] | None = None,
 ) -> str:
     """Build natural streaming Chinese discussion prompt (never JSON)."""
     attached_block = _format_attached_page(attached_page)
+    pub_ctx_block = '' if attached_block else _format_publication_context(publication_context)
     attached_pk = (
         str(attached_page.get('page_key') or '').strip()
         if isinstance(attached_page, dict) else ''
@@ -354,12 +386,12 @@ def discussion_prompt(
         '② 漫画画风（未指定时可提议清晰墨线的手绘叙事漫画）。\n'
         '流程约束：当作者已经拍板要求“开始做分镜”或“生成分镜”时，不要在聊天气泡里重复手打一整篇长文分镜，'
         '只需 2～4 句简短确认核心要点，并提醒作者直接点击下方「生成分镜」按钮生成可编辑的结构化分镜。'
-    ) if not attached_block else ''
+    ) if (not attached_block and not pub_ctx_block) else ''
     pub_discuss_hint = (
         '发布观点碰撞：当作者在讨论这篇漫画的发布思路、对作品的真实看法或想带给读者的思考角度时，'
         '请像平等聊天的朋友一样深入碰撞观点，不要输出 JSON，也不要写套路营销文案；'
         '聊顺后提醒作者可直接点击「整理为发布文案」或在右侧「发布文案」生成候选。'
-    ) if (not attached_block and storyboard) else ''
+    ) if (not attached_block and not pub_ctx_block and storyboard) else ''
     storyboard_block = ''
     if storyboard:
         if scoped_mode:
@@ -370,10 +402,16 @@ def discussion_prompt(
         else:
             storyboard_block = f'【当前分镜】\n{stable_json(storyboard)}'
     hist_text = _format_history(history, target_page_key=attached_pk if scoped_mode else '')
+    opening = (
+        '请用自然、清晰的中文直接与作者碰撞这篇知识漫画的发布方向、标题感觉与正文延伸视角。不要输出 JSON，不要套用固定模板，也不要提前调用画图或命令工具。'
+        if pub_ctx_block else
+        '请用自然、清晰的中文直接与作者讨论知识漫画的选题、核心机制、最小例子、叙事节奏与分页方案。不要输出 JSON，不要套用固定模板，也不要提前调用画图或命令工具。'
+    )
     return _join([
-        '请用自然、清晰的中文直接与作者讨论知识漫画的选题、核心机制、最小例子、叙事节奏与分页方案。不要输出 JSON，不要套用固定模板，也不要提前调用画图或命令工具。',
+        opening,
         header_confirm_hint,
         pub_discuss_hint,
+        pub_ctx_block,
         attached_block,
         f'【参考资料】\n{m}' if (m := (materials or '').strip()) else '',
         storyboard_block,
@@ -755,6 +793,22 @@ def _format_existing_publication(existing_publication: dict[str, Any] | None) ->
     return '\n'.join(lines)
 
 
+def _format_focus_option(focus_option: dict[str, Any] | None) -> str:
+    if not isinstance(focus_option, dict):
+        return ''
+    text = str(focus_option.get('text') or '').strip()
+    if not text:
+        return ''
+    part_labels = {'titles': '标题候选', 'bodies': '正文候选', 'hashtags': '标签候选'}
+    label = str(focus_option.get('label') or '').strip() or part_labels.get(str(focus_option.get('part') or '').strip(), '参考候选')
+    angle = str(focus_option.get('angle') or '').strip()
+    lines = [f'- 类型：{label}']
+    if angle:
+        lines.append(f'- 原切入角度：{angle}')
+    lines.append(f'- 候选内容：{text}')
+    return '【作者指定的锚点候选（请围绕此核心方向打磨、延展标题与配套正文）】\n' + '\n'.join(lines)
+
+
 def publication_prompt(
     storyboard: dict[str, Any],
     requirements: str = '',
@@ -764,6 +818,8 @@ def publication_prompt(
     history: list[dict[str, Any]] | None = None,
     project_description: str = '',
     existing_publication: dict[str, Any] | None = None,
+    instruction: str = '',
+    focus_option: dict[str, Any] | None = None,
 ) -> str:
     """Build multi-candidate publication copy prompt (titles, bodies, hashtags)."""
     n_t, n_b, n_h = (v if type(v := (counts or {}).get(k, 3)) is int and 1 <= v <= 10 else 3 for k in ('titles', 'bodies', 'hashtags'))
@@ -774,8 +830,14 @@ def publication_prompt(
     if len(hist) > 16000:
         hist = '（较早讨论已省略，以下保留末尾最新 16000 字）\n' + hist[-16000:].lstrip()
     existing_summary = _format_existing_publication(existing_publication)
+    focus_block = _format_focus_option(focus_option)
     return _join([
         f'请结合下面的知识漫画分镜、参考资料与作者讨论记录，生成可直接用于社交媒体发布的候选文案，严格输出符合 Schema 的 JSON：titles 恰好 {n_t} 条、bodies 恰好 {n_b} 条、hashtags 恰好 {n_h} 组。',
+        ('【陌生读者视角与防自嗨铁律】\n'
+         '- 标题面向还没点开漫画的陌生读者，严禁把漫画内部角色名（人物名字）或未看画就看不懂的局部道具、分格细节直接写进标题；标题须提炼信息流里一眼能代入的普适冲突、认知反差或真实提问，简短利落（优先 8～20 字）。\n'
+         '- 正文配合漫画延伸读者能带走的判断框架或共鸣，克制有质感，让陌生读者看完就能立刻明白这篇漫画为什么值得点开或收藏。'),
+        ('【方向锚定最高优先级】\n'
+         '- 若下方存在【作者指定的锚点候选】、【本轮整理要求】，或【作者构思与发布讨论记录】末尾作者与助手已敲定发布方向，全部生成的标题与正文均须围绕该已定方向做不同张力/层次的表达（如直击犀利 / 真实共鸣 / 留白反思），严禁忽略方向各自跑偏。'),
         ('【同源成套构思与自由混搭】\n'
          '- titles 与 bodies 的每一条都须填写简短清晰的 angle 切入角度（如「反常识追问」「踩坑复盘」「机制拆解」「现实对照」等）。\n'
          '- 第 k 条标题与第 k 条正文优先围绕同一个思考切入点成对构思、锋利呼应，避免为了“万金油混搭”把标题写得空泛软塌；同时保持每条标题、正文与标签组各自语义完整，支持作者在定稿时自由混搭。'),
@@ -789,4 +851,6 @@ def publication_prompt(
         '【作品分镜】\n' + stable_json(storyboard),
         f'【已有候选摘要（请提供新视角或更锋利的表达，避免重复车轱辘话）】\n{existing_summary}' if existing_summary else '',
         f'【作者附加发布要求】\n{r}' if (r := (requirements or '').strip()) else '',
+        focus_block,
+        f'【本轮整理要求（最高优先级，请严格落实）】\n{inst}' if (inst := (instruction or '').strip()) else '',
     ])
