@@ -1418,6 +1418,75 @@ class TestFullRESTFlowAndSSE(unittest.TestCase):
             self.assertEqual(st, 422, bad_payload)
             self.assertIn("error", body)
 
+    def test_chat_images_upload_and_authenticated_read(self) -> None:
+        st, w1 = self.h.json_req("POST", "/api/works", {"title": "HTTP 讨论附图测试"})
+        self.assertEqual(st, 200)
+        wid1 = w1["id"]
+        st, w2 = self.h.json_req("POST", "/api/works", {"title": "隔离对比作品"})
+        self.assertEqual(st, 200)
+        wid2 = w2["id"]
+
+        png_bytes = make_png_bytes((20, 90, 180))
+        png_b64 = base64.b64encode(png_bytes).decode("ascii")
+        png_data_url = f"data:image/png;base64,{png_b64}"
+
+        # 1. Image-only message (empty text) -> 200 with default prompt and persisted image meta
+        st, res1 = self.h.json_req(
+            "POST",
+            f"/api/works/{wid1}/messages",
+            {"text": "", "images": [{"name": "截图一.png", "data_base64": png_data_url}, {"name": "截图二.png", "data": png_b64}]},
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(res1["user_message"]["content"], "请看我发的图片，结合它聊聊想法。")
+        imgs = res1["user_message"]["meta"]["images"]
+        self.assertEqual(len(imgs), 2)
+        img_id = imgs[0]["id"]
+
+        # 2. Image-only omitting text key also succeeds
+        st, res2 = self.h.json_req(
+            "POST",
+            f"/api/works/{wid1}/messages",
+            {"images": [{"name": "无文案.png", "data_base64": png_data_url}]},
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(res2["user_message"]["content"], "请看我发的图片，结合它聊聊想法。")
+
+        # 3. Authenticated GET /api/works/{wid}/chat-images/{img_id} returns exact bytes + CSP; unauth -> 403; cross-work/bad -> 404
+        st, hdrs, raw = self.h.request("GET", f"/api/works/{wid1}/chat-images/{img_id}")
+        self.assertEqual(st, 200)
+        self.assertEqual(raw, png_bytes)
+        self.assertEqual(hdrs["content-type"], "image/png")
+        self.assertEqual(hdrs["content-security-policy"], EXPECTED_CSP)
+        self.assertEqual(hdrs["x-content-type-options"], "nosniff")
+
+        st, _, _ = self.h.request("GET", f"/api/works/{wid1}/chat-images/{img_id}", token=None)
+        self.assertEqual(st, 403)
+        st, _ = self.h.json_req("GET", f"/api/works/{wid2}/chat-images/{img_id}")
+        self.assertEqual(st, 404)
+        st, _ = self.h.json_req("GET", f"/api/works/{wid1}/chat-images/not-a-valid-id")
+        self.assertEqual(st, 404)
+
+        # Confirm references were NOT polluted
+        st, detail1 = self.h.json_req("GET", f"/api/works/{wid1}")
+        self.assertEqual(st, 200)
+        self.assertEqual(detail1["references"], [])
+
+        # 4. Malformed images payloads & text=None -> 422
+        for bad_payload in (
+            {"text": None, "images": [{"name": "a.png", "data_base64": png_data_url}]},
+            {"text": "hi", "images": "not-a-list"},
+            {"text": "hi", "images": ["not-a-dict"]},
+            {"text": "hi", "images": [{"name": "a.png"}]},
+            {"text": "hi", "images": [{"name": 123, "data_base64": png_data_url}]},
+            {"text": "hi", "images": [{"name": "a.png", "data_base64": "!!!not-base64!!!"}]},
+            {"text": "hi", "images": [{"name": "a.png", "data_base64": base64.b64encode(b"plain text").decode("ascii")}]},
+            {"text": "hi", "images": [{"name": f"{i}.png", "data_base64": png_data_url} for i in range(5)]},
+            {"text": "   ", "images": []},
+        ):
+            st, body = self.h.json_req("POST", f"/api/works/{wid1}/messages", bad_payload)
+            self.assertEqual(st, 422, bad_payload)
+            self.assertIn("error", body)
+
 
 class TestEntrypointRuntimeAndArchitecture(unittest.TestCase):
     def test_default_data_root_cross_platform(self) -> None:

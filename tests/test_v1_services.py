@@ -26,7 +26,12 @@ from comic_workbench.backend import (
     ExecutionRequest,
     ExecutionResult,
 )
-from comic_workbench.chat import ChatService
+from comic_workbench.chat import (
+    DEFAULT_CHAT_IMAGE_PROMPT,
+    MAX_CHAT_IMAGE_BYTES,
+    ChatService,
+    _validate_chat_image,
+)
 from comic_workbench.db import (
     ConflictError,
     Database,
@@ -1530,6 +1535,112 @@ class TestChatAndExportServices(BaseServiceTest):
             chat.generate_publication(work["id"], record_in_chat="yes")  # type: ignore[arg-type]
         with self.assertRaises(ValueError):
             chat.generate_publication(work["id"], focus_option={"mode": "refine", "text": ""})
+
+    def test_chat_images_validation_persistence_prompt_and_guards(self) -> None:
+        # 1. Pure stdlib image validator: PNG, JPEG (baseline + progressive), WebP (lossy/lossless/VP8X)
+        png_bytes = _make_img("PNG", (30, 120, 210), (48, 32))
+        jpg_buf = io.BytesIO()
+        Image.new("RGB", (40, 28), (180, 90, 40)).save(jpg_buf, format="JPEG", progressive=True)
+        jpg_bytes = jpg_buf.getvalue()
+        webp_lossy_buf = io.BytesIO()
+        Image.new("RGB", (36, 24), (70, 150, 90)).save(webp_lossy_buf, format="WEBP", lossless=False)
+        webp_lossy = webp_lossy_buf.getvalue()
+        webp_lossless_buf = io.BytesIO()
+        Image.new("RGB", (36, 24), (70, 150, 90)).save(webp_lossless_buf, format="WEBP", lossless=True)
+        webp_lossless = webp_lossless_buf.getvalue()
+        webp_vp8x_buf = io.BytesIO()
+        Image.new("RGBA", (32, 32), (70, 150, 90, 128)).save(webp_vp8x_buf, format="WEBP", icc_profile=b"\x00" * 16)
+        webp_vp8x = webp_vp8x_buf.getvalue()
+
+        self.assertEqual(_validate_chat_image(png_bytes), ("image/png", "png"))
+        self.assertEqual(_validate_chat_image(jpg_bytes), ("image/jpeg", "jpg"))
+        self.assertEqual(_validate_chat_image(webp_lossy), ("image/webp", "webp"))
+        self.assertEqual(_validate_chat_image(webp_lossless), ("image/webp", "webp"))
+        self.assertEqual(_validate_chat_image(webp_vp8x), ("image/webp", "webp"))
+
+        # Reject empty, non-image, GIF, truncated, oversized, and impossible dimensions
+        gif_buf = io.BytesIO()
+        Image.new("RGB", (16, 16), (10, 20, 30)).save(gif_buf, format="GIF")
+        zero_png = bytearray(png_bytes)
+        zero_png[16:24] = b"\x00" * 8
+        huge_dim_png = bytearray(png_bytes)
+        huge_dim_png[16:20] = (20000).to_bytes(4, "big")
+        for bad in (b"", b"not an image", gif_buf.getvalue(), png_bytes[:18], jpg_bytes[:10], b"RIFF\x10\x00\x00\x00WEBP", bytes(zero_png), bytes(huge_dim_png)):
+            with self.assertRaisesRegex(ValueError, "仅支持 PNG、JPEG、WebP"):
+                _validate_chat_image(bad)
+        with self.assertRaisesRegex(ValueError, "单张图片不能超过 8 MB"):
+            _validate_chat_image(png_bytes + b"\x00" * (MAX_CHAT_IMAGE_BYTES + 1))
+
+        # 2. Send image-only message (empty text -> DEFAULT_CHAT_IMAGE_PROMPT), persist to chat_images, zero ref pollution
+        backend = FakeBackend(lambda req, on_ev: ExecutionResult(text="已结合图片给出建议。", capabilities={"text"}))
+        chat = ChatService(self.db, backend, emit=self.emit)
+        w1 = self.library.create_work(title="看图讨论作品")
+        w2 = self.library.create_work(title="其他作品")
+
+        res1 = chat.send_message(w1["id"], "", images=[(png_bytes, "草图.png"), (webp_lossless, "配色参考.webp")])
+        self.assertEqual(res1["user_message"]["content"], DEFAULT_CHAT_IMAGE_PROMPT)
+        imgs_meta = res1["user_message"]["meta"]["images"]
+        self.assertEqual(len(imgs_meta), 2)
+        self.assertEqual([i["mime"] for i in imgs_meta], ["image/png", "image/webp"])
+        self.assertEqual([i["ext"] for i in imgs_meta], ["png", "webp"])
+        self.assertEqual([i["name"] for i in imgs_meta], ["草图.png", "配色参考.webp"])
+
+        req1 = backend.requests[-1]
+        self.assertEqual(len(req1.images), 2)
+        self.assertTrue(all(p.is_file() and f"works/{w1['id']}/chat_images/" in p.as_posix() for p in req1.images))
+        self.assertIn("【本轮作者附图】", req1.prompt)
+        self.assertIn("2 张讨论图片", req1.prompt)
+        self.assertIn("不会自动加入参考图", req1.prompt)
+        self.assertEqual(self.db.query_all("SELECT * FROM reference_images"), [])
+
+        # 3. Coexistence with attached candidate: candidate path precedes chat images
+        sb = chat.save_storyboard(w1["id"], _sample_spec())
+        cid = _insert_candidate(self.db, w1["id"], "p1", png_bytes, page_manuscript_sha256(sb["spec"], "p1"))
+        res2 = chat.send_message(
+            w1["id"], "结合草图帮我改这张画稿", candidate_id=cid, page_key="p1", images=[(jpg_bytes, "参考草图.jpg")],
+        )
+        self.assertIn("attachment", res2["user_message"]["meta"])
+        self.assertEqual(len(res2["user_message"]["meta"]["images"]), 1)
+        req2 = backend.requests[-1]
+        self.assertEqual(len(req2.images), 2)
+        self.assertIn(f"works/{w1['id']}/pages/p1/{cid}.png", req2.images[0].as_posix())
+        self.assertIn(f"works/{w1['id']}/chat_images/", req2.images[1].as_posix())
+        self.assertIn("排在审阅画稿之后", req2.prompt)
+
+        # 4. read_chat_image normal read + cross-work / invalid ID / trashed / tampered guards
+        img0 = imgs_meta[0]
+        raw_read, mime_read, fname_read = chat.read_chat_image(w1["id"], img0["id"])
+        self.assertEqual(raw_read, png_bytes)
+        self.assertEqual(mime_read, "image/png")
+        self.assertEqual(fname_read, "草图.png")
+
+        with self.assertRaises(NotFoundError):
+            chat.read_chat_image(w2["id"], img0["id"])
+        for bad_id in ("../etc/passwd", "not-hex", img0["id"].upper(), "0" * 32):
+            with self.assertRaises(NotFoundError):
+                chat.read_chat_image(w1["id"], bad_id)
+
+        # 5. Validation errors (over 4 images, total > 20 MB, empty text + no images, None text) leave zero orphan files
+        img_dir = self.db.safe_path(f"works/{w2['id']}/chat_images")
+        with self.assertRaisesRegex(ValueError, "最多附带 4 张"):
+            chat.send_message(w2["id"], "五张图", images=[(png_bytes, f"{i}.png") for i in range(5)])
+        big_png = png_bytes + b"\x00" * (6_000_000 - len(png_bytes))
+        with self.assertRaisesRegex(ValueError, "总大小不能超过 20 MB"):
+            chat.send_message(w2["id"], "超总上限", images=[(big_png, f"b{i}.png") for i in range(4)])
+        with self.assertRaisesRegex(ValueError, "消息内容不能为空"):
+            chat.send_message(w2["id"], "   ", images=[])
+        with self.assertRaisesRegex(ValueError, "消息内容不能为空"):
+            chat.send_message(w2["id"], None, images=[(png_bytes, "a.png")])  # type: ignore[arg-type]
+        self.assertFalse(img_dir.exists())
+
+        # Tampered image file -> ValueError; trashed work -> NotFoundError
+        saved_file = self.db.safe_path(f"works/{w1['id']}/chat_images/{img0['id']}.png")
+        saved_file.write_bytes(b"corrupted")
+        with self.assertRaisesRegex(ValueError, "校验失败"):
+            chat.read_chat_image(w1["id"], img0["id"])
+        self.library.delete_work(w1["id"])
+        with self.assertRaises(NotFoundError):
+            chat.read_chat_image(w1["id"], imgs_meta[1]["id"])
 
 
 class TestImportDAG(unittest.TestCase):

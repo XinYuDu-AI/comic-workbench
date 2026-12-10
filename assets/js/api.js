@@ -141,6 +141,7 @@ async function fetchBlobUrl(path) {
 export function loadAuthImage(imgEl, path) {
   if (!imgEl || !path) return Promise.resolve('');
   imgEl.dataset.authSrc = path;
+  if (path.startsWith('data:') || path.startsWith('blob:')) { imgEl.src = path; return Promise.resolve(path); }
   const cached = touchImageCache(path);
   if (cached !== null) {
     imgEl.src = cached;
@@ -177,6 +178,21 @@ export function readFileAsBase64(file) {
     r.onerror = () => reject(new Error('无法读取所选图片文件。'));
     r.readAsDataURL(file);
   });
+}
+
+const CHAT_IMG_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp']);
+const CHAT_IMG_EXT = /\.(?:png|jpe?g|webp)$/i;
+export async function readChatImages(files, curCount = 0) {
+  const added = [], errs = new Set();
+  for (const f of Array.from(files || [])) {
+    const type = String(f?.type || '').toLowerCase(), name = String(f?.name || '').trim();
+    if (!(CHAT_IMG_MIMES.has(type) || (!type && CHAT_IMG_EXT.test(name)))) { errs.add('仅支持 PNG、JPEG、WebP 格式的图片。'); continue; }
+    if ((Number(f?.size) || 0) > 8_000_000) { errs.add('单张图片不能超过 8 MB。'); continue; }
+    if (curCount + added.length >= 4) { errs.add('单条消息最多附带 4 张图片。'); break; }
+    try { added.push({ name: name || '粘贴截图.png', dataUrl: await readFileAsBase64(f) }); }
+    catch (e) { errs.add(e?.message || '无法读取所选图片文件。'); }
+  }
+  return { added, errors: [...errs] };
 }
 
 export function connectEvents(onEvent, onStatus = () => {}) {

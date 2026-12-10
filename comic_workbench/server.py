@@ -23,10 +23,10 @@ from .sse import SSEHub
 ASSETS = Path(__file__).resolve().parent.parent / "assets"
 JSON_CT, JS_CT = "application/json; charset=utf-8", "application/javascript; charset=utf-8"
 MAX_BODY, REF_BODY_MAX = 524_288, ((8_000_000 + 2) // 3) * 4 + 65_536
+CHAT_BODY_MAX = ((20_000_000 + 2) // 3) * 4 + 262_144
 _CSP = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; connect-src 'self'; frame-ancestors 'none'"
 STATIC_FILES: dict[str, str] = {
-    "index.html": "text/html; charset=utf-8",
-    "style.css": "text/css; charset=utf-8",
+    "index.html": "text/html; charset=utf-8", "style.css": "text/css; charset=utf-8",
     **{f"js/{n}.js": JS_CT for n in ("app", "api", "markdown", "sidebar", "chat", "storyboard", "gallery", "publication", "settings")},
 }
 
@@ -82,23 +82,31 @@ def _parse_fingerprint(raw_query: str) -> str | None:
     return None if not vals else (vals[0] if len(vals) == 1 and vals[0] else _bad("导出校验参数无效。"))
 
 
-def _decode_b64_image(raw: Any) -> bytes:
+def _decode_b64_image(raw: Any, label: str = "参考图") -> bytes:
     if not isinstance(raw, str) or not (text := raw.strip()):
-        _bad("缺少参考图数据。")
+        _bad(f"缺少{label}数据。")
     if text.startswith("data:") and ";base64," in text:
         text = text.split(";base64,", 1)[1]
     try:
         return base64.b64decode(text, validate=True)
     except (binascii.Error, ValueError) as exc:
-        raise ValueError("参考图编码无效。") from exc
+        raise ValueError(f"{label}编码无效。") from exc
+
+
+def _parse_chat_images(p: dict[str, Any]) -> list[tuple[bytes, str]] | None:
+    if "images" not in p or p["images"] is None:
+        return None
+    if not isinstance(items := p["images"], list):
+        _bad("参数 images 必须是数组。")
+    if len(items) > 4:
+        _bad("单条消息最多附带 4 张图片。")
+    return [(_decode_b64_image(it["data_base64"] if "data_base64" in it else it.get("data"), "图片"), _opt_str(it, "name", "")) if isinstance(it, dict) else _bad("每张图片必须是对象。") for it in items]
 
 
 def _add_reference(app: WorkbenchApp, owner_type: str, owner_id: str, p: dict[str, Any]) -> dict[str, Any]:
     use_mode = _opt_str(p, "use_mode", "appearance")
     if _opt_bool(p, "adopt", False) or ("source_work_id" in p and "data_base64" not in p and "data" not in p):
-        return app.library.adopt_page_as_reference(
-            owner_type, owner_id, _req_str(p, "source_work_id"), _req_str(p, "source_page_key"), use_mode=use_mode
-        )
+        return app.library.adopt_page_as_reference(owner_type, owner_id, _req_str(p, "source_work_id"), _req_str(p, "source_page_key"), use_mode=use_mode)
     raw = _decode_b64_image(p["data_base64"] if "data_base64" in p else p.get("data"))
     return app.library.add_reference_image(owner_type, owner_id, raw, _opt_str(p, "name", ""), use_mode=use_mode)
 
@@ -175,10 +183,7 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
         sub_id, q = self.server.hub.subscribe()
         try:
             self.send_response(200)
-            for k, v in (
-                ("Content-Type", "text/event-stream; charset=utf-8"), ("Cache-Control", "no-cache, no-store"),
-                ("Connection", "keep-alive"), ("X-Content-Type-Options", "nosniff"), ("Content-Security-Policy", _CSP),
-            ):
+            for k, v in (("Content-Type", "text/event-stream; charset=utf-8"), ("Cache-Control", "no-cache, no-store"), ("Connection", "keep-alive"), ("X-Content-Type-Options", "nosniff"), ("Content-Security-Policy", _CSP)):
                 self.send_header(k, v)
             self.end_headers()
             self.wfile.write(b": connected\n\n")
@@ -243,13 +248,13 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
             return self.send_data(200, fn())
         match parts:
             case ["api", "references", ref_id, "image"]:
-                data, mime, name = app.library.read_reference_image(ref_id)
-                self.send_data(200, data, mime, name)
+                self.send_data(200, *app.library.read_reference_image(ref_id))
             case ["api", "works", wid]:
                 self.send_data(200, app.get_work_detail(wid))
             case ["api", "works", wid, "candidates", cid, "image"]:
-                data, mime, name = app.pipeline.read_candidate_image(wid, cid)
-                self.send_data(200, data, mime, name)
+                self.send_data(200, *app.pipeline.read_candidate_image(wid, cid))
+            case ["api", "works", wid, "chat-images", img_id]:
+                self.send_data(200, *app.chat.read_chat_image(wid, img_id))
             case _:
                 self._err(404, "没有这个操作。")
 
@@ -269,7 +274,7 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
             case ["api", "works"]:
                 return (lambda p: app.library.create_work(title=_opt_str(p, "title", "未命名主题"), project_id=_opt_str(p, "project_id", None))), MAX_BODY, True
             case ["api", "works", wid, "messages"]:
-                return (lambda p: app.chat.send_message(wid, _req_str(p, "text"), candidate_id=_opt_str(p, "candidate_id", ""), page_key=_opt_str(p, "page_key", ""), publication_context=_opt_dict(p, "publication_context"))), MAX_BODY, False
+                return (lambda p: app.chat.send_message(wid, _opt_str(p, "text", ""), candidate_id=_opt_str(p, "candidate_id", ""), page_key=_opt_str(p, "page_key", ""), publication_context=_opt_dict(p, "publication_context"), images=_parse_chat_images(p))), CHAT_BODY_MAX, False
             case ["api", "works", wid, "storyboard", "generate"]:
                 return (lambda p: app.chat.generate_storyboard(wid, _opt_str(p, "instruction", ""))), MAX_BODY, True
             case ["api", "works", wid, "storyboard", "pages", pk, "rewrite"]:

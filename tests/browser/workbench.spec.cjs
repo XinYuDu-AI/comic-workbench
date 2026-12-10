@@ -2043,6 +2043,95 @@ test('desktop and narrow 390x844 assistant bubble styling and rich markdown (nes
   }
 });
 
+test('desktop & narrow chat supports sending images via picker and paste, lightbox preview, persistence across reload, and zero ref pollution', async ({ page }) => {
+  test.skip(!writable, 'Only mutate isolated fixture library');
+  const createdRes = await page.request.post(`${session.base}/api/works`, { headers, data: { title: '讨论区发图回归', project_id: null } });
+  expect(createdRes.ok()).toBeTruthy();
+  const workId = (await createdRes.json()).id;
+  const pngB64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC';
+  const pngBuf = Buffer.from(pngB64, 'base64');
+
+  try {
+    const errors = await openWorkbench(page);
+    await page.locator(`#libraryNav button[data-work-id="${workId}"]`).click();
+    await expect(page.locator('#workTitle')).toHaveText('讨论区发图回归');
+    await expect(page.locator('#sendDiscussBtn')).toBeDisabled();
+    await expect(page.locator('#composerImages')).toBeHidden();
+
+    // 1. Pick 2 images via #chatImageFile -> preview shows 2 thumbs, open lightbox on first, then remove one
+    await page.locator('#chatImageFile').setInputFiles([
+      { name: 'sketch-a.png', mimeType: 'image/png', buffer: pngBuf },
+      { name: 'sketch-b.png', mimeType: 'image/png', buffer: pngBuf },
+    ]);
+    await expect(page.locator('#composerImages')).toBeVisible();
+    await expect(page.locator('#composerImages .composer-img-item')).toHaveCount(2);
+    await expect(page.locator('#sendDiscussBtn')).toBeEnabled();
+
+    await page.locator('#composerImages .composer-img-thumb').first().click();
+    await expect(page.locator('#lightboxDialog')).toBeVisible();
+    await expect.poll(() => page.locator('#lightboxImg').evaluate((i) => i.complete && i.naturalWidth > 0)).toBeTruthy();
+    await page.locator('#lightboxCloseBtn').click();
+    await expect(page.locator('#lightboxDialog')).toBeHidden();
+
+    await page.locator('#composerImages .composer-img-rm').first().click();
+    await expect(page.locator('#composerImages .composer-img-item')).toHaveCount(1);
+
+    // 2. Paste a screenshot image into #composerInput -> preview increases to 2
+    await page.locator('#composerInput').focus();
+    await page.evaluate((b64) => {
+      const bin = atob(b64);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+      const file = new File([bytes], 'pasted-shot.png', { type: 'image/png' });
+      const dt = new DataTransfer();
+      dt.items.add(file);
+      const ev = new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true });
+      document.getElementById('composerInput').dispatchEvent(ev);
+    }, pngB64);
+    await expect(page.locator('#composerImages .composer-img-item')).toHaveCount(2);
+
+    // 3. Send image-only (blank text) -> default prompt, user bubble renders 2 thumbs, assistant confirms seeing 2 images
+    await expect(page.locator('#composerInput')).toHaveValue('');
+    await page.locator('#sendDiscussBtn').click();
+    await expect(page.locator('#composerImages')).toBeHidden();
+
+    const userMsg = page.locator('#messages .message.user').last();
+    await expect(userMsg.locator('.body')).toContainText('请看我发的图片，结合它聊聊想法。');
+    await expect(userMsg.locator('.msg-img-thumb')).toHaveCount(2);
+    await expect.poll(() => userMsg.locator('.msg-img-thumb').evaluateAll((imgs) => imgs.length === 2 && imgs.every((i) => i.complete && i.naturalWidth > 0))).toBeTruthy();
+
+    const assistantMsg = page.locator('#messages .message.assistant .body.md-body').last();
+    await expect(assistantMsg).toContainText('已收到你发来的 2 张讨论图片', { timeout: 15000 });
+
+    // 4. Click persisted user bubble thumb -> opens lightbox with loaded blob image
+    await userMsg.locator('.msg-img-thumb').first().click();
+    await expect(page.locator('#lightboxDialog')).toBeVisible();
+    await expect.poll(() => page.locator('#lightboxImg').evaluate((i) => i.complete && i.naturalWidth > 0 && i.src.startsWith('blob:'))).toBeTruthy();
+    await page.locator('#lightboxCloseBtn').click();
+    await expect(page.locator('#lightboxDialog')).toBeHidden();
+
+    // 5. Reload page -> persisted chat images still load cleanly, and work references remain empty
+    await page.reload();
+    await expect(page.locator('#connectionStatus')).toContainText('Codex 已连接');
+    await page.locator(`#libraryNav button[data-work-id="${workId}"]`).click();
+    const reloadedThumbs = page.locator('#messages .message.user .msg-img-thumb');
+    await expect(reloadedThumbs).toHaveCount(2);
+    await expect.poll(() => reloadedThumbs.evaluateAll((imgs) => imgs.length === 2 && imgs.every((i) => i.complete && i.naturalWidth > 0 && i.src.startsWith('blob:')))).toBeTruthy();
+
+    const detail = await apiGet(page.request, `/api/works/${encodeURIComponent(workId)}`);
+    expect(detail.references).toHaveLength(0);
+
+    // 6. Narrow 390x844 viewport -> zero horizontal overflow
+    await page.setViewportSize({ width: 390, height: 844 });
+    const overflow = await page.evaluate(() => ({ sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth }));
+    expect(overflow.sw).toBeLessThanOrEqual(overflow.cw);
+    expect(errors).toEqual([]);
+  } finally {
+    await page.request.delete(`${session.base}/api/works/${encodeURIComponent(workId)}`, { headers });
+    await page.request.post(`${session.base}/api/trash/empty`, { headers, data: { kind: 'work', id: workId } });
+  }
+});
+
 test('exit button cleanly shuts down isolated server', async ({ page }) => {
   test.skip(!writable, 'Only shut down isolated fixture server');
   const errors = await openWorkbench(page);

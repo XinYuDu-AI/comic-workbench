@@ -1,17 +1,14 @@
-import { api, clear, el, loadAuthImage, readFileAsBase64, renderRefGrid, reqId } from './api.js';
+import { api, clear, el, loadAuthImage, readChatImages, readFileAsBase64, renderRefGrid, reqId } from './api.js';
 import { renderMarkdownInto } from './markdown.js';
 
 const $ = (id) => document.getElementById(id);
 const KIND_LABELS = { draw: '正在绘制整页漫画', revise: '正在定向修订页面', redraw: '正在重画该页', check: '正在核对文字与画面' };
 const DEFAULT_ATTACH_PROMPT = '请帮我诊断这张画稿的问题，并给出具体修改方案。';
+const DEFAULT_CHAT_IMG_PROMPT = '请看我发的图片，结合它聊聊想法。';
 const DEFAULT_PUB_REFINE_PROMPT = '请帮我打磨这条发布文案，聊聊更好的切入角度和改写方向。';
 const DEFAULT_PUB_GEN_REFINE_TEXT = '请围绕这条参考候选，帮我打磨并整理新的发布文案候选。';
 const DEFAULT_PUB_GEN_TEXT = '请结合讨论记录与分镜，整理发布文案候选。';
-const ACTION_MODE_LABELS = {
-  revise: '建议：按方案局部微调',
-  clean_redraw: '建议：不改分镜，带说明干净重画',
-  rewrite_and_redraw: '建议：更新本页分镜并干净重画',
-};
+const ACTION_MODE_LABELS = { revise: '建议：按方案局部微调', clean_redraw: '建议：不改分镜，带说明干净重画', rewrite_and_redraw: '建议：更新本页分镜并干净重画' };
 const EFFORT_OPTS = [['low', 'low'], ['medium', 'medium'], ['high', 'high (recommended)'], ['xhigh', 'xhigh']];
 const FOLLOW_THRESHOLD = 32;
 const normEffort = (v) => (EFFORT_OPTS.some(([k]) => k === v) ? v : 'high');
@@ -27,9 +24,22 @@ const pubFocusLabel = (pf) => {
   const short = shortPubText(pf.text);
   return short ? `打磨 ${pf.label || '发布候选'}：「${short}」` : `打磨 ${pf.label || '发布候选'}`;
 };
-const userBubble = (text, att = null, pubFocus = null) => {
+const userBubble = (text, att = null, pubFocus = null, imgs = null, wid = null, onZoom = null) => {
   const tagText = att ? attLabel(att) : (pubFocus ? pubFocusLabel(pubFocus) : '');
-  return el('article', { className: 'message user' }, el('div', { className: 'author', text: '你' }), tagText ? el('div', { className: 'msg-attachment', text: tagText }) : null, el('div', { className: 'body', text }));
+  let imgBox = null;
+  if (Array.isArray(imgs) && imgs.length) {
+    imgBox = el('div', { className: 'msg-images' });
+    for (const im of imgs) {
+      const alt = im?.name || '讨论图片';
+      if (im?.dataUrl) imgBox.append(el('img', { className: 'msg-img-thumb', src: im.dataUrl, alt, onClick: () => onZoom?.(im.dataUrl, alt) }));
+      else if (im?.id && wid) {
+        const u = `/api/works/${encodeURIComponent(wid)}/chat-images/${encodeURIComponent(im.id)}`;
+        const node = el('img', { className: 'msg-img-thumb', alt, onClick: () => onZoom?.(u, alt) });
+        loadAuthImage(node, u); imgBox.append(node);
+      }
+    }
+  }
+  return el('article', { className: 'message user' }, el('div', { className: 'author', text: '你' }), tagText ? el('div', { className: 'msg-attachment', text: tagText }) : null, imgBox, el('div', { className: 'body', text }));
 };
 const stripStreamMarkers = (raw) => String(raw || '')
   .replace(/(?:\r?\n)*\[\[\s*(?:TITLE|ACTION)\s*[:：][\s\S]*$/u, '')
@@ -38,7 +48,10 @@ const stripStreamMarkers = (raw) => String(raw || '')
 
 export function createChat(cb) {
   const messagesEl = $('messages'), composerEl = $('composerInput'), projectBadge = $('composerProject');
-  const attachEl = $('composerAttachment'), pubHintEl = $('composerPubHint'), modelSel = $('composerModelSelect'), effortSel = $('composerEffortSelect');
+  const attachEl = $('composerAttachment'), imgsEl = $('composerImages'), pubHintEl = $('composerPubHint');
+  const modelSel = $('composerModelSelect'), effortSel = $('composerEffortSelect');
+  const chatImgFile = $('chatImageFile'), attachImgBtn = $('attachChatImgBtn');
+  const composeBox = composerEl.closest?.('.compose-box') || composerEl.parentNode;
   const DEFAULT_COMPOSER_PH = composerEl.placeholder || '输入想画的知识主题、修改意见或分镜想法…';
   const draftStatus = $('draftStatus'), sendBtn = $('sendDiscussBtn'), sbBtn = $('generateStoryboardBtn'), pubBtn = $('generatePublicationBtn');
   const matInput = $('materialsInput'), matStatus = $('materialsStatus'), saveMatBtn = $('saveMaterialsBtn');
@@ -47,7 +60,8 @@ export function createChat(cb) {
 
   let workId = null, sending = false, acting = false, hasStoryboard = false, streamText = '', streamNode = null, streamRaf = null, draftTimer = null;
   let lastSavedDraft = '', lastSavedMaterials = '', activeJobs = [], allPagesBusy = false;
-  let draftDirty = false, matDirty = false, pendingUserText = '', pendingAttachment = null, pendingPubFocus = null, attachedCand = null, pubContext = null, lastMsgCount = 0;
+  let draftDirty = false, matDirty = false, pendingUserText = '', pendingAttachment = null, pendingPubFocus = null;
+  let pendingImages = [], pendingSentImages = [], attachedCand = null, pubContext = null, lastMsgCount = 0;
   let currentSettings = null, availableModels = [], desiredConfig = null, saveSeq = 0, pendingSettingsSave = null;
   let activityState = null, activityTimer = null;
   let autoFollow = true, lastScrollTop = 0, syncingScroll = false;
@@ -175,45 +189,38 @@ export function createChat(cb) {
     if (!attachedCand || !workId) { attachEl.hidden = true; return; }
     attachEl.hidden = false;
     const imgPath = `/api/works/${encodeURIComponent(workId)}/candidates/${encodeURIComponent(attachedCand.candidateId)}/image`;
-    const label = attLabel(attachedCand);
-    const thumb = el('img', {
-      className: 'composer-att-thumb', alt: `${attachedCand.displayMark || attachedCand.pageKey} 画稿缩略图`,
-      onClick: () => cb.onOpenLightbox?.(imgPath, `${attachedCand.displayMark || attachedCand.pageKey} · ${attachedCand.versionLabel}`),
-    });
+    const thumb = el('img', { className: 'composer-att-thumb', alt: `${attachedCand.displayMark || attachedCand.pageKey} 画稿缩略图`, onClick: () => cb.onOpenLightbox?.(imgPath, `${attachedCand.displayMark || attachedCand.pageKey} · ${attachedCand.versionLabel}`) });
     loadAuthImage(thumb, imgPath);
-    attachEl.append(
-      thumb,
-      el('span', { className: 'composer-att-label', text: label }),
-      el('button', {
-        type: 'button', className: 'sm quiet', text: '移除', 'aria-label': '移除所附画稿', disabled: sending || acting || isPubGenBusy(),
-        onClick: () => { attachedCand = null; renderAttachment(); syncButtons(); },
-      }),
-    );
+    attachEl.append(thumb, el('span', { className: 'composer-att-label', text: attLabel(attachedCand) }), el('button', { type: 'button', className: 'sm quiet', text: '移除', 'aria-label': '移除所附画稿', disabled: sending || acting || isPubGenBusy(), onClick: () => { attachedCand = null; renderAttachment(); syncButtons(); } }));
+  }
+
+  function renderPendingImages() {
+    if (!imgsEl) return;
+    clear(imgsEl);
+    if (!pendingImages.length) { imgsEl.hidden = true; return; }
+    imgsEl.hidden = false;
+    const locked = sending || acting || isPubGenBusy();
+    pendingImages.forEach((im, idx) => imgsEl.append(el('div', { className: 'composer-img-item' },
+      el('img', { className: 'composer-img-thumb', src: im.dataUrl, alt: im.name, onClick: () => cb.onOpenLightbox?.(im.dataUrl, im.name) }),
+      el('button', { type: 'button', className: 'composer-img-rm', text: '×', 'aria-label': `移除图片 ${im.name}`, disabled: locked, onClick: () => { pendingImages.splice(idx, 1); renderPendingImages(); syncButtons(); } }),
+    )));
+  }
+  const syncComposerBars = () => { renderAttachment(); renderPendingImages(); renderPubHint(); };
+  async function addChatImages(files) {
+    if (sending || acting || isPubGenBusy() || !files?.length) return;
+    const { added, errors } = await readChatImages(files, pendingImages.length);
+    if (added.length) { pendingImages.push(...added); renderPendingImages(); syncButtons(); }
+    if (errors.length) cb.onNotify(errors.join(' '), 'error');
   }
 
   function renderPubHint() {
-    if (!pubContext || !workId) {
-      if (pubHintEl) { clear(pubHintEl); pubHintEl.hidden = true; }
-      composerEl.placeholder = DEFAULT_COMPOSER_PH;
-      return;
-    }
+    if (!pubContext || !workId) { if (pubHintEl) { clear(pubHintEl); pubHintEl.hidden = true; } composerEl.placeholder = DEFAULT_COMPOSER_PH; return; }
     const isRefine = pubContext.mode === 'refine' && pubContext.text;
-    const hintText = isRefine
-      ? `正在打磨 ${pubContext.label || '发布候选'}：「${shortPubText(pubContext.text)}」 · 发消息和助手共创，或点「整理发布文案」围绕它落稿`
-      : '正在讨论发布方向：输入你的真实看法点「发送讨论」，聊定后点「整理发布文案」落稿';
-    composerEl.placeholder = isRefine
-      ? '输入你想调整的方向、语气或补充观点（留空可直接发送讨论或整理落稿）…'
-      : '写下你对这篇漫画的真实看法、想打动的读者或想避开的套路…';
+    const hintText = isRefine ? `正在打磨 ${pubContext.label || '发布候选'}：「${shortPubText(pubContext.text)}」 · 发消息和助手共创，或点「整理发布文案」围绕它落稿` : '正在讨论发布方向：输入你的真实看法点「发送讨论」，聊定后点「整理发布文案」落稿';
+    composerEl.placeholder = isRefine ? '输入你想调整的方向、语气或补充观点（留空可直接发送讨论或整理落稿）…' : '写下你对这篇漫画的真实看法、想打动的读者或想避开的套路…';
     if (!pubHintEl) return;
-    clear(pubHintEl);
-    pubHintEl.hidden = false;
-    pubHintEl.append(
-      el('span', { className: 'composer-pub-hint-text', text: hintText }),
-      el('button', {
-        type: 'button', className: 'sm quiet', text: '关闭', 'aria-label': '关闭发布讨论提示', disabled: sending || acting || isPubGenBusy(),
-        onClick: () => { pubContext = null; renderPubHint(); syncButtons(); },
-      }),
-    );
+    clear(pubHintEl); pubHintEl.hidden = false;
+    pubHintEl.append(el('span', { className: 'composer-pub-hint-text', text: hintText }), el('button', { type: 'button', className: 'sm quiet', text: '关闭', 'aria-label': '关闭发布讨论提示', disabled: sending || acting || isPubGenBusy(), onClick: () => { pubContext = null; renderPubHint(); syncButtons(); } }));
   }
 
   function attachCandidate(info) {
@@ -228,41 +235,25 @@ export function createChat(cb) {
     const targetId = workId, pk = act.page_key, cid = act.candidate_id || '';
     const posNote = String(act.positive_instruction || '').trim();
     const rwInst = String(act.storyboard_rewrite_instruction || '').trim() || posNote;
-    acting = true; syncButtons(); renderAttachment(); renderPubHint();
+    acting = true; syncButtons(); syncComposerBars();
     try {
       if (pendingSettingsSave) await pendingSettingsSave.catch(() => {});
       if (mode === 'revise') {
-        await api('POST', `/api/works/${encodeURIComponent(targetId)}/pages/${encodeURIComponent(pk)}/revise`, {
-          candidate_id: cid, selected_issue_ids: [], note: posNote, request_id: reqId(),
-        });
-        cb.onNotify(`已按方案发起页面 ${pk} 的局部微调。`, 'good');
-        cb.onSwitchTab?.('gallery'); await cb.onRefreshWork();
+        await api('POST', `/api/works/${encodeURIComponent(targetId)}/pages/${encodeURIComponent(pk)}/revise`, { candidate_id: cid, selected_issue_ids: [], note: posNote, request_id: reqId() });
+        cb.onNotify(`已按方案发起页面 ${pk} 的局部微调。`, 'good'); cb.onSwitchTab?.('gallery'); await cb.onRefreshWork();
       } else if (mode === 'clean_redraw') {
-        await api('POST', `/api/works/${encodeURIComponent(targetId)}/pages/${encodeURIComponent(pk)}/redraw`, {
-          note: posNote, source_candidate_id: cid, request_id: reqId(),
-        });
-        cb.onNotify(`已按方案发起页面 ${pk} 的干净重画。`, 'good');
-        cb.onSwitchTab?.('gallery'); await cb.onRefreshWork();
+        await api('POST', `/api/works/${encodeURIComponent(targetId)}/pages/${encodeURIComponent(pk)}/redraw`, { note: posNote, source_candidate_id: cid, request_id: reqId() });
+        cb.onNotify(`已按方案发起页面 ${pk} 的干净重画。`, 'good'); cb.onSwitchTab?.('gallery'); await cb.onRefreshWork();
       } else if (mode === 'rewrite_and_redraw') {
         startActivity('rewrite', `正在改写 ${pk} 分镜`, '正在连接创作助手…', targetId);
         await api('POST', `/api/works/${encodeURIComponent(targetId)}/storyboard/pages/${encodeURIComponent(pk)}/rewrite`, { instruction: rwInst });
-        stopActivity();
-        cb.onStoryboardResetDirty?.();
-        try {
-          await api('POST', `/api/works/${encodeURIComponent(targetId)}/pages/${encodeURIComponent(pk)}/redraw`, {
-            source_candidate_id: cid, request_id: reqId(),
-          });
-        } catch (err) {
-          cb.onNotify(`本页分镜已更新，但发起重画失败：${err.message}`, 'error');
-          await cb.onRefreshWork();
-          return;
-        }
-        cb.onNotify(`已更新页面 ${pk} 分镜并开始干净重画。`, 'good');
-        cb.onSwitchTab?.('gallery'); await cb.onRefreshWork();
+        stopActivity(); cb.onStoryboardResetDirty?.();
+        try { await api('POST', `/api/works/${encodeURIComponent(targetId)}/pages/${encodeURIComponent(pk)}/redraw`, { source_candidate_id: cid, request_id: reqId() }); }
+        catch (err) { cb.onNotify(`本页分镜已更新，但发起重画失败：${err.message}`, 'error'); await cb.onRefreshWork(); return; }
+        cb.onNotify(`已更新页面 ${pk} 分镜并开始干净重画。`, 'good'); cb.onSwitchTab?.('gallery'); await cb.onRefreshWork();
       }
-    } catch (err) {
-      cb.onNotify(err.message, 'error');
-    } finally { if (activityState?.kind === 'rewrite') stopActivity(); acting = false; syncButtons(); renderAttachment(); renderPubHint(); }
+    } catch (err) { cb.onNotify(err.message, 'error'); }
+    finally { if (activityState?.kind === 'rewrite') stopActivity(); acting = false; syncButtons(); syncComposerBars(); }
   }
 
   function renderActionProposal(act) {
@@ -307,17 +298,14 @@ export function createChat(cb) {
     }
     for (const m of messages) {
       if (m.role === 'user') {
-        messagesEl.append(userBubble(m.content, m.meta?.attachment || null, m.meta?.publication_focus || null));
+        messagesEl.append(userBubble(m.content, m.meta?.attachment || null, m.meta?.publication_focus || null, m.meta?.images || null, workId, cb.onOpenLightbox));
       } else {
         const body = el('div', { className: 'body md-body' });
         renderMarkdownInto(body, m.content);
-        messagesEl.append(el('article', { className: `message ${m.role}` },
-          el('div', { className: 'author', text: '创作助手' }), body,
-          m.meta?.action ? renderActionProposal(m.meta.action) : null,
-        ));
+        messagesEl.append(el('article', { className: `message ${m.role}` }, el('div', { className: 'author', text: '创作助手' }), body, m.meta?.action ? renderActionProposal(m.meta.action) : null));
       }
     }
-    if (hasPending) messagesEl.append(userBubble(pendingUserText, pendingAttachment, pendingPubFocus));
+    if (hasPending) messagesEl.append(userBubble(pendingUserText, pendingAttachment, pendingPubFocus, pendingSentImages, workId, cb.onOpenLightbox));
     if (streamText) {
       const visible = stripStreamMarkers(streamText);
       if (visible) renderMarkdownInto(ensureStreamNode(), visible);
@@ -444,14 +432,11 @@ export function createChat(cb) {
 
   const syncButtons = () => {
     const busy = sending || acting || isPubGenBusy();
-    const hasText = Boolean(composerEl.value.trim()), hasMat = Boolean(matInput.value.trim());
-    sendBtn.disabled = busy || (!hasText && !attachedCand && pubContext?.mode !== 'refine');
+    const hasText = Boolean(composerEl.value.trim()), hasMat = Boolean(matInput.value.trim()), hasImgs = pendingImages.length > 0;
+    sendBtn.disabled = busy || (!hasText && !hasImgs && !attachedCand && pubContext?.mode !== 'refine');
+    if (attachImgBtn) attachImgBtn.disabled = busy || pendingImages.length >= 4;
     sbBtn.disabled = busy || (!workId && !hasText && !hasMat);
-    if (pubBtn) {
-      pubBtn.hidden = !hasStoryboard;
-      pubBtn.textContent = isPubGenBusy() ? '整理中…' : '整理发布文案';
-      pubBtn.disabled = busy || !workId || !hasStoryboard || isExtPubBusy();
-    }
+    if (pubBtn) { pubBtn.hidden = !hasStoryboard; pubBtn.textContent = isPubGenBusy() ? '整理中…' : '整理发布文案'; pubBtn.disabled = busy || !workId || !hasStoryboard || isExtPubBusy(); }
     saveMatBtn.disabled = busy || (!workId && !hasMat);
     uploadRefBtn.disabled = busy || (!workId && !refFile?.files?.length);
     for (const { btn, pageKey } of actionButtons) btn.disabled = Boolean(busy || isPageBusy(pageKey));
@@ -459,7 +444,7 @@ export function createChat(cb) {
 
   function render(detail) {
     const nextId = detail?.work?.id || null, switched = nextId !== workId;
-    if (switched) { clearDraftTimer(); clearStream(); stopActivity(); autoFollow = true; pendingUserText = ''; pendingAttachment = null; pendingPubFocus = null; attachedCand = null; pubContext = null; lastMsgCount = 0; progressByJob.clear(); busyPagesByJob.clear(); activeJobs = []; if (refFile) refFile.value = ''; }
+    if (switched) { clearDraftTimer(); clearStream(); stopActivity(); autoFollow = true; pendingUserText = ''; pendingAttachment = null; pendingPubFocus = null; pendingImages = []; pendingSentImages = []; attachedCand = null; pubContext = null; lastMsgCount = 0; progressByJob.clear(); busyPagesByJob.clear(); activeJobs = []; if (refFile) refFile.value = ''; if (chatImgFile) chatImgFile.value = ''; }
     workId = nextId;
     if (switched && workId && pubGenWorks.has(workId)) startActivity('publication', '正在整理发布文案', '正在整合分镜与讨论脉络…', workId);
     hasStoryboard = Boolean(detail?.storyboard);
@@ -510,7 +495,7 @@ export function createChat(cb) {
     renderInteractions(detail?.pending_interactions || []);
     const msgs = detail?.messages || [];
     if (!pendingUserText) lastMsgCount = msgs.length;
-    renderMessages(msgs, switched); renderAttachment(); renderPubHint(); syncButtons();
+    renderMessages(msgs, switched); syncComposerBars(); syncButtons();
   }
 
   async function saveDraftNow() {
@@ -568,50 +553,69 @@ export function createChat(cb) {
   refFile?.addEventListener('change', syncButtons);
   composerEl.addEventListener('blur', () => { if (draftTimer) { clearDraftTimer(); saveDraftNow(); } });
   composerEl.addEventListener('keydown', (e) => { if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !sendBtn.disabled) { e.preventDefault(); handleDiscuss(); } });
+  composerEl.addEventListener('paste', (e) => {
+    const cd = e.clipboardData;
+    if (!cd) return;
+    const files = [];
+    for (const it of cd.items || []) if (it.kind === 'file' && String(it.type || '').startsWith('image/')) { const f = it.getAsFile?.(); if (f) files.push(f); }
+    if (!files.length) for (const f of cd.files || []) if (String(f?.type || '').startsWith('image/')) files.push(f);
+    if (files.length) { e.preventDefault(); addChatImages(files); }
+  });
+  attachImgBtn?.addEventListener('click', () => { if (!attachImgBtn.disabled) chatImgFile?.click(); });
+  chatImgFile?.addEventListener('change', async () => { const files = [...(chatImgFile.files || [])]; chatImgFile.value = ''; await addChatImages(files); });
+  if (composeBox) {
+    let dragDepth = 0;
+    const hasFiles = (e) => { const t = e.dataTransfer?.types; return !t || [...t].includes('Files'); };
+    const setDrag = (on) => { if (composeBox.classList) composeBox.classList.toggle('drag-over', on); else composeBox.className = on ? 'compose-box drag-over' : 'compose-box'; };
+    composeBox.addEventListener('dragenter', (e) => { if (hasFiles(e)) { dragDepth += 1; setDrag(true); } });
+    composeBox.addEventListener('dragover', (e) => { if (hasFiles(e)) { e.preventDefault(); setDrag(true); } });
+    composeBox.addEventListener('dragleave', () => { dragDepth = Math.max(0, dragDepth - 1); if (!dragDepth) setDrag(false); });
+    composeBox.addEventListener('drop', (e) => { dragDepth = 0; setDrag(false); const files = [...(e.dataTransfer?.files || [])]; if (files.length) { e.preventDefault(); addChatImages(files); } });
+  }
   modelSel?.addEventListener('change', () => saveSettingsPatch({ model: modelSel.value }));
   effortSel?.addEventListener('change', () => { const eff = normEffort(effortSel.value); effortSel.dataset.val = eff; return saveSettingsPatch({ reasoning_effort: eff }); });
 
   async function handleDiscuss() {
-    const rawText = composerEl.value.trim(), hadWork = Boolean(workId), sentAtt = attachedCand, sentPub = pubContext;
-    if (sending || acting || isPubGenBusy() || (!rawText && !sentAtt && sentPub?.mode !== 'refine')) return;
-    const text = rawText || (sentAtt ? DEFAULT_ATTACH_PROMPT : DEFAULT_PUB_REFINE_PROMPT);
-    clearDraftTimer(); sending = true; clearStream(); syncButtons(); renderAttachment(); renderPubHint();
+    const rawText = composerEl.value.trim(), hadWork = Boolean(workId), sentAtt = attachedCand, sentPub = pubContext, sentImgs = pendingImages.slice();
+    if (sending || acting || isPubGenBusy() || (!rawText && !sentImgs.length && !sentAtt && sentPub?.mode !== 'refine')) return;
+    const text = rawText || (sentAtt ? DEFAULT_ATTACH_PROMPT : (sentImgs.length ? DEFAULT_CHAT_IMG_PROMPT : DEFAULT_PUB_REFINE_PROMPT));
+    clearDraftTimer(); sending = true; clearStream(); syncButtons(); syncComposerBars();
     let optimisticShown = false;
     try {
       if (pendingSettingsSave) await pendingSettingsSave.catch(() => {});
       const targetId = await ensureWorkReady();
       await flushMaterialsIfNeeded(hadWork, targetId);
-      draftDirty = false; pendingUserText = text; pendingAttachment = sentAtt; pendingPubFocus = sentPub; optimisticShown = true;
-      attachedCand = null; pubContext = null; renderAttachment(); renderPubHint();
+      draftDirty = false; pendingUserText = text; pendingAttachment = sentAtt; pendingPubFocus = sentPub; pendingSentImages = sentImgs; optimisticShown = true;
+      attachedCand = null; pubContext = null; pendingImages = []; syncComposerBars();
       messagesEl.querySelector('.empty-state')?.remove();
-      messagesEl.append(userBubble(text, sentAtt, sentPub));
-      autoFollow = true; scrollToBottom();
-      composerEl.value = ''; draftStatus.textContent = '';
+      messagesEl.append(userBubble(text, sentAtt, sentPub, sentImgs, targetId, cb.onOpenLightbox));
+      autoFollow = true; scrollToBottom(); composerEl.value = ''; draftStatus.textContent = '';
       if (hadWork && (rawText || lastSavedDraft)) { await api('PUT', `/api/works/${encodeURIComponent(targetId)}/draft`, { text: '' }); lastSavedDraft = ''; }
-      const body = sentAtt
-        ? { text, candidate_id: sentAtt.candidateId, page_key: sentAtt.pageKey }
-        : (sentPub ? { text, publication_context: sentPub } : { text });
+      const body = sentAtt ? { text, candidate_id: sentAtt.candidateId, page_key: sentAtt.pageKey } : (sentPub ? { text, publication_context: sentPub } : { text });
+      if (sentImgs.length) body.images = sentImgs.map((i) => ({ name: i.name, data_base64: i.dataUrl }));
       startActivity('discussion', '正在思考回复', '正在连接创作助手…', targetId);
       await api('POST', `/api/works/${encodeURIComponent(targetId)}/messages`, body);
-      pendingUserText = ''; pendingAttachment = null; pendingPubFocus = null; clearStream();
+      pendingUserText = ''; pendingAttachment = null; pendingPubFocus = null; pendingSentImages = []; clearStream();
       await cb.onRefreshWork(); await cb.onRefreshLibrary();
     } catch (err) {
-      pendingUserText = ''; pendingAttachment = null; pendingPubFocus = null;
+      pendingUserText = ''; pendingAttachment = null; pendingPubFocus = null; pendingSentImages = [];
       if (optimisticShown) {
         composerEl.value = rawText;
-        if (sentAtt) { attachedCand = sentAtt; renderAttachment(); }
-        if (sentPub) { pubContext = sentPub; renderPubHint(); }
+        if (sentAtt) attachedCand = sentAtt;
+        if (sentPub) pubContext = sentPub;
+        if (sentImgs.length) pendingImages = sentImgs;
+        syncComposerBars();
       }
       if (composerEl.value) draftDirty = true;
       clearStream(); cb.onNotify(`${err.message}（输入已保留）`, 'error');
       if (workId) await cb.onRefreshWork();
-    } finally { if (activityState?.kind === 'discussion') stopActivity(); sending = false; syncButtons(); renderAttachment(); renderPubHint(); }
+    } finally { if (activityState?.kind === 'discussion') stopActivity(); sending = false; syncButtons(); syncComposerBars(); }
   }
 
   async function handleGenerateStoryboard() {
     const instruction = composerEl.value.trim(), hadWork = Boolean(workId);
     if (sending || acting || isPubGenBusy() || (!hadWork && !instruction && !matInput.value.trim())) return;
-    clearDraftTimer(); sending = true; sbBtn.textContent = '生成中…'; syncButtons();
+    clearDraftTimer(); sending = true; sbBtn.textContent = '生成中…'; syncButtons(); renderPendingImages();
     startActivity('storyboard', '正在生成分镜', '正在连接创作助手…');
     try {
       if (pendingSettingsSave) await pendingSettingsSave.catch(() => {});
@@ -620,13 +624,11 @@ export function createChat(cb) {
       await flushMaterialsIfNeeded(hadWork, targetId);
       await api('POST', `/api/works/${encodeURIComponent(targetId)}/storyboard/generate`, { instruction });
       if (instruction) { composerEl.value = ''; draftDirty = false; draftStatus.textContent = ''; if (hadWork) await api('PUT', `/api/works/${encodeURIComponent(targetId)}/draft`, { text: '' }); lastSavedDraft = ''; }
-      cb.onNotify('分镜与文案已生成，请在右侧核对或微调。', 'good');
-      await cb.onStoryboardReady();
+      cb.onNotify('分镜与文案已生成，请在右侧核对或微调。', 'good'); await cb.onStoryboardReady();
     } catch (err) {
       if (composerEl.value) draftDirty = true;
-      cb.onNotify(err.message, 'error');
-      if (!hadWork && workId) await cb.onRefreshWork();
-    } finally { if (activityState?.kind === 'storyboard') stopActivity(); sbBtn.textContent = '生成分镜'; sending = false; syncButtons(); }
+      cb.onNotify(err.message, 'error'); if (!hadWork && workId) await cb.onRefreshWork();
+    } finally { if (activityState?.kind === 'storyboard') stopActivity(); sbBtn.textContent = '生成分镜'; sending = false; syncButtons(); renderPendingImages(); }
   }
 
   function startPublicationDiscussion(ctx = { mode: 'discuss' }) {
@@ -645,57 +647,35 @@ export function createChat(cb) {
     const focusOpt = sentPub?.mode === 'refine' && sentPub.text ? sentPub : null;
     const displayText = rawText || (focusOpt ? DEFAULT_PUB_GEN_REFINE_TEXT : DEFAULT_PUB_GEN_TEXT);
     clearDraftTimer(); pubGenWorks.add(targetId);
-    pubContext = null; renderPubHint(); syncButtons(); renderAttachment();
+    pubContext = null; syncComposerBars(); syncButtons();
     let optimisticShown = false;
     try {
       if (pendingSettingsSave) await pendingSettingsSave.catch(() => {});
       if (workId === targetId) {
         draftDirty = false; pendingUserText = displayText; pendingAttachment = null; pendingPubFocus = focusOpt; optimisticShown = true;
-        messagesEl.querySelector('.empty-state')?.remove();
-        messagesEl.append(userBubble(displayText, null, focusOpt));
-        autoFollow = true; scrollToBottom();
-        composerEl.value = ''; draftStatus.textContent = '';
+        messagesEl.querySelector('.empty-state')?.remove(); messagesEl.append(userBubble(displayText, null, focusOpt));
+        autoFollow = true; scrollToBottom(); composerEl.value = ''; draftStatus.textContent = '';
         startActivity('publication', '正在整理发布文案', '正在整合分镜与讨论脉络…', targetId);
       }
       cb.onPublicationStart?.(targetId);
-      if (rawText || lastSavedDraft) {
-        await api('PUT', `/api/works/${encodeURIComponent(targetId)}/draft`, { text: '' });
-        if (workId === targetId) lastSavedDraft = '';
-      }
+      if (rawText || lastSavedDraft) { await api('PUT', `/api/works/${encodeURIComponent(targetId)}/draft`, { text: '' }); if (workId === targetId) lastSavedDraft = ''; }
       const body = { instruction: rawText, record_in_chat: true };
       if (typeof reqDraft === 'string') body.requirements = reqDraft;
       if (focusOpt) body.focus_option = focusOpt;
       await api('POST', `/api/works/${encodeURIComponent(targetId)}/publication/generate`, body);
-      if (workId === targetId) {
-        pendingUserText = ''; pendingPubFocus = null;
-        cb.onNotify('发布文案候选已整理完成，请查看会话摘要与右侧混搭区。', 'good');
-        await cb.onRefreshWork();
-      }
+      if (workId === targetId) { pendingUserText = ''; pendingPubFocus = null; cb.onNotify('发布文案候选已整理完成，请查看会话摘要与右侧混搭区。', 'good'); await cb.onRefreshWork(); }
       await cb.onRefreshLibrary();
     } catch (err) {
       if (workId === targetId) {
         pendingUserText = ''; pendingPubFocus = null;
-        if (optimisticShown) {
-          composerEl.value = rawText;
-          if (sentPub) { pubContext = sentPub; renderPubHint(); }
-        }
+        if (optimisticShown) { composerEl.value = rawText; if (sentPub) { pubContext = sentPub; renderPubHint(); } }
         if (composerEl.value) draftDirty = true;
-        cb.onNotify(`${err.message}（输入已保留）`, 'error');
-        await cb.onRefreshWork();
+        cb.onNotify(`${err.message}（输入已保留）`, 'error'); await cb.onRefreshWork();
       }
-    } finally {
-      pubGenWorks.delete(targetId);
-      cb.onPublicationEnd?.(targetId);
-      if (activityState?.kind === 'publication' && activityState.workId === targetId) stopActivity();
-      syncButtons(); renderAttachment(); renderPubHint();
-    }
+    } finally { pubGenWorks.delete(targetId); cb.onPublicationEnd?.(targetId); if (activityState?.kind === 'publication' && activityState.workId === targetId) stopActivity(); syncButtons(); syncComposerBars(); }
   }
 
-  function setExternalPubBusy(wid, flag) {
-    if (!wid) return;
-    if (flag) extPubBusyWorks.add(wid); else extPubBusyWorks.delete(wid);
-    if (wid === workId) syncButtons();
-  }
+  function setExternalPubBusy(wid, flag) { if (!wid) return; if (flag) extPubBusyWorks.add(wid); else extPubBusyWorks.delete(wid); if (wid === workId) syncButtons(); }
 
   sendBtn.addEventListener('click', handleDiscuss);
   sbBtn.addEventListener('click', handleGenerateStoryboard);
@@ -703,30 +683,21 @@ export function createChat(cb) {
   saveMatBtn.addEventListener('click', async () => {
     const text = matInput.value, hadWork = Boolean(workId);
     if (sending || acting || isPubGenBusy() || (!hadWork && !text.trim())) return;
-    sending = true; saveMatBtn.textContent = '保存中…'; syncButtons();
-    try {
-      await persistMaterials(await ensureWorkReady(), text);
-      if (!hadWork) await cb.onRefreshWork();
-    } catch (err) {
-      if (matInput.value !== lastSavedMaterials) matDirty = true;
-      cb.onNotify(err.message, 'error');
-      if (!hadWork && workId) await cb.onRefreshWork();
-    } finally { saveMatBtn.textContent = '保存参考材料'; sending = false; syncButtons(); }
+    sending = true; saveMatBtn.textContent = '保存中…'; syncButtons(); renderPendingImages();
+    try { await persistMaterials(await ensureWorkReady(), text); if (!hadWork) await cb.onRefreshWork(); }
+    catch (err) { if (matInput.value !== lastSavedMaterials) matDirty = true; cb.onNotify(err.message, 'error'); if (!hadWork && workId) await cb.onRefreshWork(); }
+    finally { saveMatBtn.textContent = '保存参考材料'; sending = false; syncButtons(); renderPendingImages(); }
   });
   uploadRefBtn.addEventListener('click', async () => {
     const file = refFile?.files?.[0], hadWork = Boolean(workId);
     if (sending || acting || isPubGenBusy() || !file) return;
-    sending = true; uploadRefBtn.textContent = '上传中…'; syncButtons();
+    sending = true; uploadRefBtn.textContent = '上传中…'; syncButtons(); renderPendingImages();
     try {
       const dataUrl = await readFileAsBase64(file), targetId = await ensureWorkReady();
-      await api('POST', `/api/works/${encodeURIComponent(targetId)}/references`, {
-        name: file.name.replace(/\.[^.]+$/, '') || '本篇参考图', use_mode: $('workRefMode').value, data_base64: dataUrl,
-      });
+      await api('POST', `/api/works/${encodeURIComponent(targetId)}/references`, { name: file.name.replace(/\.[^.]+$/, '') || '本篇参考图', use_mode: $('workRefMode').value, data_base64: dataUrl });
       refFile.value = ''; await cb.onRefreshWork();
-    } catch (err) {
-      cb.onNotify(err.message, 'error');
-      if (!hadWork && workId) await cb.onRefreshWork();
-    } finally { uploadRefBtn.textContent = '上传参考图'; sending = false; syncButtons(); }
+    } catch (err) { cb.onNotify(err.message, 'error'); if (!hadWork && workId) await cb.onRefreshWork(); }
+    finally { uploadRefBtn.textContent = '上传参考图'; sending = false; syncButtons(); renderPendingImages(); }
   });
 
   syncButtons();

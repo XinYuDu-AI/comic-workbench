@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import re
+import struct
 from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
@@ -16,7 +18,7 @@ from .backend import (
     policy_for,
     validate_json_output,
 )
-from .db import Database, NotFoundError, new_id, now_iso
+from .db import Database, NotFoundError, atomic_write_bytes, new_id, now_iso
 from .models import (
     DEFAULT_PROJECT_SETTINGS,
     SUBTITLE_DISPLAY_MODES,
@@ -37,10 +39,116 @@ _PUB_CTX_FIELDS = frozenset({"mode", "part", "option_id", "label", "angle", "tex
 _PUB_CTX_MODES = frozenset({"discuss", "refine"})
 _PUB_CTX_PARTS = frozenset({"", "titles", "bodies", "hashtags"})
 _PUB_CTX_CAPS = {"option_id": 80, "label": 80, "angle": 120, "text": 4000}
+MAX_CHAT_IMAGES = 4
+MAX_CHAT_IMAGE_BYTES = 8_000_000
+MAX_CHAT_IMAGES_TOTAL_BYTES = 20_000_000
+DEFAULT_CHAT_IMAGE_PROMPT = "请看我发的图片，结合它聊聊想法。"
+_CHAT_IMAGE_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+_MAX_IMAGE_DIM = 16384
+_JPEG_SOF_MARKERS = frozenset({
+    0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF,
+})
 
 
 def _bad(msg: str) -> NoReturn:
     raise ValueError(msg)
+
+
+def _dims_ok(w: int, h: int) -> bool:
+    return 1 <= w <= _MAX_IMAGE_DIM and 1 <= h <= _MAX_IMAGE_DIM
+
+
+def _jpeg_dims(raw: bytes) -> tuple[int, int] | None:
+    i, n = 2, len(raw)
+    while i < n:
+        if raw[i] != 0xFF:
+            return None
+        while i < n and raw[i] == 0xFF:
+            i += 1
+        if i >= n:
+            return None
+        marker = raw[i]
+        i += 1
+        if marker in (0x00, 0x01, 0xD8) or 0xD0 <= marker <= 0xD7:
+            continue
+        if marker in (0xD9, 0xDA) or i + 2 > n:
+            return None
+        seg_len = struct.unpack(">H", raw[i : i + 2])[0]
+        if seg_len < 2 or i + seg_len > n:
+            return None
+        if marker in _JPEG_SOF_MARKERS:
+            if seg_len < 7:
+                return None
+            h, w = struct.unpack(">HH", raw[i + 3 : i + 7])
+            return (w, h)
+        i += seg_len
+    return None
+
+
+def _webp_dims(raw: bytes) -> tuple[int, int] | None:
+    if len(raw) < 20 or raw[:4] != b"RIFF" or raw[8:12] != b"WEBP":
+        return None
+    chunk = raw[12:16]
+    csize = struct.unpack("<I", raw[16:20])[0]
+    if 20 + csize > len(raw):
+        return None
+    if chunk == b"VP8 " and csize >= 10 and len(raw) >= 30:
+        if (raw[20] & 0x01) != 0 or raw[23:26] != b"\x9d\x01\x2a":
+            return None
+        return (struct.unpack("<H", raw[26:28])[0] & 0x3FFF, struct.unpack("<H", raw[28:30])[0] & 0x3FFF)
+    if chunk == b"VP8L" and csize >= 5 and len(raw) >= 25 and raw[20] == 0x2F:
+        bits = struct.unpack("<I", raw[21:25])[0]
+        return ((bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1)
+    if chunk == b"VP8X" and csize >= 10 and len(raw) >= 30:
+        return (int.from_bytes(raw[24:27], "little") + 1, int.from_bytes(raw[27:30], "little") + 1)
+    return None
+
+
+def _validate_chat_image(raw: bytes) -> tuple[str, str]:
+    if not isinstance(raw, (bytes, bytearray)) or not raw:
+        _bad("仅支持 PNG、JPEG、WebP 格式的有效图片。")
+    data = bytes(raw)
+    if len(data) > MAX_CHAT_IMAGE_BYTES:
+        _bad("单张图片不能超过 8 MB。")
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        if len(data) >= 24 and data[12:16] == b"IHDR" and struct.unpack(">I", data[8:12])[0] == 13:
+            w, h = struct.unpack(">II", data[16:24])
+            if _dims_ok(w, h):
+                return ("image/png", "png")
+    elif data.startswith(b"\xff\xd8\xff"):
+        dims = _jpeg_dims(data)
+        if dims is not None and _dims_ok(*dims):
+            return ("image/jpeg", "jpg")
+    elif data.startswith(b"RIFF"):
+        dims = _webp_dims(data)
+        if dims is not None and _dims_ok(*dims):
+            return ("image/webp", "webp")
+    _bad("仅支持 PNG、JPEG、WebP 格式的有效图片。")
+
+
+def _prepare_chat_images(images: list[tuple[bytes, str]] | None) -> list[tuple[bytes, str, str, str, str]]:
+    if images is None:
+        return []
+    if not isinstance(images, (list, tuple)):
+        _bad("附带图片参数必须是数组。")
+    if len(images) > MAX_CHAT_IMAGES:
+        _bad("单条消息最多附带 4 张图片。")
+    out: list[tuple[bytes, str, str, str, str]] = []
+    total_bytes = 0
+    for idx, item in enumerate(images, 1):
+        if not isinstance(item, (list, tuple)) or len(item) != 2:
+            _bad("附带图片格式不正确。")
+        raw, name = item
+        if not isinstance(raw, (bytes, bytearray)) or not isinstance(name, str):
+            _bad("附带图片格式不正确。")
+        data = bytes(raw)
+        mime, ext = _validate_chat_image(data)
+        total_bytes += len(data)
+        if total_bytes > MAX_CHAT_IMAGES_TOTAL_BYTES:
+            _bad("本条消息附带图片总大小不能超过 20 MB。")
+        clean_name = name.strip()[:80] or f"图片 {idx}"
+        out.append((data, clean_name, mime, ext, sha256_bytes(data)))
+    return out
 
 
 def _noop(_ev: dict[str, Any]) -> None:
@@ -319,8 +427,18 @@ class ChatService:
         self, work_id: str, text: str, task_id: str | None = None,
         *, candidate_id: str = "", page_key: str = "",
         publication_context: dict[str, Any] | None = None,
+        images: list[tuple[bytes, str]] | None = None,
     ) -> dict[str, Any]:
-        if not isinstance(text, str) or not (clean := text.strip()) or len(clean) > 16000:
+        if not isinstance(text, str):
+            _bad("消息内容不能为空，且不能超过 16000 字。")
+        prepared_images = _prepare_chat_images(images)
+        clean = text.strip()
+        if not clean:
+            if prepared_images:
+                clean = DEFAULT_CHAT_IMAGE_PROMPT
+            else:
+                _bad("消息内容不能为空，且不能超过 16000 字。")
+        if len(clean) > 16000:
             _bad("消息内容不能为空，且不能超过 16000 字。")
         if not isinstance(candidate_id, str) or not isinstance(page_key, str):
             _bad("附带画稿参数必须是文字。")
@@ -338,19 +456,37 @@ class ChatService:
             img_path, attached_meta, attached_page = self._resolve_attached_candidate(
                 work_id, cid, pk_arg, ctx["storyboard"]
             )
-        if attached_meta:
-            user_meta_json = json.dumps({"attachment": attached_meta}, ensure_ascii=False)
-        elif pub_ctx:
-            user_meta_json = json.dumps({"publication_focus": pub_ctx}, ensure_ascii=False)
-        else:
-            user_meta_json = ""
-        with self.db.transaction():
-            cur = self.db.execute(
-                "INSERT INTO messages(work_id, role, content, created_at, meta_json) VALUES(?, 'user', ?, ?, ?)",
-                (work_id, clean, ts, user_meta_json),
-            )
-            self.db.execute("UPDATE works SET updated_at = ? WHERE id = ?", (ts, work_id))
-            user_row = self.db.query_one("SELECT * FROM messages WHERE id = ?", (cur.lastrowid,))
+        chat_img_paths: list[Path] = []
+        chat_img_metas: list[dict[str, Any]] = []
+        try:
+            for data, clean_name, mime, ext, digest in prepared_images:
+                img_id = new_id()
+                saved_path = self.db.safe_path(f"works/{work_id}/chat_images/{img_id}.{ext}")
+                atomic_write_bytes(saved_path, data)
+                chat_img_paths.append(saved_path)
+                chat_img_metas.append({
+                    "id": img_id, "name": clean_name, "mime": mime, "ext": ext, "sha256": digest,
+                })
+            user_meta: dict[str, Any] = {}
+            if attached_meta:
+                user_meta["attachment"] = attached_meta
+            elif pub_ctx:
+                user_meta["publication_focus"] = pub_ctx
+            if chat_img_metas:
+                user_meta["images"] = chat_img_metas
+            user_meta_json = json.dumps(user_meta, ensure_ascii=False) if user_meta else ""
+            with self.db.transaction():
+                cur = self.db.execute(
+                    "INSERT INTO messages(work_id, role, content, created_at, meta_json) VALUES(?, 'user', ?, ?, ?)",
+                    (work_id, clean, ts, user_meta_json),
+                )
+                self.db.execute("UPDATE works SET updated_at = ? WHERE id = ?", (ts, work_id))
+                user_row = self.db.query_one("SELECT * FROM messages WHERE id = ?", (cur.lastrowid,))
+        except BaseException:
+            for p in chat_img_paths:
+                with suppress(OSError):
+                    p.unlink(missing_ok=True)
+            raise
         assert user_row is not None
         user_msg = _msg_view(user_row)
         need_title = ctx["work"]["title"].strip() in _UNTITLED
@@ -358,6 +494,7 @@ class ChatService:
             ctx["work"]["materials"], ctx["messages"], clean,
             storyboard=ctx["storyboard"], need_title=need_title,
             attached_page=attached_page, publication_context=pub_ctx,
+            chat_images=chat_img_metas or None,
         )
         tid = task_id or new_id()
         on_progress = self._progress_emitter(
@@ -372,9 +509,10 @@ class ChatService:
             elif ev.get("type") == "progress":
                 on_progress(ev)
 
+        req_images = ((img_path,) if img_path else ()) + tuple(chat_img_paths)
         req = ExecutionRequest(
             task_id=tid, operation="discussion", prompt=prompt, instructions=self._instructions(ctx),
-            work_dir=self._work_tmp_dir(work_id), images=(img_path,) if img_path else (),
+            work_dir=self._work_tmp_dir(work_id), images=req_images,
             model=ctx["settings"]["model"] or None,
             reasoning_effort=ctx["settings"]["reasoning_effort"],
             stage_policy=policy_for("discussion"), limits=limits_for("discussion"),
@@ -406,6 +544,41 @@ class ChatService:
         if title_changed:
             self._emit("library.updated", {"work_id": work_id, "title": final_title})
         return {"user_message": user_msg, "assistant_message": assistant_msg, "title": final_title}
+
+    def read_chat_image(self, work_id: str, image_id: str) -> tuple[bytes, str, str]:
+        self._require_work(work_id)
+        if not isinstance(image_id, str) or not _CHAT_IMAGE_ID_RE.fullmatch(image_id):
+            raise NotFoundError("找不到对应的讨论图片。")
+        rows = self.db.query_all(
+            "SELECT meta_json FROM messages WHERE work_id = ? AND meta_json LIKE ?",
+            (work_id, f"%{image_id}%"),
+        )
+        meta_item: dict[str, Any] | None = None
+        for row in rows:
+            meta = _jload_dict(row.get("meta_json"))
+            imgs = (meta or {}).get("images")
+            if isinstance(imgs, list):
+                for item in imgs:
+                    if isinstance(item, dict) and item.get("id") == image_id:
+                        meta_item = item
+                        break
+            if meta_item is not None:
+                break
+        if meta_item is None:
+            raise NotFoundError("找不到对应的讨论图片。")
+        ext = str(meta_item.get("ext") or "")
+        if ext not in ("png", "jpg", "webp"):
+            raise NotFoundError("找不到对应的讨论图片。")
+        path = self.db.safe_path(f"works/{work_id}/chat_images/{image_id}.{ext}")
+        if not path.is_file():
+            raise NotFoundError("找不到对应的讨论图片文件。")
+        data = path.read_bytes()
+        if sha256_bytes(data) != meta_item.get("sha256"):
+            _bad("讨论图片文件校验失败。")
+        mime = str(meta_item.get("mime") or "application/octet-stream")
+        base_name = str(meta_item.get("name") or f"image-{image_id[:8]}").strip() or f"image-{image_id[:8]}"
+        filename = base_name if base_name.lower().endswith(f".{ext}") else f"{base_name}.{ext}"
+        return data, mime, filename
 
     def get_storyboard(self, work_id: str) -> dict[str, Any] | None:
         work = self._require_work(work_id)

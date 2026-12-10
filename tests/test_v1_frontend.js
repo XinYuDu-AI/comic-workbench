@@ -1141,6 +1141,7 @@ async function withChatHarness(opts, fn) {
       for (const fn of this.listeners[type] || []) await fn({ target: this, preventDefault() {}, ...ev });
     }
     focus() { doc.activeElement = this; }
+    click() { this.clickCount = (this.clickCount || 0) + 1; }
     setSelectionRange(start, end) { this.selectionStart = start; this.selectionEnd = end; }
     get textContent() {
       return this.nodeType === 3 ? this.data : this.childNodes.map((c) => c.textContent).join('');
@@ -1151,12 +1152,16 @@ async function withChatHarness(opts, fn) {
   }
 
   const ids = [
-    'messages', 'composerInput', 'composerProject', 'composerAttachment', 'composerPubHint', 'chatActivityBar', 'draftStatus', 'sendDiscussBtn',
+    'messages', 'composerInput', 'composerProject', 'composerAttachment', 'composerImages', 'composerPubHint', 'chatActivityBar', 'draftStatus', 'sendDiscussBtn',
     'generateStoryboardBtn', 'generatePublicationBtn', 'materialsInput', 'materialsStatus', 'saveMaterialsBtn',
-    'workRefsList', 'workRefFile', 'uploadWorkRefBtn', 'workRefMode', 'activeJobBanner', 'interactionsBox',
+    'workRefsList', 'workRefFile', 'uploadWorkRefBtn', 'workRefMode', 'activeJobBanner', 'interactionsBox', 'chatImageFile', 'attachChatImgBtn',
   ];
   const els = Object.fromEntries(ids.map((id) => [id, new ChatEl(1, id.endsWith('Btn') ? 'button' : 'div')]));
+  els.composeBox = new ChatEl(1, 'div');
+  els.composeBox.className = 'compose-box';
+  els.composerInput.closest = (sel) => (sel === '.compose-box' ? els.composeBox : null);
   els.composerInput.placeholder = '输入想画的知识主题、修改意见或分镜想法…';
+  els.composerImages.hidden = true;
   els.composerPubHint.hidden = true;
   if (opts.withModelControls) {
     els.composerModelSelect = new ChatEl(1, 'select');
@@ -1179,6 +1184,7 @@ async function withChatHarness(opts, fn) {
   const notices = [];
   const switchedTabs = [];
   const updatedSettings = [];
+  const lightboxOpens = [];
   let ensureCount = 0, refreshWorkCount = 0, refreshLibCount = 0, storyboardReadyCount = 0, resetDirtyCount = 0;
 
   globalThis.document = doc;
@@ -1225,12 +1231,12 @@ async function withChatHarness(opts, fn) {
       getPublicationRequirements: opts.getPublicationRequirements,
       onPublicationStart: (wid) => { opts.onPublicationStart?.(wid); },
       onPublicationEnd: (wid) => { opts.onPublicationEnd?.(wid); },
-      onOpenLightbox: () => {},
+      onOpenLightbox: (url, title) => { lightboxOpens.push({ url, title }); opts.onOpenLightbox?.(url, title); },
       onSettingsUpdated: (saved) => { updatedSettings.push(saved); opts.onSettingsUpdated?.(saved); },
     });
     const byClass = (root, cls) => findElements(root).filter((n) => n.className.split(/\s+/).includes(cls));
     await fn({
-      chat, els, calls, notices, byClass, switchedTabs, updatedSettings,
+      chat, els, calls, notices, byClass, switchedTabs, updatedSettings, lightboxOpens,
       counts: () => ({ ensureCount, refreshWorkCount, refreshLibCount, storyboardReadyCount, resetDirtyCount }),
     });
   } finally {
@@ -1930,6 +1936,7 @@ test('app.js + chat.js runtime integration ignores stale in-flight GET /api/libr
     showModal() { this.open = true; }
     close() { this.open = false; }
     focus() { doc.activeElement = this; }
+    click() { this.clickCount = (this.clickCount || 0) + 1; }
     setSelectionRange(start, end) { this.selectionStart = start; this.selectionEnd = end; }
     get textContent() {
       return this.nodeType === 3 ? this.data : this.childNodes.map((c) => c.textContent).join('');
@@ -4759,6 +4766,7 @@ test('app.js boots with parallel settings/connection fetch and keeps composer an
     showModal() { this.open = true; }
     close() { this.open = false; }
     focus() { doc.activeElement = this; }
+    click() { this.clickCount = (this.clickCount || 0) + 1; }
     setSelectionRange(start, end) { this.selectionStart = start; this.selectionEnd = end; }
     get textContent() { return this.nodeType === 3 ? this.data : this.childNodes.map((c) => c.textContent).join(''); }
     set textContent(v) { this.childNodes = v === '' ? [] : [new SyncEl(3, String(v))]; }
@@ -6813,5 +6821,162 @@ test('chat.js sticky auto-follow follows at bottom, yields on scroll/wheel up, s
   } finally {
     globalThis.requestAnimationFrame = prevRaf;
     globalThis.cancelAnimationFrame = prevCancelRaf;
+  }
+});
+
+test('chat.js supports chat images via picker, paste, drag-drop, validation guards, image-only auto-create, lightbox preview, failure restore, and work-switch reset', async () => {
+  const prevCreateObjUrl = URL.createObjectURL;
+  const prevRevokeObjUrl = URL.revokeObjectURL;
+  let blobSeq = 0;
+  URL.createObjectURL = () => `blob:chat-img-${++blobSeq}`;
+  URL.revokeObjectURL = () => {};
+
+  try {
+    let failNextMsg = false;
+    const mkFile = (name, type, size = 1024, dataUrl = `data:${type || 'image/png'};base64,QUJD`) => ({ name, type, size, dataUrl });
+    const waitAsync = () => new Promise((r) => setTimeout(r, 15));
+    await withChatHarness({
+      onFetch: async (method, url) => {
+        if (method === 'GET' && url.includes('/chat-images/')) {
+          return { ok: true, status: 200, headers: { get: () => 'image/png' }, blob: async () => new Blob(['png']) };
+        }
+        if (method === 'POST' && url.endsWith('/messages')) {
+          if (failNextMsg) return jsonResp({ error: '发送讨论图片失败' }, 500);
+          return jsonResp({ ok: true });
+        }
+        return jsonResp({ ok: true });
+      },
+    }, async ({ chat, els, calls, notices, byClass, lightboxOpens, counts }) => {
+      // 1. Empty state: button disabled initially; clicking 发图片 triggers file input
+      chat.render(null);
+      assert.equal(els.sendDiscussBtn.disabled, true);
+      assert.equal(els.composerImages.hidden, true);
+      await els.attachChatImgBtn.trigger('click');
+      assert.equal(els.chatImageFile.clickCount, 1);
+
+      // 2. Picker adds valid PNG, rejects non-image & >8MB with plain Chinese notice
+      els.chatImageFile.files = [
+        mkFile('草图1.png', 'image/png', 2048, 'data:image/png;base64,SU1HMQ=='),
+        mkFile('说明.txt', 'text/plain', 100),
+        mkFile('超大图.png', 'image/png', 9_000_000),
+      ];
+      await els.chatImageFile.trigger('change');
+      assert.equal(els.chatImageFile.value, '');
+      assert.equal(els.composerImages.hidden, false);
+      assert.equal(byClass(els.composerImages, 'composer-img-item').length, 1);
+      assert.equal(els.sendDiscussBtn.disabled, false, 'image-only must enable sendDiscussBtn');
+      assert.ok(notices.some((n) => n.kind === 'error' && n.msg.includes('PNG、JPEG、WebP')));
+      assert.ok(notices.some((n) => n.kind === 'error' && n.msg.includes('8 MB')));
+
+      // Click pending preview thumb -> opens lightbox with dataUrl
+      await byClass(els.composerImages, 'composer-img-thumb')[0].trigger('click');
+      assert.equal(lightboxOpens.at(-1).url, 'data:image/png;base64,SU1HMQ==');
+      assert.equal(lightboxOpens.at(-1).title, '草图1.png');
+
+      // 3. Paste: plain text does NOT call preventDefault; pasted image calls preventDefault & appends
+      let plainPrevented = false;
+      await els.composerInput.trigger('paste', {
+        clipboardData: { items: [{ kind: 'string', type: 'text/plain' }], files: [] },
+        preventDefault() { plainPrevented = true; },
+      });
+      assert.equal(plainPrevented, false);
+
+      let imgPrevented = false;
+      const pasteFile = mkFile('截图.png', 'image/png', 1024, 'data:image/png;base64,SU1HMg==');
+      await els.composerInput.trigger('paste', {
+        clipboardData: {
+          items: [{ kind: 'file', type: 'image/png', getAsFile: () => pasteFile }],
+          files: [pasteFile],
+        },
+        preventDefault() { imgPrevented = true; },
+      });
+      await waitAsync();
+      assert.equal(imgPrevented, true);
+      assert.equal(byClass(els.composerImages, 'composer-img-item').length, 2, 'paste must not duplicate items+files');
+
+      // 4. Drag-and-drop: dragover adds .drag-over, drop clears it, adds up to 4 max, blocks 5th
+      let dragOverPrevented = false;
+      await els.composeBox.trigger('dragover', { dataTransfer: { types: ['Files'] }, preventDefault() { dragOverPrevented = true; } });
+      assert.equal(dragOverPrevented, true);
+      assert.ok(els.composeBox.className.includes('drag-over'));
+
+      notices.length = 0;
+      await els.composeBox.trigger('drop', {
+        dataTransfer: {
+          files: [
+            mkFile('图3.jpg', 'image/jpeg', 1024, 'data:image/jpeg;base64,SU1HMw=='),
+            mkFile('图4.webp', 'image/webp', 1024, 'data:image/webp;base64,SU1HNA=='),
+            mkFile('图5.png', 'image/png', 1024, 'data:image/png;base64,SU1HNQ=='),
+          ],
+        },
+        preventDefault() {},
+      });
+      await waitAsync();
+      assert.ok(!els.composeBox.className.includes('drag-over'));
+      assert.equal(byClass(els.composerImages, 'composer-img-item').length, 4);
+      assert.equal(els.attachChatImgBtn.disabled, true, 'reaching 4 images disables attachChatImgBtn');
+      assert.ok(notices.some((n) => n.kind === 'error' && n.msg.includes('最多附带 4 张')));
+
+      // Remove 2nd image -> count drops to 3 and attachChatImgBtn re-enables
+      await byClass(els.composerImages, 'composer-img-rm')[1].trigger('click');
+      assert.equal(byClass(els.composerImages, 'composer-img-item').length, 3);
+      assert.equal(els.attachChatImgBtn.disabled, false);
+
+      // 5. Image-only send from empty state auto-creates work & sends default prompt + images payload
+      await els.sendDiscussBtn.trigger('click');
+      assert.equal(counts().ensureCount, 1);
+      const post1 = calls.findLast((c) => c.method === 'POST' && c.url.endsWith('/messages'));
+      assert.equal(post1.url, '/api/works/w-auto-1/messages');
+      assert.equal(post1.body.text, '请看我发的图片，结合它聊聊想法。');
+      assert.equal(post1.body.images.length, 3);
+      assert.equal(post1.body.images[0].name, '草图1.png');
+      assert.equal(els.composerImages.hidden, true);
+
+      // 6. Persisted message renders .msg-images thumbnails via loadAuthImage and opens lightbox on click
+      chat.render({
+        work: { id: 'w-auto-1', title: '看图新主题', materials: '', composer_draft: '' },
+        messages: [
+          {
+            role: 'user',
+            content: '请看我发的图片，结合它聊聊想法。',
+            meta: { images: [{ id: 'a'.repeat(32), name: '草图1.png', mime: 'image/png', ext: 'png' }] },
+          },
+        ],
+        active_jobs: [],
+        pending_interactions: [],
+      });
+      await waitAsync();
+      const persistedThumbs = byClass(els.messages, 'msg-img-thumb');
+      assert.equal(persistedThumbs.length, 1);
+      assert.equal(persistedThumbs[0].dataset.authSrc, `/api/works/w-auto-1/chat-images/${'a'.repeat(32)}`);
+      assert.ok(String(persistedThumbs[0].src || '').startsWith('blob:chat-img-'));
+      await persistedThumbs[0].trigger('click');
+      assert.equal(lightboxOpens.at(-1).url, `/api/works/w-auto-1/chat-images/${'a'.repeat(32)}`);
+
+      // 7. Send failure restores both composer text and pendingImages
+      els.composerInput.value = '帮我看看这张构图';
+      els.chatImageFile.files = [mkFile('失败恢复.png', 'image/png', 1024, 'data:image/png;base64,RkFJTA==')];
+      await els.chatImageFile.trigger('change');
+      failNextMsg = true;
+      await els.sendDiscussBtn.trigger('click');
+      failNextMsg = false;
+      assert.equal(els.composerInput.value, '帮我看看这张构图');
+      assert.equal(byClass(els.composerImages, 'composer-img-item').length, 1);
+      assert.equal(els.composerImages.hidden, false);
+
+      // 8. Switching work clears pendingImages
+      chat.render({
+        work: { id: 'w-other', title: '另一作品', materials: '', composer_draft: '' },
+        messages: [],
+        active_jobs: [],
+        pending_interactions: [],
+      });
+      assert.equal(els.composerImages.hidden, true);
+      assert.equal(byClass(els.composerImages, 'composer-img-item').length, 0);
+      assert.equal(els.sendDiscussBtn.disabled, true);
+    });
+  } finally {
+    URL.createObjectURL = prevCreateObjUrl;
+    URL.revokeObjectURL = prevRevokeObjUrl;
   }
 });

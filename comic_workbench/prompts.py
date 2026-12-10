@@ -351,15 +351,36 @@ def _format_publication_context(pub_ctx: dict[str, Any] | None) -> str:
     return '\n\n'.join(parts)
 
 
+def _format_chat_images(chat_images: list[dict[str, Any]] | None, *, has_attached_page: bool = False) -> str:
+    if not isinstance(chat_images, list):
+        return ''
+    names = [
+        str(i.get('name') or f'图片 {idx}').strip() or f'图片 {idx}'
+        for idx, i in enumerate(chat_images, 1)
+        if isinstance(i, dict)
+    ]
+    if not names:
+        return ''
+    desc = '、'.join(names)
+    order_note = '（排在审阅画稿之后）' if has_attached_page else ''
+    return (
+        '【本轮作者附图】\n'
+        f'作者本轮附带了 {len(names)} 张讨论图片{order_note}（{desc}），'
+        '请结合图片与文字直接回复；这些图片仅用于讨论沟通，不会自动加入参考图。'
+    )
+
+
 def discussion_prompt(
     materials: str, history: list[dict[str, Any]], user_message: str,
     storyboard: dict[str, Any] | None = None, need_title: bool = False,
     attached_page: dict[str, Any] | None = None,
     publication_context: dict[str, Any] | None = None,
+    chat_images: list[dict[str, Any]] | None = None,
 ) -> str:
     """Build natural streaming Chinese discussion prompt (never JSON)."""
     attached_block = _format_attached_page(attached_page)
     pub_ctx_block = '' if attached_block else _format_publication_context(publication_context)
+    chat_images_block = _format_chat_images(chat_images, has_attached_page=bool(attached_block))
     attached_pk = (
         str(attached_page.get('page_key') or '').strip()
         if isinstance(attached_page, dict) else ''
@@ -413,6 +434,7 @@ def discussion_prompt(
         pub_discuss_hint,
         pub_ctx_block,
         attached_block,
+        chat_images_block,
         f'【参考资料】\n{m}' if (m := (materials or '').strip()) else '',
         storyboard_block,
         f'【历史讨论】\n{hist_text}' if hist_text else '',
