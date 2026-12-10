@@ -135,6 +135,29 @@ class FixtureBackend(ExecutionBackend):
                     on_event({"type": "delta", "text": chunk})
                     time.sleep(0.07)
                 return ExecutionResult(text="".join(parts), capabilities={"text"})
+            if "富文本表格与气泡测试" in current_turn:
+                chunk1 = (
+                    "##### 逐页结构与对比\n\n"
+                    "1. 第 1 页：抛出痛点\n"
+                    "   - 画面：十排高大书架与目录柜对比\n"
+                    "   - 对白：~~逐排翻找太慢~~改用目录卡片定位\n"
+                    "2. 第 2 页：揭示原理\n"
+                    "   - 画面：索引卡片指向书架编号\n\n"
+                )
+                chunk2 = (
+                    "核心指标对比如下：\n"
+                    "| 方式 | 查找步数 | 适用场景 | 备注说明 |\n"
+                    "| :--- | :---: | :---: | ---: |\n"
+                    "| 顺序翻找 | `O(N)` | 小型书架 | 逐本检查耗时高 |\n"
+                    "| **目录索引** | `O(log N)` | 万级馆藏 | 快速定位书架编号 |\n\n"
+                    "~~~sql\n"
+                    "SELECT shelf, drawer FROM catalog WHERE key = 'B-12';\n"
+                    "~~~"
+                )
+                on_event({"type": "delta", "text": chunk1})
+                time.sleep(0.3)
+                on_event({"type": "delta", "text": chunk2})
+                return ExecutionResult(text=chunk1 + chunk2, capabilities={"text"})
             if "【发布文案方向讨论模式】" in request.prompt:
                 chunk1 = "从陌生读者刷到信息流的第一视角看，这条候选的钩子够直接，但还可以把「为什么不用逐页翻找」的反差再往前推半步。\n\n"
                 chunk2 = "建议两条延伸方向：\n- **认知反差型**：先抛「查十排书架只要翻一张卡片」的画面感\n- **场景痛点型**：从数据库慢查询的真实焦虑切入，聊定后直接点下方「整理发布文案」落稿。"

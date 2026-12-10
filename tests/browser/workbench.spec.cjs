@@ -1923,6 +1923,126 @@ test('desktop chat streaming sticky auto-follow yields on wheel up, resumes on s
   }
 });
 
+test('desktop and narrow 390x844 assistant bubble styling and rich markdown (nested lists, table, del, tilde fence)', async ({ page }) => {
+  test.skip(!writable, 'Only mutate isolated fixture library');
+  const createdRes = await page.request.post(`${session.base}/api/works`, { headers, data: { title: '气泡与富文本回归', project_id: null } });
+  expect(createdRes.ok()).toBeTruthy();
+  const workId = (await createdRes.json()).id;
+
+  try {
+    const errors = await openWorkbench(page);
+    await page.locator(`#libraryNav button[data-work-id="${workId}"]`).click();
+    await expect(page.locator('#workTitle')).toHaveText('气泡与富文本回归');
+
+    const messages = page.locator('#messages');
+    const composer = page.locator('#composerInput');
+    await composer.fill('富文本表格与气泡测试');
+    await page.locator('#sendDiscussBtn').click();
+
+    // Capture streaming bubble geometry before stream settles to verify zero horizontal jitter
+    const streamingBody = messages.locator('.message.assistant.streaming .body.md-body');
+    await expect(streamingBody).toBeVisible({ timeout: 5000 });
+    const streamStyle = await streamingBody.evaluate((el) => {
+      const cs = getComputedStyle(el);
+      return { paddingLeft: cs.paddingLeft, borderLeftWidth: cs.borderLeftWidth, x: Math.round(el.getBoundingClientRect().x) };
+    });
+
+    await expect(messages.locator('.message.assistant.streaming')).toHaveCount(0, { timeout: 10000 });
+    const assistantBody = messages.locator('.message.assistant .body.md-body').last();
+    const userBody = messages.locator('.message.user .body').last();
+    await expect(assistantBody).toContainText('SELECT shelf, drawer');
+
+    // 1. Desktop bubble symmetry, visible surface/border/radius, and zero streaming shift
+    const desktopStyles = await page.evaluate(() => {
+      const paneBg = getComputedStyle(document.querySelector('.chat-pane')).backgroundColor;
+      const aEl = [...document.querySelectorAll('#messages .message.assistant .body.md-body')].at(-1);
+      const uEl = [...document.querySelectorAll('#messages .message.user .body')].at(-1);
+      const acs = getComputedStyle(aEl);
+      const ucs = getComputedStyle(uEl);
+      const aRect = aEl.getBoundingClientRect();
+      const uRect = uEl.getBoundingClientRect();
+      return {
+        paneBg,
+        aBg: acs.backgroundColor,
+        aBorderW: acs.borderTopWidth,
+        aBorderStyle: acs.borderTopStyle,
+        aPaddingLeft: acs.paddingLeft,
+        aBorderLeftW: acs.borderLeftWidth,
+        aRadius: [acs.borderTopLeftRadius, acs.borderTopRightRadius, acs.borderBottomRightRadius, acs.borderBottomLeftRadius],
+        uRadius: [ucs.borderTopLeftRadius, ucs.borderTopRightRadius, ucs.borderBottomRightRadius, ucs.borderBottomLeftRadius],
+        aX: Math.round(aRect.x),
+        uX: Math.round(uRect.x),
+        aRight: Math.round(aRect.right),
+        uRight: Math.round(uRect.right),
+        sw: document.documentElement.scrollWidth,
+        cw: document.documentElement.clientWidth,
+      };
+    });
+    expect(desktopStyles.aBg).not.toBe('rgba(0, 0, 0, 0)');
+    expect(desktopStyles.aBg).not.toBe(desktopStyles.paneBg);
+    expect(desktopStyles.aBorderW).toBe('1px');
+    expect(desktopStyles.aBorderStyle).toBe('solid');
+    expect(desktopStyles.aRadius).toEqual(['13px', '13px', '13px', '3px']);
+    expect(desktopStyles.uRadius).toEqual(['13px', '13px', '3px', '13px']);
+    expect(desktopStyles.aX).toBeLessThan(desktopStyles.uX);
+    expect(desktopStyles.aPaddingLeft).toBe(streamStyle.paddingLeft);
+    expect(desktopStyles.aBorderLeftW).toBe(streamStyle.borderLeftWidth);
+    expect(desktopStyles.aX).toBe(streamStyle.x);
+    expect(desktopStyles.sw).toBeLessThanOrEqual(desktopStyles.cw);
+
+    // 2. Rich Markdown structure: nested ol/ul, table with alignments, h5, del, tilde fence, zero inline style
+    await expect(assistantBody.locator('h5')).toHaveText('逐页结构与对比');
+    await expect(assistantBody.locator('ol')).toHaveCount(1);
+    await expect(assistantBody.locator('ol > li')).toHaveCount(2);
+    await expect(assistantBody.locator('ol > li > ul')).toHaveCount(2);
+    await expect(assistantBody.locator('ol > li > ul > li')).toHaveCount(3);
+    await expect(assistantBody.locator('del')).toHaveText('逐排翻找太慢');
+    await expect(assistantBody.locator('.md-table-wrap table thead th')).toHaveCount(4);
+    await expect(assistantBody.locator('.md-table-wrap table tbody tr')).toHaveCount(2);
+    await expect(assistantBody.locator('.md-table-wrap table tbody td')).toHaveCount(8);
+    await expect(assistantBody.locator('.md-table-wrap th[data-align="center"]')).toHaveCount(2);
+    await expect(assistantBody.locator('.md-table-wrap th[data-align="right"]')).toHaveCount(1);
+    await expect(assistantBody.locator('.md-table-wrap td[data-align="center"]')).toHaveCount(4);
+    await expect(assistantBody.locator('.md-table-wrap td[data-align="right"]')).toHaveCount(2);
+    await expect(assistantBody.locator('.md-table-wrap strong')).toHaveText('目录索引');
+    await expect(assistantBody.locator('pre code')).toContainText("SELECT shelf, drawer FROM catalog WHERE key = 'B-12';");
+    await expect(assistantBody.locator('[style]')).toHaveCount(0);
+
+    // 3. Narrow 390x844 viewport: bubble remains styled & symmetric, table stays contained, zero page overflow
+    await page.setViewportSize({ width: 390, height: 844 });
+    const narrowCheck = await page.evaluate(() => {
+      const aEl = [...document.querySelectorAll('#messages .message.assistant .body.md-body')].at(-1);
+      const uEl = [...document.querySelectorAll('#messages .message.user .body')].at(-1);
+      const wrap = aEl.querySelector('.md-table-wrap');
+      const acs = getComputedStyle(aEl);
+      const aRect = aEl.getBoundingClientRect();
+      const uRect = uEl.getBoundingClientRect();
+      const wRect = wrap.getBoundingClientRect();
+      return {
+        aBg: acs.backgroundColor,
+        aBorderW: acs.borderTopWidth,
+        aRadius: [acs.borderTopLeftRadius, acs.borderTopRightRadius, acs.borderBottomRightRadius, acs.borderBottomLeftRadius],
+        aLeft: aRect.left,
+        aRight: aRect.right,
+        uLeft: uRect.left,
+        wRight: wRect.right,
+        sw: document.documentElement.scrollWidth,
+        cw: document.documentElement.clientWidth,
+      };
+    });
+    expect(narrowCheck.aBg).toBe(desktopStyles.aBg);
+    expect(narrowCheck.aBorderW).toBe('1px');
+    expect(narrowCheck.aRadius).toEqual(['13px', '13px', '13px', '3px']);
+    expect(narrowCheck.aLeft).toBeLessThan(narrowCheck.uLeft);
+    expect(narrowCheck.wRight).toBeLessThanOrEqual(narrowCheck.aRight + 1);
+    expect(narrowCheck.sw).toBeLessThanOrEqual(narrowCheck.cw);
+    expect(errors).toEqual([]);
+  } finally {
+    await page.request.delete(`${session.base}/api/works/${encodeURIComponent(workId)}`, { headers });
+    await page.request.post(`${session.base}/api/trash/empty`, { headers, data: { kind: 'work', id: workId } });
+  }
+});
+
 test('exit button cleanly shuts down isolated server', async ({ page }) => {
   test.skip(!writable, 'Only shut down isolated fixture server');
   const errors = await openWorkbench(page);

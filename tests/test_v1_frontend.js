@@ -403,6 +403,9 @@ test('markdown.js stays linear and fast (<100ms) on pathological inputs', async 
     ['unmatched brackets+parens', `${'['.repeat(5000)}](${'('.repeat(5000)}`],
     ['brackets+backticks', '['.repeat(500) + '`'.repeat(500)],
     ['brackets+varying backticks', '['.repeat(1000) + Array.from({ length: 100 }, (_, i) => `${'`'.repeat(i + 1)}a`).join('')],
+    ['unmatched strikethrough', '~~a '.repeat(3000)],
+    ['many pipe rows', `${'| a '.repeat(200)}|\n`.repeat(50)],
+    ['deep nested lists', Array.from({ length: 200 }, (_, i) => `${'  '.repeat(i % 12)}- item ${i}`).join('\n')],
   ];
   for (const [label, input] of cases) {
     const start = performance.now();
@@ -411,6 +414,154 @@ test('markdown.js stays linear and fast (<100ms) on pathological inputs', async 
     assert.ok(elapsed < 100, `${label} took ${elapsed.toFixed(1)}ms (expected < 100ms)`);
     assert.ok(frag.childNodes.length >= 1, `${label} should render output`);
   }
+});
+
+test('markdown.js preserves ordered list numbering across nested lists, loose blank lines, and non-1 start', async () => {
+  const { renderMarkdown } = await loadMarkdownModule();
+  const doc = createMockDoc();
+
+  // 1. Ordered list with indented unordered sub-lists (both 3-space and 2-space indent)
+  const nestedStoryboard = [
+    '1. 第 1 页',
+    '   - 画面：读者站在书架前',
+    '   - 对白：馆长递出卡片',
+    '2. 第 2 页',
+    '  - 画面：目录抽屉特写',
+    '  - 对白：**按首字母定位**',
+  ].join('\n');
+  const f1 = renderMarkdown(nestedStoryboard, doc);
+  const ols1 = findElements(f1, 'ol');
+  assert.equal(ols1.length, 1, 'nested unordered sublists must keep outer <ol> intact');
+  assert.equal(ols1[0].getAttribute('start'), null);
+  const topLis = ols1[0].childNodes.filter((n) => n.tag === 'li');
+  assert.equal(topLis.length, 2);
+  assert.equal(findElements(topLis[0], 'ul').length, 1);
+  assert.equal(findElements(topLis[0], 'li').length, 2);
+  assert.equal(findElements(topLis[1], 'ul').length, 1);
+  assert.equal(findElements(topLis[1], 'strong')[0].textContent, '按首字母定位');
+
+  // 2. Loose ordered list separated by blank lines stays in a single <ol>
+  const looseOl = '1. 第一点\n\n2. 第二点\n\n3. 第三点';
+  const f2 = renderMarkdown(looseOl, doc);
+  assert.equal(findElements(f2, 'ol').length, 1);
+  assert.equal(findElements(f2, 'li').length, 3);
+
+  // 3. Non-1 starting ordered list sets start attribute
+  const nonOne = '3. 第三步\n4. 第四步';
+  const f3 = renderMarkdown(nonOne, doc);
+  const ols3 = findElements(f3, 'ol');
+  assert.equal(ols3.length, 1);
+  assert.equal(ols3[0].getAttribute('start'), '3');
+  assert.equal(findElements(f3, 'li').length, 2);
+
+  // 4. Multi-level nested unordered lists + indented blockquote/fence inside list item
+  const multiUl = [
+    '- 一级 A',
+    '  - 二级 A1',
+    '    - 三级 A1a',
+    '    - 三级 A1b',
+    '  - 二级 A2',
+    '- 一级 B',
+    '  > 子引用',
+    '  ~~~js',
+    '  const ok = 1;',
+    '  ~~~',
+  ].join('\n');
+  const f4 = renderMarkdown(multiUl, doc);
+  assert.equal(findElements(f4, 'ul').length, 3);
+  assert.equal(findElements(f4, 'blockquote').length, 1);
+  assert.equal(findElements(f4, 'pre').length, 1);
+  assert.equal(findElements(f4, 'pre')[0].textContent, 'const ok = 1;');
+});
+
+test('markdown.js renders GFM tables with wrapper, alignments, inline syntax, escaped pipes, and tight paragraph split', async () => {
+  const { renderMarkdown } = await loadMarkdownModule();
+  const doc = createMockDoc();
+
+  const md = [
+    '下面是指标对比：',
+    '| 方案 | 耗时 | 备注 |',
+    '| :--- | :---: | ---: |',
+    '| **索引** | `O(log N)` | A \\| B |',
+    '| ~~线性扫描~~ | [参考](https://example.com) | C \\\\|',
+  ].join('\n');
+
+  const frag = renderMarkdown(md, doc);
+  const ps = findElements(frag, 'p');
+  assert.equal(ps.length, 1);
+  assert.equal(ps[0].textContent, '下面是指标对比：');
+
+  const wraps = findElements(frag, 'div').filter((d) => d.getAttribute('class') === 'md-table-wrap');
+  assert.equal(wraps.length, 1);
+  const tables = findElements(wraps[0], 'table');
+  assert.equal(tables.length, 1);
+  const ths = findElements(tables[0], 'th');
+  const tds = findElements(tables[0], 'td');
+  assert.equal(ths.length, 3);
+  assert.equal(tds.length, 6);
+  assert.equal(ths[0].getAttribute('data-align'), null);
+  assert.equal(ths[1].getAttribute('data-align'), 'center');
+  assert.equal(ths[2].getAttribute('data-align'), 'right');
+  assert.equal(tds[1].getAttribute('data-align'), 'center');
+  assert.equal(tds[2].getAttribute('data-align'), 'right');
+  assert.equal(findElements(tds[0], 'strong')[0].textContent, '索引');
+  assert.equal(findElements(tds[1], 'code')[0].textContent, 'O(log N)');
+  assert.equal(tds[2].textContent, 'A | B');
+  assert.equal(findElements(tds[3], 'del')[0].textContent, '线性扫描');
+  assert.equal(findElements(tds[4], 'a')[0].getAttribute('href'), 'https://example.com');
+  assert.equal(tds[5].textContent, 'C \\');
+
+  // Strictly no inline style attribute anywhere in rendered table
+  for (const el of findElements(frag)) {
+    assert.equal(el.getAttribute('style'), null, `element <${el.tag}> must not carry inline style`);
+  }
+});
+
+test('markdown.js renders h5/h6, tilde code fences, strikethrough, and blocks XSS inside new constructs', async () => {
+  const { renderMarkdown } = await loadMarkdownModule();
+  const doc = createMockDoc();
+
+  const md = [
+    '##### 五级标题',
+    '###### 六级标题',
+    '',
+    '这是~~旧文案~~新文案，还有~~**粗删**~~、`~~代码内不删~~` 和 \\~~转义不删\\~~',
+    '',
+    '~~ 空白不删 ~~',
+    '',
+    '~~未闭合',
+    '',
+    '~~~~md',
+    '```',
+    '~~~',
+    'fence body',
+    '~~~~',
+    '',
+    '| 名称 | 链接 |',
+    '| --- | --- |',
+    '| ~~[点我](javascript:alert(1))~~ | <script>alert(2)</script> |',
+  ].join('\n');
+
+  const frag = renderMarkdown(md, doc);
+  assert.equal(findElements(frag, 'h5')[0].textContent, '五级标题');
+  assert.equal(findElements(frag, 'h6')[0].textContent, '六级标题');
+
+  const dels = findElements(frag, 'del').map((d) => d.textContent);
+  assert.deepEqual(dels, ['旧文案', '粗删', '[点我](javascript:alert(1))']);
+  assert.equal(findElements(frag, 'code').some((c) => c.textContent === '~~代码内不删~~'), true);
+  assert.ok(frag.textContent.includes('~~转义不删~~'));
+  assert.ok(frag.textContent.includes('~~ 空白不删 ~~'));
+  assert.ok(frag.textContent.includes('~~未闭合'));
+  assert.equal(findElements(renderMarkdown('\\~~仅首部转义~~', doc), 'del').length, 0);
+
+  const pres = findElements(frag, 'pre');
+  assert.equal(pres.length, 1);
+  assert.equal(pres[0].textContent, '```\n~~~\nfence body');
+
+  // XSS neutralization inside table & del
+  assert.equal(findElements(frag, 'a').length, 0);
+  assert.equal(findElements(frag, 'script').length, 0);
+  assert.ok(frag.textContent.includes('<script>alert(2)</script>'));
 });
 
 test('frontend state-safety regressions stay guarded', () => {
