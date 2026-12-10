@@ -1825,6 +1825,104 @@ test('desktop and mobile storyboard layered collapse, toggle-all, main-page fiel
   }
 });
 
+test('desktop chat streaming sticky auto-follow yields on wheel up, resumes on scroll to bottom, and resets on send', async ({ page }) => {
+  test.skip(!writable, 'Only mutate isolated fixture library');
+  const createdRes = await page.request.post(`${session.base}/api/works`, { headers, data: { title: '流式滚动跟随回归', project_id: null } });
+  expect(createdRes.ok()).toBeTruthy();
+  const workId = (await createdRes.json()).id;
+
+  try {
+    const errors = await openWorkbench(page);
+    await page.locator(`#libraryNav button[data-work-id="${workId}"]`).click();
+    await expect(page.locator('#workTitle')).toHaveText('流式滚动跟随回归');
+
+    const messages = page.locator('#messages');
+    const composer = page.locator('#composerInput');
+    const sendBtn = page.locator('#sendDiscussBtn');
+    const streaming = messages.locator('.message.assistant.streaming');
+
+    const metrics = () => messages.evaluate((el) => ({
+      scrollTop: el.scrollTop,
+      scrollHeight: el.scrollHeight,
+      clientHeight: el.clientHeight,
+      gap: Math.max(0, el.scrollHeight - el.clientHeight - el.scrollTop),
+    }));
+    const hoverMessages = async () => {
+      const box = await messages.boundingBox();
+      expect(box).toBeTruthy();
+      await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    };
+
+    // 1. Trigger long streaming reply -> verify initial auto-follow stays pinned to bottom
+    await composer.fill('长回复流式滚动测试：上滑脱离');
+    await sendBtn.click();
+    await expect(streaming).toBeVisible({ timeout: 5000 });
+    await expect.poll(async () => {
+      const m = await metrics();
+      return m.scrollHeight - m.clientHeight;
+    }, { timeout: 5000 }).toBeGreaterThan(180);
+
+    const initialBottom = await metrics();
+    expect(initialBottom.gap).toBeLessThanOrEqual(40);
+    await expect(streaming).toBeVisible();
+
+    // 2. Wheel up mid-stream -> stays at reading position across subsequent chunks and final refresh
+    await hoverMessages();
+    await page.mouse.wheel(0, -320);
+    await expect.poll(async () => (await metrics()).gap, { timeout: 3000 }).toBeGreaterThan(120);
+    const detached = await metrics();
+
+    await expect.poll(async () => (await metrics()).scrollHeight, { timeout: 5000 }).toBeGreaterThan(detached.scrollHeight + 200);
+    const midStream = await metrics();
+    expect(Math.abs(midStream.scrollTop - detached.scrollTop)).toBeLessThanOrEqual(40);
+    expect(midStream.gap).toBeGreaterThan(250);
+
+    await expect(streaming).toHaveCount(0, { timeout: 10000 });
+    await expect(messages).toContainText('第 26 段机制拆解');
+    await page.waitForTimeout(250);
+    const afterDone = await metrics();
+    expect(Math.abs(afterDone.scrollTop - detached.scrollTop)).toBeLessThanOrEqual(40);
+    expect(afterDone.gap).toBeGreaterThan(300);
+
+    // 3. Trigger second long stream -> detach mid-stream, then wheel back to bottom to resume auto-follow
+    await composer.fill('长回复流式滚动测试：恢复跟随');
+    await sendBtn.click();
+    await expect(streaming).toBeVisible({ timeout: 5000 });
+    await expect(streaming).toContainText('第 4 段机制拆解', { timeout: 5000 });
+
+    await hoverMessages();
+    await page.mouse.wheel(0, -420);
+    await expect.poll(async () => (await metrics()).gap, { timeout: 3000 }).toBeGreaterThan(180);
+    const detached2 = await metrics();
+    await expect.poll(async () => (await metrics()).scrollHeight, { timeout: 5000 }).toBeGreaterThan(detached2.scrollHeight + 120);
+    expect(Math.abs((await metrics()).scrollTop - detached2.scrollTop)).toBeLessThanOrEqual(40);
+
+    await page.mouse.wheel(0, 5000);
+    await expect.poll(async () => (await metrics()).gap, { timeout: 3000 }).toBeLessThanOrEqual(32);
+    await expect(streaming).toHaveCount(0, { timeout: 10000 });
+    await expect(messages.locator('.message.assistant').last()).toContainText('第 26 段机制拆解');
+    await page.waitForTimeout(250);
+    const afterResume = await metrics();
+    expect(afterResume.gap).toBeLessThanOrEqual(40);
+
+    // 4. While scrolled up, sending a new message immediately scrolls back to bottom and follows reply
+    await hoverMessages();
+    await page.mouse.wheel(0, -1200);
+    await expect.poll(async () => (await metrics()).gap, { timeout: 3000 }).toBeGreaterThan(300);
+
+    await composer.fill('收尾确认：普通短回复');
+    await sendBtn.click();
+    await expect(messages.locator('.message.assistant').last()).toContainText('图书馆目录柜', { timeout: 10000 });
+    await page.waitForTimeout(250);
+    const afterSend = await metrics();
+    expect(afterSend.gap).toBeLessThanOrEqual(24);
+    expect(errors).toEqual([]);
+  } finally {
+    await page.request.delete(`${session.base}/api/works/${encodeURIComponent(workId)}`, { headers });
+    await page.request.post(`${session.base}/api/trash/empty`, { headers, data: { kind: 'work', id: workId } });
+  }
+});
+
 test('exit button cleanly shuts down isolated server', async ({ page }) => {
   test.skip(!writable, 'Only shut down isolated fixture server');
   const errors = await openWorkbench(page);

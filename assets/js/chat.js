@@ -13,32 +13,23 @@ const ACTION_MODE_LABELS = {
   rewrite_and_redraw: '建议：更新本页分镜并干净重画',
 };
 const EFFORT_OPTS = [['low', 'low'], ['medium', 'medium'], ['high', 'high (recommended)'], ['xhigh', 'xhigh']];
+const FOLLOW_THRESHOLD = 32;
 const normEffort = (v) => (EFFORT_OPTS.some(([k]) => k === v) ? v : 'high');
 const emptyBox = (h, p) => el('div', { className: 'empty-state' }, el('h2', { text: h }), el('p', { text: p }));
 const attLabel = (att) => {
-  const mark = att.display_mark || att.displayMark || att.page_key || att.pageKey || '';
-  const ver = att.version_label || att.versionLabel || '';
+  const mark = att.display_mark || att.displayMark || att.page_key || att.pageKey || '', ver = att.version_label || att.versionLabel || '';
   return ver ? `已附画稿：${mark} · ${ver}` : `已附画稿：${mark}`;
 };
-const shortPubText = (text) => {
-  const clean = String(text || '').replace(/\s+/g, ' ').trim();
-  return clean.length > 28 ? `${clean.slice(0, 28)}…` : clean;
-};
+const shortPubText = (text) => { const c = String(text || '').replace(/\s+/g, ' ').trim(); return c.length > 28 ? `${c.slice(0, 28)}…` : c; };
 const pubFocusLabel = (pf) => {
   if (!pf || typeof pf !== 'object') return '';
-  if (pf.mode === 'refine') {
-    const short = shortPubText(pf.text);
-    return short ? `打磨 ${pf.label || '发布候选'}：「${short}」` : `打磨 ${pf.label || '发布候选'}`;
-  }
-  return '讨论发布方向';
+  if (pf.mode !== 'refine') return '讨论发布方向';
+  const short = shortPubText(pf.text);
+  return short ? `打磨 ${pf.label || '发布候选'}：「${short}」` : `打磨 ${pf.label || '发布候选'}`;
 };
 const userBubble = (text, att = null, pubFocus = null) => {
   const tagText = att ? attLabel(att) : (pubFocus ? pubFocusLabel(pubFocus) : '');
-  return el('article', { className: 'message user' },
-    el('div', { className: 'author', text: '你' }),
-    tagText ? el('div', { className: 'msg-attachment', text: tagText }) : null,
-    el('div', { className: 'body', text }),
-  );
+  return el('article', { className: 'message user' }, el('div', { className: 'author', text: '你' }), tagText ? el('div', { className: 'msg-attachment', text: tagText }) : null, el('div', { className: 'body', text }));
 };
 const stripStreamMarkers = (raw) => String(raw || '')
   .replace(/(?:\r?\n)*\[\[\s*(?:TITLE|ACTION)\s*[:：][\s\S]*$/u, '')
@@ -59,6 +50,7 @@ export function createChat(cb) {
   let draftDirty = false, matDirty = false, pendingUserText = '', pendingAttachment = null, pendingPubFocus = null, attachedCand = null, pubContext = null, lastMsgCount = 0;
   let currentSettings = null, availableModels = [], desiredConfig = null, saveSeq = 0, pendingSettingsSave = null;
   let activityState = null, activityTimer = null;
+  let autoFollow = true, lastScrollTop = 0, syncingScroll = false;
   const busyPages = new Set(), busyPagesByJob = new Map(), progressByJob = new Map(), extPubBusyWorks = new Set(), pubGenWorks = new Set(), actionButtons = [];
   const isPageBusy = (pk) => allPagesBusy || (pk ? busyPages.has(pk) : activeJobs.length > 0);
   const isExtPubBusy = () => Boolean(workId && extPubBusyWorks.has(workId));
@@ -160,13 +152,17 @@ export function createChat(cb) {
 
   const clearDraftTimer = () => { if (draftTimer) { clearTimeout(draftTimer); draftTimer = null; } };
   const cancelStreamFrame = () => { if (streamRaf !== null) { (typeof cancelAnimationFrame === 'function' ? cancelAnimationFrame : clearTimeout)(streamRaf); streamRaf = null; } };
+  const scrollGap = () => (messagesEl.clientHeight > 0 ? Math.max(0, messagesEl.scrollHeight - messagesEl.clientHeight - messagesEl.scrollTop) : 0);
+  const setScrollTop = (top) => { syncingScroll = true; try { messagesEl.scrollTop = top; lastScrollTop = messagesEl.scrollTop; } finally { syncingScroll = false; } };
+  const scrollToBottom = () => setScrollTop(messagesEl.scrollHeight);
   const flushStreamRender = () => {
     streamRaf = null;
     if (!streamText) return;
-    const visible = stripStreamMarkers(streamText);
+    const savedTop = messagesEl.scrollTop, visible = stripStreamMarkers(streamText);
     if (visible) renderMarkdownInto(ensureStreamNode(), visible);
     else if (streamNode) clear(streamNode);
-    messagesEl.scrollTop = messagesEl.scrollHeight;
+    if (autoFollow) scrollToBottom();
+    else if (messagesEl.scrollTop !== savedTop) setScrollTop(savedTop);
   };
   function ensureStreamNode() {
     if (!streamNode) { streamNode = el('div', { className: 'body md-body' }); messagesEl.append(el('article', { className: 'message assistant streaming' }, el('div', { className: 'author', text: '创作助手（正在回复…）' }), streamNode)); }
@@ -222,12 +218,8 @@ export function createChat(cb) {
 
   function attachCandidate(info) {
     if (!info?.candidateId || !info?.pageKey) return;
-    pubContext = null;
-    renderPubHint();
-    attachedCand = {
-      pageKey: info.pageKey, candidateId: info.candidateId,
-      displayMark: info.displayMark || info.pageKey, versionLabel: info.versionLabel || '版本 1',
-    };
+    pubContext = null; renderPubHint();
+    attachedCand = { pageKey: info.pageKey, candidateId: info.candidateId, displayMark: info.displayMark || info.pageKey, versionLabel: info.versionLabel || '版本 1' };
     renderAttachment(); syncButtons();
   }
 
@@ -301,16 +293,17 @@ export function createChat(cb) {
     );
   }
 
-  function renderMessages(messages) {
+  function renderMessages(messages, switched = false) {
+    const savedTop = switched ? 0 : messagesEl.scrollTop;
     cancelStreamFrame(); clear(messagesEl); streamNode = null; actionButtons.length = 0;
     if (!workId) {
       messagesEl.append(emptyBox('开始你的下一篇知识漫画', '直接在这里输入想法或参考材料即可自动创建新主题开始创作，也可以点击左侧「+ 新主题」或选择已有作品。'));
-      return;
+      setScrollTop(0); return;
     }
     const hasPending = Boolean(pendingUserText) && !messages.slice(lastMsgCount).some((m) => m.role === 'user' && m.content === pendingUserText);
     if (!messages.length && !hasPending && !streamText) {
       messagesEl.append(emptyBox('先聊聊这篇想讲清什么', '可以粘贴参考材料、说明目标读者，或直接点击「生成分镜」进入分镜与文案确认。'));
-      return;
+      setScrollTop(0); return;
     }
     for (const m of messages) {
       if (m.role === 'user') {
@@ -329,14 +322,17 @@ export function createChat(cb) {
       const visible = stripStreamMarkers(streamText);
       if (visible) renderMarkdownInto(ensureStreamNode(), visible);
     }
-    messagesEl.scrollTop = messagesEl.scrollHeight;
+    if (switched || autoFollow) scrollToBottom();
+    else setScrollTop(savedTop);
   }
 
   function appendDelta(targetWorkId, delta) {
     if (targetWorkId !== workId || !delta) return;
     if (activityState?.kind === 'discussion') stopActivity();
     messagesEl.querySelector('.empty-state')?.remove();
+    const hadNode = Boolean(streamNode);
     streamText += delta; ensureStreamNode();
+    if (!hadNode && autoFollow) scrollToBottom();
     if (streamRaf === null) streamRaf = typeof requestAnimationFrame === 'function' ? requestAnimationFrame(flushStreamRender) : setTimeout(flushStreamRender, 16);
   }
   const clearStream = () => { cancelStreamFrame(); streamText = ''; streamNode = null; if (activityState?.kind === 'discussion') stopActivity(); };
@@ -463,7 +459,7 @@ export function createChat(cb) {
 
   function render(detail) {
     const nextId = detail?.work?.id || null, switched = nextId !== workId;
-    if (switched) { clearDraftTimer(); clearStream(); stopActivity(); pendingUserText = ''; pendingAttachment = null; pendingPubFocus = null; attachedCand = null; pubContext = null; lastMsgCount = 0; progressByJob.clear(); busyPagesByJob.clear(); activeJobs = []; if (refFile) refFile.value = ''; }
+    if (switched) { clearDraftTimer(); clearStream(); stopActivity(); autoFollow = true; pendingUserText = ''; pendingAttachment = null; pendingPubFocus = null; attachedCand = null; pubContext = null; lastMsgCount = 0; progressByJob.clear(); busyPagesByJob.clear(); activeJobs = []; if (refFile) refFile.value = ''; }
     workId = nextId;
     if (switched && workId && pubGenWorks.has(workId)) startActivity('publication', '正在整理发布文案', '正在整合分镜与讨论脉络…', workId);
     hasStoryboard = Boolean(detail?.storyboard);
@@ -514,7 +510,7 @@ export function createChat(cb) {
     renderInteractions(detail?.pending_interactions || []);
     const msgs = detail?.messages || [];
     if (!pendingUserText) lastMsgCount = msgs.length;
-    renderMessages(msgs); renderAttachment(); renderPubHint(); syncButtons();
+    renderMessages(msgs, switched); renderAttachment(); renderPubHint(); syncButtons();
   }
 
   async function saveDraftNow() {
@@ -549,6 +545,19 @@ export function createChat(cb) {
     await persistMaterials(targetId, text);
   }
 
+  messagesEl.addEventListener('scroll', () => {
+    if (syncingScroll || !(messagesEl.clientHeight > 0)) return;
+    const top = messagesEl.scrollTop, delta = top - lastScrollTop, gap = scrollGap();
+    if (Math.abs(delta) <= 0.5) return;
+    if (gap > FOLLOW_THRESHOLD || (delta < 0 && gap > 4)) autoFollow = false;
+    else if (delta > 0 && gap <= FOLLOW_THRESHOLD) autoFollow = true;
+    lastScrollTop = top;
+  }, { passive: true });
+  messagesEl.addEventListener('wheel', (e) => {
+    if (e.deltaY < 0 && messagesEl.scrollHeight > (messagesEl.clientHeight || 0) + 2) autoFollow = false;
+    else if (e.deltaY > 0 && !autoFollow && scrollGap() <= FOLLOW_THRESHOLD) autoFollow = true;
+  }, { passive: true });
+
   composerEl.addEventListener('input', () => {
     draftDirty = true; syncButtons();
     if (!workId) return;
@@ -576,7 +585,7 @@ export function createChat(cb) {
       attachedCand = null; pubContext = null; renderAttachment(); renderPubHint();
       messagesEl.querySelector('.empty-state')?.remove();
       messagesEl.append(userBubble(text, sentAtt, sentPub));
-      messagesEl.scrollTop = messagesEl.scrollHeight;
+      autoFollow = true; scrollToBottom();
       composerEl.value = ''; draftStatus.textContent = '';
       if (hadWork && (rawText || lastSavedDraft)) { await api('PUT', `/api/works/${encodeURIComponent(targetId)}/draft`, { text: '' }); lastSavedDraft = ''; }
       const body = sentAtt
@@ -621,19 +630,12 @@ export function createChat(cb) {
   }
 
   function startPublicationDiscussion(ctx = { mode: 'discuss' }) {
-    attachedCand = null;
-    renderAttachment();
-    const raw = ctx && typeof ctx === 'object' ? ctx : {};
-    const text = String(raw.text || '').trim();
+    attachedCand = null; renderAttachment();
+    const raw = ctx && typeof ctx === 'object' ? ctx : {}, text = String(raw.text || '').trim();
     pubContext = raw.mode === 'refine' && text
-      ? {
-          mode: 'refine', part: String(raw.part || '').trim(), option_id: String(raw.option_id || '').trim(),
-          label: String(raw.label || '').trim(), angle: String(raw.angle || '').trim(), text,
-        }
+      ? { mode: 'refine', part: String(raw.part || '').trim(), option_id: String(raw.option_id || '').trim(), label: String(raw.label || '').trim(), angle: String(raw.angle || '').trim(), text }
       : { mode: 'discuss' };
-    renderPubHint();
-    syncButtons();
-    composerEl.focus();
+    renderPubHint(); syncButtons(); composerEl.focus();
   }
 
   async function handleGeneratePublication() {
@@ -651,7 +653,7 @@ export function createChat(cb) {
         draftDirty = false; pendingUserText = displayText; pendingAttachment = null; pendingPubFocus = focusOpt; optimisticShown = true;
         messagesEl.querySelector('.empty-state')?.remove();
         messagesEl.append(userBubble(displayText, null, focusOpt));
-        messagesEl.scrollTop = messagesEl.scrollHeight;
+        autoFollow = true; scrollToBottom();
         composerEl.value = ''; draftStatus.textContent = '';
         startActivity('publication', '正在整理发布文案', '正在整合分镜与讨论脉络…', targetId);
       }
@@ -691,8 +693,7 @@ export function createChat(cb) {
 
   function setExternalPubBusy(wid, flag) {
     if (!wid) return;
-    if (flag) extPubBusyWorks.add(wid);
-    else extPubBusyWorks.delete(wid);
+    if (flag) extPubBusyWorks.add(wid); else extPubBusyWorks.delete(wid);
     if (wid === workId) syncButtons();
   }
 

@@ -6471,3 +6471,196 @@ test('chat.js publication co-creation hint, mutual exclusion, refine discuss, le
     assert.equal(els.generatePublicationBtn.disabled, false);
   });
 });
+
+test('chat.js sticky auto-follow follows at bottom, yields on scroll/wheel up, survives same-work refresh, ignores bounce/async scroll, and resumes on bottom/send/switch', async () => {
+  const prevRaf = globalThis.requestAnimationFrame;
+  const prevCancelRaf = globalThis.cancelAnimationFrame;
+  let rafSeq = 0;
+  const rafQueue = new Map();
+  globalThis.requestAnimationFrame = (fn) => { const id = ++rafSeq; rafQueue.set(id, fn); return id; };
+  globalThis.cancelAnimationFrame = (id) => { rafQueue.delete(id); };
+  const flushRaf = () => {
+    const entries = [...rafQueue.entries()];
+    rafQueue.clear();
+    for (const [, fn] of entries) fn();
+  };
+
+  try {
+    let latestMessages = [];
+    await withChatHarness({
+      onFetch: async (method, url) => {
+        if (method === 'POST' && url.endsWith('/messages')) return jsonResp({ ok: true });
+        if (method === 'POST' && url.endsWith('/publication/generate')) return jsonResp({ ok: true });
+        return jsonResp({ ok: true });
+      },
+      onRefreshWork: async (chat) => {
+        chat.render({
+          work: { id: 'w1', title: '滚动测试', materials: '', composer_draft: '' },
+          storyboard: { revision: 1 },
+          messages: latestMessages,
+          active_jobs: [],
+          pending_interactions: [],
+        });
+      },
+    }, async ({ chat, els }) => {
+      // Install realistic scroll geometry + clamping on #messages
+      const clientHeight = 300;
+      let scrollTopVal = 0;
+      let extraHeight = 0;
+      const calcScrollHeight = () => (
+        els.messages.childNodes.length === 0
+          ? clientHeight
+          : Math.max(clientHeight, els.messages.childNodes.length * 90 + els.messages.textContent.length * 4 + extraHeight)
+      );
+      const maxScroll = () => Math.max(0, calcScrollHeight() - clientHeight);
+      Object.defineProperties(els.messages, {
+        clientHeight: { get: () => clientHeight, configurable: true },
+        scrollHeight: { get: () => calcScrollHeight(), configurable: true },
+        scrollTop: {
+          get: () => scrollTopVal,
+          set: (v) => { scrollTopVal = Math.max(0, Math.min(Number(v) || 0, maxScroll())); },
+          configurable: true,
+        },
+      });
+      const origRemoveChild = els.messages.removeChild.bind(els.messages);
+      els.messages.removeChild = (child) => {
+        const res = origRemoveChild(child);
+        scrollTopVal = Math.min(scrollTopVal, maxScroll());
+        return res;
+      };
+      const userScrollTo = async (top) => {
+        els.messages.scrollTop = top;
+        await els.messages.trigger('scroll');
+      };
+
+      const longSeedMessages = Array.from({ length: 6 }, (_, i) => ({
+        role: i % 2 === 0 ? 'user' : 'assistant',
+        content: `第 ${i + 1} 条历史消息：${'用于撑开滚动区域的较长对话内容。'.repeat(3)}`,
+      }));
+      latestMessages = longSeedMessages.slice();
+      const mkDetail = (id, messages) => ({
+        work: { id, title: `作品 ${id}`, materials: '', composer_draft: '' },
+        storyboard: { revision: 1 },
+        messages,
+        active_jobs: [],
+        pending_interactions: [],
+      });
+
+      // 1. Initial render & bottom streaming auto-follow
+      chat.render(mkDetail('w1', longSeedMessages));
+      assert.ok(maxScroll() > 500, 'seed conversation should overflow #messages');
+      assert.equal(els.messages.scrollTop, maxScroll(), 'initial load must scroll to bottom');
+
+      chat.appendDelta('w1', '第一段流式回复内容，正在逐步输出。\n\n');
+      assert.equal(els.messages.scrollTop, maxScroll(), 'first delta creating stream node must stay at bottom');
+      flushRaf();
+      const afterChunk1 = maxScroll();
+      assert.equal(els.messages.scrollTop, afterChunk1);
+
+      chat.appendDelta('w1', '第二段流式回复内容：'.repeat(8) + '\n\n');
+      flushRaf();
+      const afterChunk2 = maxScroll();
+      assert.ok(afterChunk2 > afterChunk1);
+      assert.equal(els.messages.scrollTop, afterChunk2, 'streaming at bottom must keep auto-following');
+
+      // 5a. Bottom rubber-band bounce (gap <= 4) & programmatic async scroll (delta === 0) must NOT disable autoFollow
+      await userScrollTo(maxScroll() - 3);
+      chat.appendDelta('w1', '橡皮筋回弹后的流式增量内容。'.repeat(6) + '\n\n');
+      flushRaf();
+      assert.equal(els.messages.scrollTop, maxScroll(), 'small rubber-band gap <= 4 must not break autoFollow');
+
+      // Simulate content growing before an already-queued async scroll event fires at unchanged scrollTop
+      const pinnedTop = els.messages.scrollTop;
+      extraHeight = 160;
+      assert.ok(maxScroll() - els.messages.scrollTop > 32, 'gap is > threshold while scrollTop did not move');
+      await els.messages.trigger('scroll');
+      assert.equal(els.messages.scrollTop, pinnedTop);
+      extraHeight = 0;
+      chat.appendDelta('w1', '异步 scroll 事件后的流式增量。'.repeat(6) + '\n\n');
+      flushRaf();
+      assert.equal(els.messages.scrollTop, maxScroll(), 'async scroll with zero scrollTop delta must not break autoFollow');
+
+      // 2a. User scrolls up via scroll event (even slight upward move with gap > 4) -> stops auto-follow
+      const readTop1 = maxScroll() - 12;
+      await userScrollTo(readTop1);
+      chat.appendDelta('w1', '上滑阅读期间到达的增量一。'.repeat(10) + '\n\n');
+      flushRaf();
+      assert.equal(els.messages.scrollTop, readTop1, 'slight upward scroll (gap > 4) must detach autoFollow');
+      chat.appendDelta('w1', '上滑阅读期间到达的增量二。'.repeat(10) + '\n\n');
+      flushRaf();
+      assert.equal(els.messages.scrollTop, readTop1, 'subsequent deltas must not yank user back to bottom');
+      assert.ok(maxScroll() > readTop1 + 100);
+
+      // 3. Same-work chat.render(detail) (simulating chat.done / background SSE refresh) keeps scrollTop
+      latestMessages = [
+        ...longSeedMessages,
+        { role: 'assistant', content: '流式完成后落库的完整回复内容。'.repeat(30) },
+      ];
+      chat.clearStream();
+      chat.render(mkDetail('w1', latestMessages));
+      assert.equal(els.messages.scrollTop, readTop1, 'same-work render after stream done must keep user scrollTop');
+      assert.notEqual(els.messages.scrollTop, 0);
+      assert.notEqual(els.messages.scrollTop, maxScroll());
+
+      // 4a. User scrolls back down into FOLLOW_THRESHOLD -> autoFollow resumes
+      await userScrollTo(maxScroll() - 20);
+      chat.appendDelta('w1', '滚回底部附近后的新流式段落。'.repeat(10) + '\n\n');
+      flushRaf();
+      assert.equal(els.messages.scrollTop, maxScroll(), 'scrolling back within threshold must resume autoFollow');
+
+      // 2b. User nudges up via wheel (deltaY < 0) before rAF fires -> immediately detaches autoFollow
+      const wheelPinnedTop = els.messages.scrollTop;
+      await els.messages.trigger('wheel', { deltaY: -40 });
+      chat.appendDelta('w1', '滚轮上滑后立即到达的新段落。'.repeat(10) + '\n\n');
+      flushRaf();
+      assert.equal(els.messages.scrollTop, wheelPinnedTop, 'wheel deltaY < 0 must detach before next rAF flush');
+      assert.ok(maxScroll() > wheelPinnedTop + 80);
+
+      // 4b. Wheel deltaY > 0 near bottom re-enables autoFollow even if scrollTop cannot advance further
+      await userScrollTo(maxScroll() - 16); // still detached if moving up or already detached; ensure detached then nudge wheel down
+      await els.messages.trigger('wheel', { deltaY: -10 }); // detach while within FOLLOW_THRESHOLD
+      await els.messages.trigger('wheel', { deltaY: 20 }); // wheel down while gap <= FOLLOW_THRESHOLD -> re-enables
+      chat.appendDelta('w1', '底部附近向下滚轮恢复跟随后的增量。'.repeat(10) + '\n\n');
+      flushRaf();
+      assert.equal(els.messages.scrollTop, maxScroll(), 'wheel deltaY > 0 within threshold must resume autoFollow');
+
+      // 6a. User scrolled way up, then sends a new discussion message -> restores autoFollow and scrolls to bottom
+      chat.clearStream();
+      await userScrollTo(120);
+      assert.equal(els.messages.scrollTop, 120);
+      els.composerInput.value = '继续深入讲讲这部分';
+      latestMessages = [...latestMessages, { role: 'user', content: '继续深入讲讲这部分' }];
+      await els.sendDiscussBtn.trigger('click');
+      assert.equal(els.messages.scrollTop, maxScroll(), 'sending a new message must restore autoFollow and scroll to bottom');
+      chat.appendDelta('w1', '新提问后的流式回复。'.repeat(10) + '\n\n');
+      flushRaf();
+      assert.equal(els.messages.scrollTop, maxScroll(), 'streaming after user send must auto-follow');
+
+      // 6b. User scrolled up on same work, then clicks generatePublicationBtn -> restores autoFollow and scrolls to bottom
+      chat.clearStream();
+      await userScrollTo(60);
+      assert.equal(els.messages.scrollTop, 60);
+      els.composerInput.value = '帮我整理一版发布文案';
+      latestMessages = [...latestMessages, { role: 'user', content: '帮我整理一版发布文案' }];
+      await els.generatePublicationBtn.trigger('click');
+      assert.equal(els.messages.scrollTop, maxScroll(), 'handleGeneratePublication must restore autoFollow and scroll to bottom');
+
+      // 6c. User scrolled up, then switches to another work -> resets autoFollow and scrolls new work to bottom
+      chat.clearStream();
+      await userScrollTo(80);
+      assert.equal(els.messages.scrollTop, 80);
+      const w2Messages = Array.from({ length: 6 }, (_, i) => ({
+        role: i % 2 === 0 ? 'user' : 'assistant',
+        content: `作品二第 ${i + 1} 条消息：${'用于撑开另一篇作品对话区的内容。'.repeat(3)}`,
+      }));
+      chat.render(mkDetail('w2', w2Messages));
+      assert.equal(els.messages.scrollTop, maxScroll(), 'switching work must reset autoFollow and scroll to bottom');
+      chat.appendDelta('w2', '作品二的流式增量内容。'.repeat(8) + '\n\n');
+      flushRaf();
+      assert.equal(els.messages.scrollTop, maxScroll(), 'streaming in newly switched work must auto-follow');
+    });
+  } finally {
+    globalThis.requestAnimationFrame = prevRaf;
+    globalThis.cancelAnimationFrame = prevCancelRaf;
+  }
+});
