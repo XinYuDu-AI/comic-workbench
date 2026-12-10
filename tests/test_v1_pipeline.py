@@ -514,7 +514,7 @@ class TestV1PipelineAndApp(unittest.TestCase):
             app.close()
 
     def test_visual_review_and_bounded_auto_repair_budget_across_restart(self) -> None:
-        spec = _sample_spec("严格文案")
+        spec = _sample_spec("严格文案测试")
         img_n = {"n": 0}
         image_prompts: list[str] = []
         review_prompts: list[str] = []
@@ -528,7 +528,7 @@ class TestV1PipelineAndApp(unittest.TestCase):
                 return ExecutionResult(text="ok", artifacts=[out], capabilities={"image"}, image_attempts=1)
             if req.operation == "text_read":
                 # Always report typo so we verify budget strictly caps auto-repair at 1 (total 2)!
-                return ExecutionResult(text=_blind_blocks_from_spec(spec, "p1", typo_on_id="p1_d1", typo_text="严格错字"))
+                return ExecutionResult(text=_blind_blocks_from_spec(spec, "p1", typo_on_id="p1_d1", typo_text="严格错字测试"))
             if req.operation == "review":
                 review_prompts.append(req.prompt)
                 if len(review_prompts) == 1:
@@ -615,6 +615,162 @@ class TestV1PipelineAndApp(unittest.TestCase):
             self.assertIsNone(p1["adopted_candidate_id"])  # Left for manual user review!
         finally:
             app.close()
+
+    def test_auto_repair_skips_non_substantive_text_issues_and_minor_prose_punct(self) -> None:
+        spec = {
+            "title": "TCP 三次握手",
+            "subtitle": "为什么不是两次",
+            "footer": "@知识漫画",
+            "core_question": "为什么建立可靠连接需要三次握手？",
+            "art_direction": "清爽线条技术漫画",
+            "characters": [
+                {"name": "小图", "appearance": "蓝色连帽衫"},
+                {"name": "阿明", "appearance": "黑框眼镜"},
+            ],
+            "pages": [{
+                "page_key": "p1",
+                "role": "main",
+                "subtitle": "第一次握手",
+                "page_label": "",
+                "purpose": "引出 SYN",
+                "panels": [
+                    {
+                        "scene": "工程师点击连接",
+                        "shot_focus": "终端",
+                        "dialogue": [
+                            {"speaker": "小图", "text": "握手从 SYN 开始，别跳过。"},
+                            {"speaker": "阿明", "text": "先确认序号再发送。"},
+                        ],
+                        "screen_text": "SYN seq=100",
+                        "interface_label": "TCP 客户端",
+                        "diagram": {},
+                    },
+                    {
+                        "scene": "服务器收到握手请求",
+                        "shot_focus": "服务端状态灯",
+                        "dialogue": [{"speaker": "小图", "text": "收到请求马上回复。"}],
+                        "screen_text": "",
+                        "interface_label": "",
+                        "diagram": {},
+                    },
+                ],
+            }],
+        }
+
+        def make_blocks(case: str) -> str:
+            blocks = json.loads(_blind_blocks_from_spec(spec, "p1"))["blocks"]
+            if case == "extra":
+                blocks.append({
+                    "id": "b_extra", "text": "界面多余小字", "order": 99, "readable": "readable",
+                    "speaker": "", "object_id": "obj_extra", "panel": 1, "region": "interface",
+                })
+            elif case == "panel_mismatch":
+                for b in blocks:
+                    if b["text"] == "收到请求马上回复。":
+                        b["panel"] = 1
+            elif case == "order":
+                d1 = next(b for b in blocks if b["text"] == "握手从 SYN 开始，别跳过。")
+                d2 = next(b for b in blocks if b["text"] == "先确认序号再发送。")
+                d1["order"], d2["order"] = d2["order"], d1["order"]
+            elif case == "minor_prose_punct":
+                for b in blocks:
+                    if b["text"] == "握手从 SYN 开始，别跳过。":
+                        b["text"] = "握手从SYN开始, 别跳过"
+            else:
+                raise AssertionError(case)
+            return json.dumps({"blocks": blocks}, ensure_ascii=False)
+
+        for case, exp_decision, exp_kind in (
+            ("extra", "differ", "extra"),
+            ("panel_mismatch", "differ", "panel_mismatch"),
+            ("order", "differ", "order"),
+            ("minor_prose_punct", "uncertain", "difference"),
+        ):
+            with self.subTest(case=case):
+                counts = {"image": 0, "text_read": 0}
+
+                def handler(req: ExecutionRequest, _on_event: Callable[[dict[str, Any]], None], _case: str = case, _counts: dict[str, int] = counts) -> ExecutionResult:
+                    _counts[req.operation] = _counts.get(req.operation, 0) + 1
+                    if req.operation == "image":
+                        out = req.work_dir / f"{_case}_{_counts['image']}.png"
+                        out.write_bytes(_png_bytes((70, 120, 160)))
+                        return ExecutionResult(text="ok", artifacts=[out], capabilities={"image"}, image_attempts=1)
+                    if req.operation == "text_read":
+                        return ExecutionResult(text=make_blocks(_case))
+                    raise AssertionError(req.operation)
+
+                app = WorkbenchApp(self.root / f"data_skip_{case}", backend=ScriptedBackend(handler))
+                try:
+                    app.library.update_settings({"enable_auto_repair": True, "enable_visual_review": False})
+                    work = app.library.create_work(f"跳过自动修-{case}")
+                    app.chat.save_storyboard(work["id"], spec)
+                    job = app.pipeline.start_draw(work["id"], page_keys=["p1"], sync=True)
+                    self.assertEqual(job["status"], "completed")
+                    # Strictly drawn ONCE — zero auto-repair redraw!
+                    self.assertEqual(counts, {"image": 1, "text_read": 1})
+                    p1 = app.get_work_detail(work["id"])["pages"][0]
+                    self.assertEqual(len(p1["candidates"]), 1)
+                    self.assertIsNone(p1["adopted_candidate_id"])
+                    tc = p1["candidates"][0]["text_check"]
+                    self.assertEqual(tc["decision"], exp_decision)
+                    self.assertEqual([i["kind"] for i in tc["issues"]], [exp_kind])
+                finally:
+                    app.close()
+
+    def test_auto_repair_triggers_only_for_substantive_defects_and_filters_extra_noise(self) -> None:
+        spec = _sample_spec("握手从 SYN 开始。")
+        for case in ("missing", "difference"):
+            with self.subTest(case=case):
+                image_prompts: list[str] = []
+                read_n = {"n": 0}
+
+                def handler(req: ExecutionRequest, _on_event: Callable[[dict[str, Any]], None], _case: str = case, _prompts: list[str] = image_prompts, _read_n: dict[str, int] = read_n) -> ExecutionResult:
+                    if req.operation == "image":
+                        _prompts.append(req.prompt)
+                        out = req.work_dir / f"{_case}_{len(_prompts)}.png"
+                        out.write_bytes(_png_bytes((50 * len(_prompts) % 255, 110, 190)))
+                        return ExecutionResult(text="ok", artifacts=[out], capabilities={"image"}, image_attempts=1)
+                    if req.operation == "text_read":
+                        _read_n["n"] += 1
+                        if _read_n["n"] == 1:
+                            blocks = json.loads(_blind_blocks_from_spec(spec, "p1"))["blocks"]
+                            if _case == "missing":
+                                blocks = [b for b in blocks if b["text"] != "握手从 SYN 开始。"]
+                            else:
+                                for b in blocks:
+                                    if b["text"] == "握手从 SYN 开始。":
+                                        b["text"] = "握手从 SYM 开始。"
+                            blocks.append({
+                                "id": "b_noise", "text": "多余界面噪声角标", "order": 99, "readable": "readable",
+                                "speaker": "", "object_id": "obj_noise", "panel": 1, "region": "interface",
+                            })
+                            return ExecutionResult(text=json.dumps({"blocks": blocks}, ensure_ascii=False))
+                        return ExecutionResult(text=_blind_blocks_from_spec(spec, "p1"))
+                    raise AssertionError(req.operation)
+
+                app = WorkbenchApp(self.root / f"data_repair_{case}", backend=ScriptedBackend(handler))
+                try:
+                    app.library.update_settings({"enable_auto_repair": True, "enable_visual_review": False})
+                    work = app.library.create_work(f"定向自动修-{case}")
+                    app.chat.save_storyboard(work["id"], spec)
+                    job = app.pipeline.start_draw(work["id"], page_keys=["p1"], sync=True)
+                    self.assertEqual(job["status"], "completed")
+                    # Initial draw + 1 bounded auto-repair = 2 draws
+                    self.assertEqual(len(image_prompts), 2)
+                    repair_prompt = image_prompts[1]
+                    if case == "missing":
+                        self.assertIn("text-missing-p1_d1", repair_prompt)
+                    else:
+                        self.assertIn("text-difference-p1_d1", repair_prompt)
+                        self.assertIn("握手从 SYM 开始。", repair_prompt)
+                    # Extra noise MUST NOT be forwarded into auto-repair prompt!
+                    self.assertNotIn("多余界面噪声角标", repair_prompt)
+                    self.assertNotIn("text-extra-", repair_prompt)
+                    p1 = app.get_work_detail(work["id"])["pages"][0]
+                    self.assertEqual(len(p1["candidates"]), 2)
+                    self.assertEqual(p1["candidates"][0]["text_check"]["decision"], "pass")
+                finally:
+                    app.close()
 
     def test_restart_recovery_preserves_saved_candidates(self) -> None:
         spec = _sample_spec()

@@ -1034,6 +1034,210 @@ class ComparePageTextRegressionTests(unittest.TestCase):
         match_by_req = {m['requirement']: m['observation'] for m in res_same['matches']}
         self.assertEqual(match_by_req, {'p5_d1': 'b_dlg', 'p5_s1': 'b_scr'})
 
+    def test_minor_prose_punct_diff_downgraded_while_strict_kinds_stay_major(self):
+        # Direct helper checks: full/half-width punct, quotes, ellipsis, dash, CJK/punct spaces, optional trailing period
+        minor_pairs = [
+            ('缓存机制：为什么快', '缓存机制: 为什么快'),
+            ('相同参数，取出结果。', '相同参数, 取出结果'),
+            ('第一次握手', '第一次握手。'),
+            ('握手从 SYN 开始。', '握手从SYN开始.'),
+            ('先说「消费」再谈「投资」？', '先说“消费”再谈"投资"?'),
+            ('别急（马上就好）！', '别急 (马上就好)!'),
+            ('等待…', '等待...'),
+            ('核心思路—先查再算；别重复', '核心思路 - 先查再算; 别重复'),
+        ]
+        for exp, obs in minor_pairs:
+            self.assertTrue(text_check._is_minor_prose_punct_diff(exp, obs), (exp, obs))
+
+        # Non-minor / rejected cases
+        non_minor_pairs = [
+            ('相同参数，取出结果。', '相同参数，取出结果。'),  # exact identical
+            ('相同参数，取出结果。', '相同参数，取出结过。'),  # real typo
+            ('相同参数，取出结果？', '相同参数，取出结果。'),  # question mark vs period
+            ('等待...', '等待'),                                # ellipsis vs no ellipsis
+            ('auth.py 第 42 行', 'authpy 第 42 行'),            # internal dot missing
+            ('hello world', 'helloworld'),                      # ASCII word boundary lost
+            ('04｜检查', '04 | 检查'),                          # pipe stays handled by _near_symbol
+            ('。', '.'),                                        # pure punctuation
+            ('……', '...'),                                      # pure punctuation
+            ('？', '?'),                                        # pure punctuation
+        ]
+        for exp, obs in non_minor_pairs:
+            self.assertFalse(text_check._is_minor_prose_punct_diff(exp, obs), (exp, obs))
+
+        # End-to-end prose page: title colon/space + subtitle trailing period + dialogue comma/quotes/speaker wrapper -> all minor, decision='uncertain', auto_repair=[]
+        prose_reqs = [
+            {'id': 'title', 'kind': 'prose', 'text': '缓存机制：为什么快', 'source': 'title', 'speaker': '', 'panel': 0, 'role': 'title', 'line': 0},
+            {'id': 'subtitle', 'kind': 'prose', 'text': '握手从 SYN 开始', 'source': 'subtitle', 'speaker': '', 'panel': 0, 'role': 'subtitle', 'line': 0},
+            {'id': 'p1_d1', 'kind': 'prose', 'text': '相同参数，取出结果。', 'source': 'panel_1.dialogue_1', 'speaker': '阿明', 'panel': 1, 'role': 'dialogue', 'line': 1},
+            {'id': 'p1_d2', 'kind': 'prose', 'text': '先查抽屉，再算账。', 'source': 'panel_1.dialogue_2', 'speaker': '小柚', 'panel': 1, 'role': 'dialogue', 'line': 2},
+        ]
+        prose_obs = [
+            {'id': 'b1', 'text': '缓存机制: 为什么快', 'order': 1, 'readable': 'readable', 'speaker': '', 'object_id': 't1', 'panel': 0, 'region': 'title'},
+            {'id': 'b2', 'text': '握手从SYN开始。', 'order': 2, 'readable': 'readable', 'speaker': '', 'object_id': 's1', 'panel': 0, 'region': 'subtitle'},
+            {'id': 'b3', 'text': '「相同参数, 取出结果」', 'order': 3, 'readable': 'readable', 'speaker': '阿明', 'object_id': 'd1', 'panel': 1, 'region': 'dialogue'},
+            {'id': 'b4', 'text': '小柚：「先查抽屉,再算账」', 'order': 4, 'readable': 'readable', 'speaker': '', 'object_id': 'd2', 'panel': 1, 'region': 'dialogue'},
+        ]
+        res_prose = text_check.compare_page_text(prose_reqs, prose_obs)
+        self.assertEqual(res_prose['decision'], 'uncertain')
+        self.assertEqual(res_prose['summary'], '核心文案已对齐，有 4 处轻微提示建议目视确认。')
+        self.assertEqual(len(res_prose['issues']), 4)
+        for iss in res_prose['issues']:
+            self.assertEqual(iss['kind'], 'difference')
+            self.assertEqual(iss['severity'], 'minor')
+            self.assertEqual(iss['certainty'], 'uncertain')
+            self.assertIn('仅标点形态或空格略有差异', iss['instruction'])
+        self.assertEqual(text_check.auto_repair_issues(res_prose), [])
+
+        # Wrong inline speaker or known speaker swap on dialogue MUST NOT be downgraded to minor even if body only has punct diff
+        obs_wrong_inline = [
+            prose_obs[0], prose_obs[1],
+            {'id': 'b3', 'text': '小柚：「相同参数, 取出结果」', 'order': 3, 'readable': 'readable', 'speaker': '', 'object_id': 'd1', 'panel': 1, 'region': 'dialogue'},
+            prose_obs[3],
+        ]
+        res_wrong_inline = text_check.compare_page_text(prose_reqs, obs_wrong_inline)
+        self.assertEqual(res_wrong_inline['decision'], 'differ')
+        self.assertEqual([i['id'] for i in text_check.auto_repair_issues(res_wrong_inline)], ['text-difference-p1_d1'])
+
+        obs_wrong_spk_field = [
+            prose_obs[0], prose_obs[1],
+            {'id': 'b3', 'text': '相同参数, 取出结果', 'order': 3, 'readable': 'readable', 'speaker': '小柚', 'object_id': 'd1', 'panel': 1, 'region': 'dialogue'},
+            prose_obs[3],
+        ]
+        res_wrong_spk = text_check.compare_page_text(prose_reqs, obs_wrong_spk_field)
+        self.assertEqual(res_wrong_spk['decision'], 'differ')
+        self.assertEqual([i['id'] for i in text_check.auto_repair_issues(res_wrong_spk)], ['text-difference-p1_d1'])
+
+        # Strict kinds (code, screen, data) NEVER relax punctuation or whitespace differences
+        strict_cases = [
+            (
+                'code',
+                {'id': 'p1_code', 'kind': 'code', 'text': 'def load(key):', 'source': 'panel_1.screen_text', 'speaker': '', 'panel': 1, 'role': 'screen', 'line': 0},
+                {'id': 'b1', 'text': 'def load(key)：', 'order': 1, 'readable': 'readable', 'speaker': '', 'object_id': 'c1', 'panel': 1, 'region': 'screen'},
+            ),
+            (
+                'screen',
+                {'id': 'p1_iface', 'kind': 'screen', 'text': '状态：待确认', 'source': 'panel_1.interface_label', 'speaker': '', 'panel': 1, 'role': 'interface', 'line': 0},
+                {'id': 'b1', 'text': '状态: 待确认', 'order': 1, 'readable': 'readable', 'speaker': '', 'object_id': 'i1', 'panel': 1, 'region': 'interface'},
+            ),
+            (
+                'data',
+                {'id': 'p1_data', 'kind': 'data', 'text': '1/4', 'source': 'page_mark', 'speaker': '', 'panel': 0, 'role': 'page_mark', 'line': 0},
+                {'id': 'b1', 'text': '1 / 4', 'order': 1, 'readable': 'readable', 'speaker': '', 'object_id': 'm1', 'panel': 0, 'region': 'page_mark'},
+            ),
+        ]
+        for label, req, obs in strict_cases:
+            res_strict = text_check.compare_page_text([req], [obs])
+            self.assertEqual(res_strict['decision'], 'differ', label)
+            self.assertEqual(len(res_strict['issues']), 1, label)
+            self.assertEqual(res_strict['issues'][0]['severity'], 'major', label)
+            self.assertNotEqual(res_strict['issues'][0].get('certainty'), 'uncertain', label)
+            repair_ids = [i['id'] for i in text_check.auto_repair_issues(res_strict)]
+            self.assertEqual(repair_ids, [res_strict['issues'][0]['id']], label)
+
+    def test_auto_repair_issues_filtering_kinds_and_mixed_scenarios(self):
+        self.assertEqual(text_check.AUTO_REPAIR_KINDS, frozenset({'missing', 'difference', 'speaker', 'status'}))
+        self.assertEqual(text_check.auto_repair_issues(None), [])
+        self.assertEqual(text_check.auto_repair_issues({'decision': 'pass', 'issues': []}), [])
+        self.assertEqual(text_check.auto_repair_issues({'decision': 'uncertain', 'issues': [{'id': 'a', 'kind': 'missing', 'severity': 'major'}]}), [])
+        self.assertEqual(text_check.auto_repair_issues({'decision': 'differ', 'issues': 'bad'}), [])
+
+        spec = _sample_storyboard()
+        reqs = models.extract_page_text_requirements(spec, 'p1')
+
+        # 1. Substantive defects (difference, missing, speaker, status) ALL enter auto_repair_issues
+        obs_diff = _obs_from_reqs(reqs)
+        for b in obs_diff:
+            if b['text'] == '相同参数，取出结果。':
+                b['text'] = '相同参数，取出结过。'
+        res_diff = text_check.compare_page_text(reqs, obs_diff)
+        self.assertEqual([i['id'] for i in text_check.auto_repair_issues(res_diff)], ['text-difference-p1_d1'])
+
+        obs_miss = [b for b in _obs_from_reqs(reqs) if b['text'] != '先查抽屉，再算账。']
+        res_miss = text_check.compare_page_text(reqs, obs_miss)
+        self.assertEqual([i['id'] for i in text_check.auto_repair_issues(res_miss)], ['text-missing-p1_d2'])
+
+        obs_spk = _obs_from_reqs(reqs)
+        for b in obs_spk:
+            if b['text'] == '相同参数，取出结果。':
+                b['speaker'] = '小柚'
+        res_spk = text_check.compare_page_text(reqs, obs_spk)
+        self.assertEqual([i['id'] for i in text_check.auto_repair_issues(res_spk)], ['text-speaker-p1_d1'])
+
+        obs_status = _obs_from_reqs(reqs)
+        for b in obs_status:
+            if b['text'] == '状态：待确认':
+                b['text'] = '状态：已确认'
+        res_status = text_check.compare_page_text(reqs, obs_status)
+        self.assertEqual([i['id'] for i in text_check.auto_repair_issues(res_status)], ['text-status-p1_interface'])
+
+        # 2. Non-auto-repair kinds (extra, panel_mismatch, order) remain in compare_page_text for human review,
+        #    but are EXCLUDED from auto_repair_issues()
+        obs_extra = [
+            *_obs_from_reqs(reqs),
+            {'id': 'ex1', 'text': '装饰提示标签', 'order': 99, 'readable': 'readable', 'speaker': '', 'object_id': 'x1', 'panel': 1, 'region': 'interface'},
+        ]
+        res_extra = text_check.compare_page_text(reqs, obs_extra)
+        self.assertEqual(res_extra['decision'], 'differ')
+        self.assertEqual([i['kind'] for i in res_extra['issues']], ['extra'])
+        self.assertEqual(text_check.auto_repair_issues(res_extra), [])
+
+        obs_ord = _obs_from_reqs(reqs)
+        d1 = next(b for b in obs_ord if b['text'] == '相同参数，取出结果。')
+        d2 = next(b for b in obs_ord if b['text'] == '先查抽屉，再算账。')
+        d1['order'], d2['order'] = d2['order'], d1['order']
+        res_ord = text_check.compare_page_text(reqs, obs_ord)
+        self.assertEqual(res_ord['decision'], 'differ')
+        self.assertEqual([i['kind'] for i in res_ord['issues']], ['order'])
+        self.assertEqual(text_check.auto_repair_issues(res_ord), [])
+
+        reqs_panel = [
+            {'id': 'p1_d1', 'kind': 'prose', 'text': '第一格台词。', 'source': 'panel_1.dialogue_1', 'speaker': '小林', 'panel': 1, 'role': 'dialogue', 'line': 1},
+            {'id': 'p2_d1', 'kind': 'prose', 'text': '第二格台词。', 'source': 'panel_2.dialogue_1', 'speaker': '小林', 'panel': 2, 'role': 'dialogue', 'line': 1},
+        ]
+        obs_panel = [
+            {'id': 'b1', 'text': '第一格台词。', 'order': 1, 'readable': 'readable', 'speaker': '小林', 'object_id': 'o1', 'panel': 1, 'region': 'dialogue'},
+            {'id': 'b2', 'text': '第二格台词。', 'order': 2, 'readable': 'readable', 'speaker': '小林', 'object_id': 'o2', 'panel': 1, 'region': 'dialogue'},
+        ]
+        res_panel = text_check.compare_page_text(reqs_panel, obs_panel)
+        self.assertEqual(res_panel['decision'], 'differ')
+        self.assertEqual([i['kind'] for i in res_panel['issues']], ['panel_mismatch'])
+        self.assertEqual(text_check.auto_repair_issues(res_panel), [])
+
+        # 3. Mixed scenario: real difference + extra + panel_mismatch -> ONLY substantive difference returned
+        reqs_mix = [
+            {'id': 'p1_d1', 'kind': 'prose', 'text': '第一格台词。', 'source': 'panel_1.dialogue_1', 'speaker': '小林', 'panel': 1, 'role': 'dialogue', 'line': 1},
+            {'id': 'p1_d2', 'kind': 'prose', 'text': '相同参数，取出结果。', 'source': 'panel_1.dialogue_2', 'speaker': '小林', 'panel': 1, 'role': 'dialogue', 'line': 2},
+            {'id': 'p2_d1', 'kind': 'prose', 'text': '第二格台词。', 'source': 'panel_2.dialogue_1', 'speaker': '小林', 'panel': 2, 'role': 'dialogue', 'line': 1},
+        ]
+        obs_mix = [
+            {'id': 'b1', 'text': '第一格台词。', 'order': 1, 'readable': 'readable', 'speaker': '小林', 'object_id': 'o1', 'panel': 1, 'region': 'dialogue'},
+            {'id': 'b2', 'text': '相同参数，取出结过。', 'order': 2, 'readable': 'readable', 'speaker': '小林', 'object_id': 'o2', 'panel': 1, 'region': 'dialogue'},
+            {'id': 'b3', 'text': '第二格台词。', 'order': 3, 'readable': 'readable', 'speaker': '小林', 'object_id': 'o3', 'panel': 1, 'region': 'dialogue'},
+            {'id': 'b4', 'text': '多出来的界面小字', 'order': 4, 'readable': 'readable', 'speaker': '', 'object_id': 'o4', 'panel': 1, 'region': 'interface'},
+        ]
+        res_mix = text_check.compare_page_text(reqs_mix, obs_mix)
+        self.assertEqual(res_mix['decision'], 'differ')
+        self.assertEqual({i['kind'] for i in res_mix['issues']}, {'difference', 'panel_mismatch', 'extra'})
+        repair_mix = text_check.auto_repair_issues(res_mix)
+        self.assertEqual([(i['id'], i['kind']) for i in repair_mix], [('text-difference-p1_d2', 'difference')])
+
+        # 4. Deduplication preserving order + legacy issue without kind defaults to 'difference'
+        synth = {
+            'decision': 'differ',
+            'issues': [
+                {'id': 'id-1', 'kind': 'missing', 'severity': 'major'},
+                {'id': 'id-2', 'kind': 'extra', 'severity': 'major'},
+                {'id': 'id-1', 'kind': 'missing', 'severity': 'major'},
+                {'id': 'id-3', 'severity': 'major'},  # missing kind -> defaults to 'difference'
+                {'id': 'id-4', 'kind': 'difference', 'severity': 'minor'},
+                {'id': 'id-5', 'kind': 'difference', 'severity': 'major', 'certainty': 'uncertain'},
+                {'id': '', 'kind': 'missing', 'severity': 'major'},
+                'not-a-dict',
+            ],
+        }
+        self.assertEqual([i['id'] for i in text_check.auto_repair_issues(synth)], ['id-1', 'id-3'])
+
 
 class BindingAndVisualReviewTests(unittest.TestCase):
     def test_binding_and_reuse_invalidation(self):

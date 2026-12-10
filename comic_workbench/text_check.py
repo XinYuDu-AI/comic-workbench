@@ -13,6 +13,7 @@ from .backend import ExecutionError, validate_json_output
 
 POLICIES = {'prose': 'prose_layout_breaks', 'screen': 'exact', 'code': 'exact', 'data': 'exact'}
 STATUS_WORDS = ('已确认', '待确认', '建议')
+AUTO_REPAIR_KINDS = frozenset({'missing', 'difference', 'speaker', 'status'})
 _VALID_DECISIONS = frozenset({'pass', 'differ', 'uncertain', 'invalid'})
 _HEADER_REGIONS = frozenset({'title', 'subtitle'})
 _SCREEN_REGIONS = frozenset({'screen', 'interface', 'diagram'})
@@ -36,6 +37,33 @@ _QUOTE_PAIRS: tuple[tuple[str, str], ...] = (
 )
 _OPEN_QUOTES = '「『“‘"\''
 _SPEAKER_PREFIX_RE = re.compile(r'\A([^\s:：，。？！、；（）()\[\]【】「」『』“”"\'<>]{1,12})[:：]\s*(.+)\Z', re.DOTALL)
+_PROSE_PUNCT_TRANS = str.maketrans({
+    '：': ':',
+    '，': ',',
+    '？': '?',
+    '！': '!',
+    '；': ';',
+    '（': '(',
+    '）': ')',
+    '—': '-',
+    '–': '-',
+    '－': '-',
+    '「': '"',
+    '」': '"',
+    '『': '"',
+    '』': '"',
+    '“': '"',
+    '”': '"',
+    '‘': '"',
+    '’': '"',
+    "'": '"',
+})
+_ELLIPSIS_RE = re.compile(r'…+|\.{3,}')
+_CJK_OR_PUNCT_SPACE_RE = re.compile(
+    r'(?<=[\u4e00-\u9fff\u3400-\u4dbf])\s+|\s+(?=[\u4e00-\u9fff\u3400-\u4dbf])|(?<=[^\w\s])\s+|\s+(?=[^\w\s])'
+)
+_TRAILING_PERIOD_RE = re.compile(r'(?<![。.])[。.]\Z')
+_MINOR_PUNCT_INSTRUCTION = '仅标点形态或空格略有差异，核心文字一致；请目视确认，无误无需重画。'
 _BLIND_PROMPT = (
     '列出这张图里实际能看到的文字块，按阅读顺序编号。同一卡片、气泡或标签里的视觉换行留在同一 text，用换行分隔，不把相邻独立卡片合为一个块。object_id 标记实际同一个物理对象；不同卡片或气泡必须不同，无法确认留空。只有画面气泡或铭牌中明确写出人名、或你能明确确认角色姓名时才填 speaker，否则留空字符串，不要自行编造「店主」「男生」等泛称。'
     '清晰可辨的正常中文字体与常见中文标点（，。？！：）应标为 readable；仅当字迹模糊、残缺、被遮挡截断，或竖线/特殊符号在外观上确实无法区分全半角时才标为 uncertain，不要凭记忆猜字。'
@@ -439,6 +467,49 @@ def _near_symbol(expected: str, observed: str) -> bool:
     return pipe_diff and expected.replace('｜', '|').replace(' ', '') == observed.replace('｜', '|').replace(' ', '')
 
 
+def _norm_prose_punct(text: str) -> str:
+    s = _normalize('prose', text)
+    s = _ELLIPSIS_RE.sub('…', s).translate(_PROSE_PUNCT_TRANS)
+    s = re.sub(r'\s+', ' ', s).strip()
+    s = _CJK_OR_PUNCT_SPACE_RE.sub('', s)
+    return _TRAILING_PERIOD_RE.sub('', s)
+
+
+def _is_minor_prose_punct_diff(expected: str, observed: str) -> bool:
+    if not isinstance(expected, str) or not isinstance(observed, str) or expected == observed:
+        return False
+    norm_exp, norm_obs = _norm_prose_punct(expected), _norm_prose_punct(observed)
+    return bool(norm_exp) and norm_exp == norm_obs and any(ch.isalnum() for ch in norm_exp)
+
+
+def _matches_minor_prose_punct(
+    item: dict[str, Any],
+    blk: dict[str, Any],
+    known_speakers: set[str] | frozenset[str] = frozenset(),
+) -> bool:
+    if item.get('kind') != 'prose':
+        return False
+    exp_norm = _normalize('prose', item['text'])
+    obs_norm = _normalize('prose', blk['text'])
+    if _near_symbol(exp_norm, obs_norm):
+        return False
+    if item.get('role') == 'dialogue':
+        exp_spk = (item.get('speaker') or '').strip()
+        blk_spk = (blk.get('speaker') or '').strip()
+        if exp_spk and blk_spk and blk_spk != exp_spk and blk_spk in known_speakers:
+            return False
+        if _is_minor_prose_punct_diff(exp_norm, obs_norm):
+            return True
+        q_stripped = _strip_outer_quotes(obs_norm)
+        if q_stripped != obs_norm and _is_minor_prose_punct_diff(exp_norm, q_stripped):
+            return True
+        inner, inline_spk = _strip_dialogue_wrapper(obs_norm, exp_spk)
+        if exp_spk and inline_spk and inline_spk != exp_spk:
+            return False
+        return inner != obs_norm and _is_minor_prose_punct_diff(exp_norm, inner)
+    return _is_minor_prose_punct_diff(exp_norm, obs_norm)
+
+
 def _fuzzy_score(item: dict[str, Any], blk: dict[str, Any]) -> float:
     kind = item.get('kind') or 'prose'
     exp_raw, obs_raw = item['text'], blk['text']
@@ -448,6 +519,8 @@ def _fuzzy_score(item: dict[str, Any], blk: dict[str, Any]) -> float:
         best = max(best, SequenceMatcher(None, exp_norm, obs_norm).ratio())
     if _near_symbol(exp_norm, obs_norm):
         best = max(best, 0.9)
+    if _matches_minor_prose_punct(item, blk):
+        best = max(best, 0.95)
     if item.get('role') == 'dialogue':
         q_stripped = _strip_outer_quotes(obs_norm)
         best = max(best, SequenceMatcher(None, exp_norm, q_stripped).ratio())
@@ -690,6 +763,7 @@ def _try_fuzzy_pair(
     issues: list[dict[str, Any]],
     pred: Any,
     skip_indices: set[int] | None = None,
+    known_speakers: set[str] | frozenset[str] = frozenset(),
 ) -> int | None:
     skip = skip_indices or set()
     for tier in ('readable', 'uncertain'):
@@ -703,11 +777,20 @@ def _try_fuzzy_pair(
             if len(cands) == 1 or cands[0][0] > cands[1][0]:
                 best_idx = cands[0][1]
                 used.add(best_idx)
-                issues.append(_issue(
-                    'text-difference-' + item['id'], item.get('source') or item['id'],
-                    obs[best_idx]['text'], item['text'],
-                    kind='difference', severity='major', certainty='uncertain' if tier == 'uncertain' else '',
-                ))
+                blk = obs[best_idx]
+                if _matches_minor_prose_punct(item, blk, known_speakers):
+                    issues.append(_issue(
+                        'text-difference-' + item['id'], item.get('source') or item['id'],
+                        blk['text'], item['text'],
+                        kind='difference', severity='minor', certainty='uncertain',
+                        instruction=_MINOR_PUNCT_INSTRUCTION,
+                    ))
+                else:
+                    issues.append(_issue(
+                        'text-difference-' + item['id'], item.get('source') or item['id'],
+                        blk['text'], item['text'],
+                        kind='difference', severity='major', certainty='uncertain' if tier == 'uncertain' else '',
+                    ))
                 return best_idx
             return None
     return None
@@ -809,6 +892,7 @@ def compare_page_text(requirements: list[dict[str, Any]], observations: list[dic
             item, obs, used, issues,
             lambda blk, _it=item: _same_region(_it, blk),
             skip_indices=cross_panel_claimed,
+            known_speakers=known_speakers,
         )
         if f_idx is not None:
             blk = obs[f_idx]
@@ -900,6 +984,7 @@ def compare_page_text(requirements: list[dict[str, Any]], observations: list[dic
             _try_fuzzy_pair(
                 item, obs, used, issues,
                 lambda blk, _it=item, _op=mapped_obs: (blk.get('panel') or 0) == _op and _same_region_ignore_panel(_it, blk),
+                known_speakers=known_speakers,
             )
             if mapped_obs else None
         )
@@ -1019,6 +1104,30 @@ def compare_page_text(requirements: list[dict[str, Any]], observations: list[dic
     else:
         decision, summary = 'pass', '独立读到的文字与原稿一致。'
     return {'decision': decision, 'summary': summary, 'issues': issues, 'matches': matches}
+
+
+def auto_repair_issues(tc: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """Select high-confidence substantive text defects eligible for automatic repair."""
+    if not isinstance(tc, dict) or tc.get('decision') != 'differ':
+        return []
+    raw_issues = tc.get('issues')
+    if not isinstance(raw_issues, list):
+        return []
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for issue in raw_issues:
+        if not isinstance(issue, dict):
+            continue
+        iid = issue.get('id')
+        if not isinstance(iid, str) or not iid.strip() or iid in seen:
+            continue
+        if issue.get('severity') == 'minor' or issue.get('certainty') == 'uncertain':
+            continue
+        if (issue.get('kind') or 'difference') not in AUTO_REPAIR_KINDS:
+            continue
+        seen.add(iid)
+        out.append(issue)
+    return out
 
 
 def text_check_binding(page_key: str, image_sha: str, manuscript_sha: str, model: str = '') -> dict[str, Any]:

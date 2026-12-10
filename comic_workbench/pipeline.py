@@ -488,15 +488,13 @@ class ProductionPipeline:
         tc = self._run_text_check(job_id, work_id, cand, spec, settings["model"], page_dir)
         review = review_step("文字核对完成，正在进行 5 维视觉复核…", rev_ctx)
         att_row = self.db.query_one("SELECT COALESCE(SUM(CASE WHEN image_attempts>0 THEN image_attempts WHEN uncertain=1 OR status IN ('completed','pending','uncertain') THEN 1 ELSE 0 END),0) AS n FROM calls WHERE work_id=? AND page_key=? AND stage='image' AND fingerprint=?", (work_id, page_key, msha))
-        if auto_repair and settings["enable_auto_repair"] and tc["decision"] == "differ" and int(att_row["n"] if att_row else 0) < AUTO_REPAIR_BUDGET:
-            issues = list({i["id"]: i for i in tc["issues"] if i.get("certainty") != "uncertain"}.values())
-            if issues:
-                prior_id = cand["id"]
-                self._set_page_progress(job_id, work_id, page_key, "repair", "repairing", "发现明确文字差异，正在自动定向修复…")
-                cand = draw_step(prompts.targeted_revision_prompt(spec, page_key, issues, project_settings=ps, references_meta=tuple(snap["references"])), (self.db.safe_path(cand["image_path"]), *refs))
-                self._set_page_progress(job_id, work_id, page_key, "text_read", "checking", "自动修复画稿已出，正在重新核对文字…")
-                tc = self._run_text_check(job_id, work_id, cand, spec, settings["model"], page_dir)
-                review = review_step("正在复核自动修复后的画面…", {"prior_candidate_id": prior_id, "issues": issues})
+        if auto_repair and settings["enable_auto_repair"] and int(att_row["n"] if att_row else 0) < AUTO_REPAIR_BUDGET and (issues := text_check.auto_repair_issues(tc)):
+            prior_id = cand["id"]
+            self._set_page_progress(job_id, work_id, page_key, "repair", "repairing", "发现明确文字差异，正在自动定向修复…")
+            cand = draw_step(prompts.targeted_revision_prompt(spec, page_key, issues, project_settings=ps, references_meta=tuple(snap["references"])), (self.db.safe_path(cand["image_path"]), *refs))
+            self._set_page_progress(job_id, work_id, page_key, "text_read", "checking", "自动修复画稿已出，正在重新核对文字…")
+            tc = self._run_text_check(job_id, work_id, cand, spec, settings["model"], page_dir)
+            review = review_step("正在复核自动修复后的画面…", {"prior_candidate_id": prior_id, "issues": issues})
         if auto_adopt and tc["decision"] == "pass" and (review is None or review["decision"] == "pass") and (prow := self.db.query_one("SELECT adopted_candidate_id FROM pages WHERE work_id=? AND page_key=?", (work_id, page_key))) and not prow["adopted_candidate_id"]:
             self.adopt_candidate(work_id, page_key, cand["id"])
 
