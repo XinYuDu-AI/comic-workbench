@@ -9,6 +9,24 @@ const DEFAULT_PUB_REFINE_PROMPT = '请帮我打磨这条发布文案，聊聊更
 const DEFAULT_PUB_GEN_REFINE_TEXT = '请围绕这条参考候选，帮我打磨并整理新的发布文案候选。';
 const DEFAULT_PUB_GEN_TEXT = '请结合讨论记录与分镜，整理发布文案候选。';
 const ACTION_MODE_LABELS = { revise: '建议：按方案局部微调', clean_redraw: '建议：不改分镜，带说明干净重画', rewrite_and_redraw: '建议：更新本页分镜并干净重画' };
+const INTENT_SRC_LABELS = { manual: '手动编辑', extract: '模型提炼', extract_confirmed: '提炼确认', restore: '历史恢复' };
+const INTENT_FIELDS = [
+  ['core_question', '核心问题', '这篇漫画最想帮读者搞懂的具体问题…', 'text'],
+  ['thesis', '想表达的观点', '你真正想让读者带走的核心判断或观点…', 'area'],
+  ['reader_takeaway', '读者收获', '读完后读者能马上记住或用上的收获…', 'area'],
+  ['target_reader', '目标读者', '例如：用过 Agent 但还不熟悉底层原理的读者…', 'text'],
+  ['opening_question', '开头提问', '开头先抛给读者的具体问题或困惑…', 'text'],
+  ['must_keep', '必须保留的关键情节与对照（每行一条）', '每行一条不能删掉的例子、对照或关键情节…', 'list'],
+  ['confirmed_decisions', '已确认的创作决定（每行一条）', '每行一条已经拍板的讲法或结构决定…', 'list'],
+  ['exclusions', '明确排除或不可偏离的方向（每行一条）', '每行一条不想跑偏的方向或排除项…', 'list'],
+];
+const linesToList = (t) => String(t || '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+const cloneIntent = (src) => {
+  const d = src && typeof src === 'object' ? src : {}, out = {};
+  for (const [k, , , m] of INTENT_FIELDS) out[k] = m === 'list' ? (Array.isArray(d[k]) ? d[k].map((x) => String(x || '').trim()).filter(Boolean) : []) : String(d[k] || '');
+  return out;
+};
+const shortTime = (iso) => String(iso || '').replace('T', ' ').slice(0, 16);
 const EFFORT_OPTS = [['low', 'low'], ['medium', 'medium'], ['high', 'high (recommended)'], ['xhigh', 'xhigh']];
 const FOLLOW_THRESHOLD = 32;
 const normEffort = (v) => (EFFORT_OPTS.some(([k]) => k === v) ? v : 'high');
@@ -57,6 +75,7 @@ export function createChat(cb) {
   const matInput = $('materialsInput'), matStatus = $('materialsStatus'), saveMatBtn = $('saveMaterialsBtn');
   const refsList = $('workRefsList'), refFile = $('workRefFile'), uploadRefBtn = $('uploadWorkRefBtn');
   const jobBanner = $('activeJobBanner'), interBox = $('interactionsBox'), activityEl = $('chatActivityBar');
+  const intentDrawer = $('intentDrawer'), intentSummary = $('intentSummary'), intentBody = $('intentBody');
 
   let workId = null, sending = false, acting = false, hasStoryboard = false, streamText = '', streamNode = null, streamRaf = null, draftTimer = null;
   let lastSavedDraft = '', lastSavedMaterials = '', activeJobs = [], allPagesBusy = false;
@@ -65,6 +84,8 @@ export function createChat(cb) {
   let currentSettings = null, availableModels = [], desiredConfig = null, saveSeq = 0, pendingSettingsSave = null;
   let activityState = null, activityTimer = null;
   let autoFollow = true, lastScrollTop = 0, syncingScroll = false;
+  let intentServer = null, intentDraft = cloneIntent(), intentDirty = false, intentSource = 'manual';
+  let intentCandidate = null, intentBusyMode = '', intentHistoryOpen = false, intentCtrls = null;
   const busyPages = new Set(), busyPagesByJob = new Map(), progressByJob = new Map(), extPubBusyWorks = new Set(), pubGenWorks = new Set(), actionButtons = [];
   const isPageBusy = (pk) => allPagesBusy || (pk ? busyPages.has(pk) : activeJobs.length > 0);
   const isExtPubBusy = () => Boolean(workId && extPubBusyWorks.has(workId));
@@ -440,12 +461,141 @@ export function createChat(cb) {
     saveMatBtn.disabled = busy || (!workId && !hasMat);
     uploadRefBtn.disabled = busy || (!workId && !refFile?.files?.length);
     for (const { btn, pageKey } of actionButtons) btn.disabled = Boolean(busy || isPageBusy(pageKey));
+    syncIntentButtons();
   };
+
+  function updateIntentSummary() {
+    if (!intentSummary) return;
+    const rev = intentServer?.revision || 0, brief = intentServer && !intentServer.is_empty && rev > 0 ? shortPubText(intentServer.intent?.core_question || intentServer.intent?.thesis || '') : '';
+    const base = intentServer && !intentServer.is_empty && rev > 0 ? (brief ? `创作意图（已确认第 ${rev} 版 · ${brief}）` : `创作意图（已确认第 ${rev} 版）`) : '创作意图（可选 · 点击提炼或编辑）';
+    intentSummary.textContent = intentCandidate ? `${base} · 有待确认建议` : base;
+  }
+
+  function syncIntentButtons() {
+    if (!intentCtrls) return;
+    const busy = Boolean(sending || acting || isPubGenBusy() || intentBusyMode), c = intentCtrls;
+    c.extractBtn.disabled = busy || !workId; c.extractBtn.textContent = intentBusyMode === 'extract' ? '提炼中…' : '从讨论提炼候选';
+    c.saveBtn.disabled = busy || !workId; c.saveBtn.textContent = intentBusyMode === 'save' ? '保存中…' : '确认保存意图';
+    c.discardBtn.hidden = !intentDirty; c.discardBtn.disabled = busy; c.dirtyPill.hidden = !intentDirty;
+    for (const b of c.candBtns) b.disabled = busy;
+    for (const { btn, isCurrent } of c.restoreBtns) btn.disabled = busy || isCurrent;
+  }
+
+  const markIntentDirty = () => { if (!intentDirty) { intentDirty = true; if (intentCtrls) { intentCtrls.dirtyPill.hidden = false; intentCtrls.discardBtn.hidden = false; } } };
+
+  async function runIntentOp(mode, task) {
+    if (!workId || sending || acting || isPubGenBusy() || intentBusyMode) return;
+    const targetId = workId; intentBusyMode = mode; syncButtons();
+    if (mode === 'extract') startActivity('intent', '正在提炼创作意图', '正在梳理讨论与分镜脉络…', targetId);
+    try { await task(targetId); }
+    catch (err) { if (workId === targetId) cb.onNotify(mode === 'save' && err?.status === 409 ? '创作意图已被其他操作更新，请先刷新后再保存（当前编辑已保留）。' : err.message, 'error'); }
+    finally {
+      if (mode === 'extract' && activityState?.kind === 'intent') stopActivity();
+      intentBusyMode = '';
+      if (workId === targetId && mode === 'extract') renderIntent();
+      syncButtons();
+    }
+  }
+
+  const handleExtractIntent = () => runIntentOp('extract', async (targetId) => {
+    if (pendingSettingsSave) await pendingSettingsSave.catch(() => {});
+    const res = await api('POST', `/api/works/${encodeURIComponent(targetId)}/intent/extract`, {});
+    if (workId !== targetId) return;
+    intentCandidate = { candidate: cloneIntent(res?.candidate), note: String(res?.note || '').trim(), based_on_revision: res?.based_on_revision ?? 0 };
+    if (intentDrawer) intentDrawer.open = true;
+    cb.onNotify('已提炼出创作意图建议，请核对后再决定是否填入保存。', 'good');
+  });
+
+  const applySavedIntent = async (saved, msg, clearCand = false) => {
+    intentServer = saved; intentDraft = cloneIntent(saved?.intent); intentDirty = false; intentSource = 'manual';
+    if (clearCand) intentCandidate = null;
+    cb.onNotify(msg, 'good'); renderIntent(); await cb.onRefreshWork();
+  };
+  const handleSaveIntent = () => runIntentOp('save', async (targetId) => {
+    const saved = await api('PUT', `/api/works/${encodeURIComponent(targetId)}/intent`, { intent: cloneIntent(intentDraft), expected_revision: intentServer?.revision ?? 0, source: intentSource || 'manual' });
+    if (workId === targetId) await applySavedIntent(saved, saved?.is_empty ? '已清空并保存创作意图。' : `创作意图已确认保存（第 ${saved?.revision || 1} 版）。`);
+  });
+  const handleRestoreIntent = (revision) => runIntentOp('restore', async (targetId) => {
+    const saved = await api('POST', `/api/works/${encodeURIComponent(targetId)}/intent/restore`, { revision });
+    if (workId === targetId) await applySavedIntent(saved, `已恢复创作意图第 ${revision} 版（新版本号第 ${saved?.revision || revision} 版）。`, true);
+  });
+
+  function renderIntent() {
+    updateIntentSummary();
+    if (!intentBody) return;
+    clear(intentBody); intentCtrls = null;
+    if (!workId) { intentBody.append(el('p', { className: 'hint', text: '先开始讨论或输入想法后，可随时提炼或填写本篇创作意图。' })); return; }
+    const dirtyPill = el('span', { className: 'pill warn', text: '有未保存修改', hidden: !intentDirty, dataset: { intentDirtyPill: '1' } });
+    const extractBtn = el('button', { type: 'button', className: 'sm', text: '从讨论提炼候选', dataset: { intentExtract: '1' }, onClick: handleExtractIntent });
+    const discardBtn = el('button', { type: 'button', className: 'sm', text: '放弃修改', hidden: !intentDirty, dataset: { intentDiscard: '1' }, onClick: () => { intentDraft = cloneIntent(intentServer?.intent); intentDirty = false; intentSource = 'manual'; renderIntent(); } });
+    const saveBtn = el('button', { type: 'button', className: 'sm primary', text: '确认保存意图', dataset: { intentSave: '1' }, onClick: handleSaveIntent });
+    const candBtns = [], restoreBtns = [];
+    intentBody.append(el('div', { className: 'row-between' },
+      el('div', { className: 'row-wrap' }, intentServer && !intentServer.is_empty && intentServer.revision > 0 ? el('span', { className: 'pill good', text: `已确认第 ${intentServer.revision} 版` }) : el('span', { className: 'hint', text: '所有条目均可选填，不填也可正常创作' }), dirtyPill),
+      el('div', { className: 'row-wrap' }, extractBtn, discardBtn, saveBtn),
+    ));
+    if (intentCandidate) {
+      const preview = el('div', { className: 'intent-candidate-preview' }), c = intentCandidate.candidate || cloneIntent();
+      for (const [k, label, , m] of INTENT_FIELDS) {
+        const val = m === 'list' ? (c[k]?.length ? c[k].join('；') : '') : c[k];
+        if (val) preview.append(el('div', null, el('strong', { text: `${label.replace(/（每行一条）$/, '')}：` }), val));
+      }
+      if (!preview.firstChild) preview.append(el('span', { className: 'hint', text: '当前讨论信息较少，暂未提炼出明确条目，可直接手动填写。' }));
+      const dismissBtn = el('button', { type: 'button', className: 'sm', text: '暂不采用', dataset: { intentDismissCand: '1' }, onClick: () => { intentCandidate = null; renderIntent(); } });
+      const applyBtn = el('button', { type: 'button', className: 'sm primary', text: '填入编辑框核对', dataset: { intentApplyCand: '1' }, onClick: () => { intentDraft = cloneIntent(intentCandidate.candidate); intentDirty = true; intentSource = 'extract_confirmed'; intentCandidate = null; cb.onNotify('已填入编辑框，请核对修改后点击「确认保存意图」保存。', 'info'); renderIntent(); } });
+      candBtns.push(dismissBtn, applyBtn);
+      intentBody.append(el('div', { className: 'intent-candidate', dataset: { intentCandidate: '1' } },
+        el('div', { className: 'row-between' }, el('strong', { text: '模型提炼建议 · 尚未覆盖已确认意图' }), el('span', { className: 'pill warn', text: '待核对' })),
+        intentCandidate.note ? el('p', { className: 'hint', text: intentCandidate.note }) : null, preview, el('div', { className: 'row-end' }, dismissBtn, applyBtn)));
+    }
+    const form = el('div', { className: 'intent-form' });
+    for (const [k, label, ph, m] of INTENT_FIELDS) {
+      const val = m === 'list' ? (intentDraft[k] || []).join('\n') : (intentDraft[k] || '');
+      const onInput = (e) => { intentDraft[k] = m === 'list' ? linesToList(e.target.value) : e.target.value; markIntentDirty(); };
+      form.append(el('label', { text: label }), el(m === 'text' ? 'input' : 'textarea', { ...(m === 'text' ? { type: 'text' } : { rows: 2 }), className: 'field', placeholder: ph, 'aria-label': label, value: val, dataset: { intentField: k }, onInput }));
+    }
+    intentBody.append(form);
+    const history = Array.isArray(intentServer?.history) ? intentServer.history : [];
+    if (history.length) {
+      const histBody = el('div', { className: 'review-drawer-body' });
+      for (const h of history) {
+        const isCurrent = h.revision === intentServer?.revision;
+        const rBtn = el('button', { type: 'button', className: 'sm', text: isCurrent ? '当前版本' : '恢复此版', disabled: isCurrent, dataset: { intentRestore: String(h.revision) }, onClick: () => handleRestoreIntent(h.revision) });
+        restoreBtns.push({ btn: rBtn, isCurrent });
+        histBody.append(el('div', { className: 'intent-history-row' }, el('div', { className: 'intent-history-meta' },
+          el('div', { className: 'row-wrap' }, el('span', { className: `pill${isCurrent ? ' good' : ''}`, text: `第 ${h.revision} 版` }), el('span', { className: 'pill', text: INTENT_SRC_LABELS[h.source] || h.source || '手动编辑' }), h.created_at ? el('span', { className: 'hint', text: shortTime(h.created_at) }) : null),
+          el('span', { className: 'hint', text: shortPubText(h.core_question || h.thesis || '') || '（空意图）' })), rBtn));
+      }
+      const histDetails = el('details', { className: 'sb-sub-drawer intent-history', open: intentHistoryOpen, dataset: { intentHistory: '1' } }, el('summary', { text: `历史版本（共 ${history.length} 版）` }), histBody);
+      histDetails.addEventListener('toggle', () => { intentHistoryOpen = histDetails.open; });
+      intentBody.append(histDetails);
+    }
+    intentCtrls = { extractBtn, saveBtn, discardBtn, dirtyPill, candBtns, restoreBtns };
+    syncIntentButtons();
+  }
+
+  function prefillSuggestion(text) {
+    const clean = String(text || '').trim();
+    if (!clean) { composerEl.focus(); return; }
+    composerEl.value = composerEl.value.trim() ? `${composerEl.value.trimEnd()}\n\n${clean}` : clean;
+    draftDirty = true; syncButtons();
+    if (workId) { draftStatus.textContent = '草稿待保存…'; clearDraftTimer(); draftTimer = setTimeout(saveDraftNow, 350); }
+    composerEl.focus();
+  }
 
   function render(detail) {
     const nextId = detail?.work?.id || null, switched = nextId !== workId;
-    if (switched) { clearDraftTimer(); clearStream(); stopActivity(); autoFollow = true; pendingUserText = ''; pendingAttachment = null; pendingPubFocus = null; pendingImages = []; pendingSentImages = []; attachedCand = null; pubContext = null; lastMsgCount = 0; progressByJob.clear(); busyPagesByJob.clear(); activeJobs = []; if (refFile) refFile.value = ''; if (chatImgFile) chatImgFile.value = ''; }
+    if (switched) {
+      clearDraftTimer(); clearStream(); stopActivity(); autoFollow = true;
+      pendingUserText = ''; pendingAttachment = null; pendingPubFocus = null; pendingImages = []; pendingSentImages = []; attachedCand = null; pubContext = null; lastMsgCount = 0;
+      progressByJob.clear(); busyPagesByJob.clear(); activeJobs = [];
+      intentServer = null; intentDraft = cloneIntent(); intentDirty = false; intentSource = 'manual'; intentCandidate = null; intentBusyMode = ''; intentHistoryOpen = false;
+      if (refFile) refFile.value = ''; if (chatImgFile) chatImgFile.value = '';
+    }
     workId = nextId;
+    if (detail && 'intent' in detail) intentServer = detail.intent || null;
+    if (switched || !intentDirty) { intentDraft = cloneIntent(intentServer?.intent); intentDirty = false; intentSource = 'manual'; renderIntent(); }
+    else { updateIntentSummary(); syncIntentButtons(); }
     if (switched && workId && pubGenWorks.has(workId)) startActivity('publication', '正在整理发布文案', '正在整合分镜与讨论脉络…', workId);
     hasStoryboard = Boolean(detail?.storyboard);
     projectBadge.hidden = !detail?.project;
@@ -701,5 +851,5 @@ export function createChat(cb) {
   });
 
   syncButtons();
-  return { render, renderModelConfig, appendDelta, clearStream, updateProgress, updateChatProgress, attachCandidate, startPublicationDiscussion, setExternalPubBusy, flushDraft: saveDraftNow, focusComposer: () => composerEl.focus() };
+  return { render, renderModelConfig, appendDelta, clearStream, updateProgress, updateChatProgress, attachCandidate, startPublicationDiscussion, setExternalPubBusy, prefillSuggestion, flushDraft: saveDraftNow, focusComposer: () => composerEl.focus() };
 }

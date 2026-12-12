@@ -15,17 +15,17 @@ const SERVER_PY = path.join(ROOT, 'comic_workbench', 'server.py');
 
 const EXPECTED_JS = ['api.js', 'markdown.js', 'sidebar.js', 'chat.js', 'storyboard.js', 'gallery.js', 'publication.js', 'settings.js', 'app.js'];
 const LINE_CAPS = {
-  'index.html': 235,
-  'style.css': 465,
+  'index.html': 245,
+  'style.css': 520,
   'js/api.js': 240,
   'js/markdown.js': 240,
   'js/sidebar.js': 280,
-  'js/chat.js': 740,
-  'js/storyboard.js': 600,
+  'js/chat.js': 860,
+  'js/storyboard.js': 760,
   'js/gallery.js': 750,
   'js/publication.js': 360,
   'js/settings.js': 280,
-  'js/app.js': 430,
+  'js/app.js': 435,
 };
 
 async function loadJsModule(filename) {
@@ -1166,6 +1166,13 @@ async function withChatHarness(opts, fn) {
   if (opts.withModelControls) {
     els.composerModelSelect = new ChatEl(1, 'select');
     els.composerEffortSelect = new ChatEl(1, 'select');
+  }
+  if (opts.withIntentDrawer) {
+    els.intentDrawer = new ChatEl(1, 'details');
+    els.intentDrawer.open = false;
+    els.intentSummary = new ChatEl(1, 'summary');
+    els.intentSummary.textContent = '创作意图（可选 · 点击提炼或编辑）';
+    els.intentBody = new ChatEl(1, 'div');
   }
   els.workRefMode.value = 'appearance';
 
@@ -7123,4 +7130,489 @@ test('storyboard.js allows adding pages beyond 6 up to 16 and shows plain-Chines
     globalThis.document = prevDoc;
     globalThis.fetch = prevFetch;
   }
+});
+
+test('chat.js creative intent drawer separates extract suggestions from confirmed intent, enforces optimistic lock, supports restore/switch reset, and stays compatible without drawer nodes', async () => {
+  // Part A: Backward compatibility when #intentDrawer nodes are absent
+  await withChatHarness({}, async ({ chat, els }) => {
+    chat.render({
+      work: { id: 'w-compat', title: '兼容测试', materials: '', composer_draft: '' },
+      messages: [],
+      intent: {
+        revision: 2, is_empty: false, content_sha256: 'sha2', updated_at: '2026-01-01T10:00:00Z',
+        intent: { target_reader: '工程师', core_question: '为什么需要索引', thesis: '索引减少扫描', reader_takeaway: '', opening_question: '', must_keep: [], confirmed_decisions: [], exclusions: [] },
+        history: [{ revision: 2, source: 'manual', core_question: '为什么需要索引', thesis: '索引减少扫描', created_at: '2026-01-01T10:00:00Z' }],
+      },
+      active_jobs: [], pending_interactions: [],
+    });
+    chat.prefillSuggestion('先聊聊第一页开头提问');
+    assert.equal(els.composerInput.value, '先聊聊第一页开头提问');
+    chat.prefillSuggestion('再补充一条例子');
+    assert.equal(els.composerInput.value, '先聊聊第一页开头提问\n\n再补充一条例子');
+  });
+
+  // Part B: Full creative intent drawer workflow
+  let resolveExtract = null;
+  let failNextPut409 = false;
+  let serverIntentState = {
+    revision: 0, is_empty: true, content_sha256: '', updated_at: '',
+    intent: { target_reader: '', core_question: '', thesis: '', reader_takeaway: '', opening_question: '', must_keep: [], confirmed_decisions: [], exclusions: [] },
+    history: [],
+  };
+  await withChatHarness({
+    withIntentDrawer: true,
+    onFetch: async (method, url, body) => {
+      if (method === 'POST' && url.endsWith('/intent/extract')) {
+        return new Promise((resolve) => {
+          resolveExtract = () => resolve(jsonResp({
+            candidate: {
+              target_reader: '对技术感兴趣的产品经理',
+              core_question: '为什么合上电脑后 Agent 还能继续盯着任务？',
+              thesis: 'Always On 的核心是把重复事务做成显式状态与触发器',
+              reader_takeaway: '分清一次性指令与长期托付机制',
+              opening_question: '合上电脑后，谁来盯着定时任务？',
+              must_keep: ['第一页对比一次性问答', '第二页画出后台触发回路'],
+              confirmed_decisions: ['不用抽象架构框图'],
+              exclusions: ['不展开云厂商计费细节'],
+            },
+            note: '已从前 3 轮讨论提炼出初步方向，请核对是否贴合你的真实意图。',
+            based_on_revision: serverIntentState.revision,
+            based_on_sha256: serverIntentState.content_sha256,
+          }));
+        });
+      }
+      if (method === 'PUT' && url.endsWith('/intent')) {
+        if (failNextPut409) {
+          return { ok: false, status: 409, headers: { get: () => 'application/json' }, json: async () => ({ error: '创作意图已被其他操作修改，请刷新后再保存。' }) };
+        }
+        const nextRev = serverIntentState.revision + 1;
+        const saved = {
+          revision: nextRev,
+          is_empty: false,
+          content_sha256: `sha-${nextRev}`,
+          updated_at: `2026-04-01T12:0${nextRev}:00Z`,
+          intent: body.intent,
+          history: [
+            { revision: nextRev, source: body.source, core_question: body.intent.core_question, thesis: body.intent.thesis, created_at: `2026-04-01T12:0${nextRev}:00Z` },
+            ...serverIntentState.history,
+          ],
+        };
+        serverIntentState = saved;
+        return jsonResp(saved);
+      }
+      if (method === 'POST' && url.endsWith('/intent/restore')) {
+        const target = serverIntentState.history.find((h) => h.revision === body.revision);
+        const nextRev = serverIntentState.revision + 1;
+        const restored = {
+          revision: nextRev,
+          is_empty: false,
+          content_sha256: `sha-${nextRev}`,
+          updated_at: '2026-04-01T12:30:00Z',
+          intent: { target_reader: '恢复后的读者', core_question: target.core_question, thesis: target.thesis, reader_takeaway: '', opening_question: '', must_keep: ['保留原例'], confirmed_decisions: [], exclusions: [] },
+          history: [
+            { revision: nextRev, source: 'restore', core_question: target.core_question, thesis: target.thesis, created_at: '2026-04-01T12:30:00Z' },
+            ...serverIntentState.history,
+          ],
+        };
+        serverIntentState = restored;
+        return jsonResp(restored);
+      }
+      return jsonResp({ ok: true });
+    },
+    onRefreshWork: async (chat) => {
+      chat.render({
+        work: { id: 'w-intent', title: '意图测试作品', materials: '', composer_draft: '' },
+        messages: [], intent: serverIntentState, active_jobs: [], pending_interactions: [],
+      });
+    },
+  }, async ({ chat, els, calls, notices, byClass }) => {
+    const findBtn = (key) => findElements(els.intentBody, 'button').find((b) => b.dataset[key] === '1');
+    const findField = (k) => findElements(els.intentBody).find((n) => n.dataset.intentField === k);
+
+    chat.render({
+      work: { id: 'w-intent', title: '意图测试作品', materials: '', composer_draft: '' },
+      messages: [{ id: 1, role: 'user', content: '想画 Always On Agent' }],
+      intent: serverIntentState, active_jobs: [], pending_interactions: [],
+    });
+    assert.equal(els.intentSummary.textContent, '创作意图（可选 · 点击提炼或编辑）');
+    assert.equal(findBtn('intentDiscard').hidden, true, 'discard button must stay hidden when clean');
+
+    // 1. Trigger extract -> anti-double-click + #chatActivityBar consumes kind="intent"
+    const extractBtn = findBtn('intentExtract');
+    const pExtract = extractBtn.trigger('click');
+    assert.equal(extractBtn.disabled, true);
+    assert.equal(extractBtn.textContent, '提炼中…');
+    assert.equal(els.chatActivityBar.hidden, false);
+    chat.updateChatProgress({ work_id: 'w-intent', kind: 'intent', phase: 'extracting', message: '正在分析讨论记录', detail: '提炼 8 项核心方向' });
+    assert.ok(els.chatActivityBar.textContent.includes('正在分析讨论记录'));
+    assert.ok(els.chatActivityBar.textContent.includes('提炼 8 项核心方向'));
+    // Second click while extracting is ignored
+    await extractBtn.trigger('click');
+    assert.equal(calls.filter((c) => c.url.endsWith('/intent/extract')).length, 1);
+
+    resolveExtract();
+    await pExtract;
+    assert.equal(els.chatActivityBar.hidden, true);
+    assert.equal(els.intentDrawer.open, true);
+    assert.ok(els.intentSummary.textContent.includes('有待确认建议'));
+    // Extract MUST NOT auto-save
+    assert.equal(calls.filter((c) => c.method === 'PUT' && c.url.endsWith('/intent')).length, 0);
+    const candCard = byClass(els.intentBody, 'intent-candidate')[0];
+    assert.ok(candCard, 'must render independent .intent-candidate suggestion card');
+    assert.ok(candCard.textContent.includes('模型提炼建议 · 尚未覆盖已确认意图'));
+    assert.ok(candCard.textContent.includes('已从前 3 轮讨论提炼出初步方向'));
+
+    // 2. Click "填入编辑框核对" -> populates draft only, still no PUT until user confirms
+    await findBtn('intentApplyCand').trigger('click');
+    assert.equal(byClass(els.intentBody, 'intent-candidate').length, 0);
+    assert.equal(calls.filter((c) => c.method === 'PUT' && c.url.endsWith('/intent')).length, 0);
+    assert.equal(findBtn('intentDiscard').hidden, false, 'discard button must show when dirty');
+    assert.equal(findField('core_question').value, '为什么合上电脑后 Agent 还能继续盯着任务？');
+    assert.equal(findField('must_keep').value, '第一页对比一次性问答\n第二页画出后台触发回路');
+
+    // Edit list field using "one item per line" and click "确认保存意图"
+    const mustKeepField = findField('must_keep');
+    mustKeepField.value = '第一页对比一次性问答\n\n第三页收束回开头问题';
+    await mustKeepField.trigger('input');
+    await findBtn('intentSave').trigger('click');
+
+    const putCalls = calls.filter((c) => c.method === 'PUT' && c.url.endsWith('/intent'));
+    assert.equal(putCalls.length, 1);
+    assert.equal(putCalls[0].body.expected_revision, 0);
+    assert.equal(putCalls[0].body.source, 'extract_confirmed');
+    assert.deepEqual(putCalls[0].body.intent.must_keep, ['第一页对比一次性问答', '第三页收束回开头问题']);
+    assert.match(els.intentSummary.textContent, /^创作意图（已确认第 1 版 · 为什么合上电脑后 Agent 还能继续盯着任务？/);
+    assert.equal(findBtn('intentDiscard').hidden, true);
+    assert.equal(byClass(els.intentBody, 'intent-history').length, 1);
+
+    // 3. Save a second manual revision, then test 409 conflict preserves draft and notice mentions refresh
+    const cq = findField('core_question');
+    cq.value = '改版后的核心问题';
+    await cq.trigger('input');
+    await findBtn('intentSave').trigger('click');
+    assert.equal(calls.filter((c) => c.method === 'PUT' && c.url.endsWith('/intent')).at(-1).body.expected_revision, 1);
+    assert.equal(calls.filter((c) => c.method === 'PUT' && c.url.endsWith('/intent')).at(-1).body.source, 'manual');
+    assert.match(els.intentSummary.textContent, /^创作意图（已确认第 2 版 · 改版后的核心问题/);
+
+    const cq2 = findField('core_question');
+    cq2.value = '冲突未保存草稿';
+    await cq2.trigger('input');
+    failNextPut409 = true;
+    await findBtn('intentSave').trigger('click');
+    failNextPut409 = false;
+    assert.ok(notices.at(-1).msg.includes('刷新'), '409 must guide user to refresh');
+    assert.equal(notices.at(-1).kind, 'error');
+    assert.equal(findField('core_question').value, '冲突未保存草稿', '409 must preserve user draft');
+
+    // Discard restores confirmed v2
+    await findBtn('intentDiscard').trigger('click');
+    assert.equal(findField('core_question').value, '改版后的核心问题');
+
+    // 4. Restore history v1 -> POST /intent/restore { revision: 1 }
+    const restoreV1 = findElements(els.intentBody, 'button').find((b) => b.dataset.intentRestore === '1');
+    assert.ok(restoreV1 && !restoreV1.disabled);
+    const currentV2Btn = findElements(els.intentBody, 'button').find((b) => b.dataset.intentRestore === '2');
+    assert.equal(currentV2Btn.disabled, true);
+    await restoreV1.trigger('click');
+    const restoreCalls = calls.filter((c) => c.url.endsWith('/intent/restore'));
+    assert.equal(restoreCalls.length, 1);
+    assert.deepEqual(restoreCalls[0].body, { revision: 1 });
+    assert.match(els.intentSummary.textContent, /^创作意图（已确认第 3 版/);
+
+    // Verify zero inline style across rendered intent drawer DOM
+    for (const node of findElements(els.intentBody)) {
+      assert.equal(node.getAttribute('style'), null, `intent node <${node.tag}> must not carry inline style`);
+    }
+
+    // 5. Switch work clears draft, candidate, and resets summary
+    const pExtract2 = findBtn('intentExtract').trigger('click');
+    resolveExtract();
+    await pExtract2;
+    assert.equal(byClass(els.intentBody, 'intent-candidate').length, 1);
+    chat.render({
+      work: { id: 'w-other', title: '另一作品', materials: '', composer_draft: '' },
+      messages: [],
+      intent: { revision: 0, is_empty: true, content_sha256: '', updated_at: '', intent: { target_reader: '', core_question: '', thesis: '', reader_takeaway: '', opening_question: '', must_keep: [], confirmed_decisions: [], exclusions: [] }, history: [] },
+      active_jobs: [], pending_interactions: [],
+    });
+    assert.equal(byClass(els.intentBody, 'intent-candidate').length, 0);
+    assert.equal(els.intentSummary.textContent, '创作意图（可选 · 点击提炼或编辑）');
+    assert.equal(findField('core_question').value, '');
+  });
+});
+
+test('storyboard.js narrative review auto-saves dirty spec, streams 2-step progress, separates coherence vs intent alignment, supports locate/discuss/single-page rewrite/dismiss/reuse/rerun/stale', async () => {
+  class SbEl {
+    constructor(nodeType, tagOrText) {
+      this.nodeType = nodeType;
+      this.tag = nodeType === 1 ? tagOrText.toLowerCase() : null;
+      this.data = nodeType === 3 ? String(tagOrText) : null;
+      this.className = '';
+      this.dataset = {};
+      this.attrs = {};
+      this.childNodes = [];
+      this.listeners = {};
+      this.value = '';
+      this.checked = false;
+      this.disabled = false;
+      this.hidden = false;
+      this.open = false;
+      this.scrollTop = 0;
+      this.scrolledIntoView = 0;
+      this.focused = 0;
+    }
+    get firstChild() { return this.childNodes[0] || null; }
+    append(...nodes) { for (const n of nodes) this.childNodes.push(typeof n === 'string' ? new SbEl(3, n) : n); }
+    appendChild(child) { this.childNodes.push(child); return child; }
+    removeChild(child) { const i = this.childNodes.indexOf(child); if (i !== -1) this.childNodes.splice(i, 1); return child; }
+    querySelector(sel) {
+      const m = sel.match(/^\[data-([a-z-]+)\]$/);
+      if (!m) return null;
+      const key = m[1].replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+      return findElements(this).find((n) => Object.prototype.hasOwnProperty.call(n.dataset, key)) || null;
+    }
+    setAttribute(k, v) { this.attrs[k] = String(v); }
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+    addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
+    async trigger(type, ev = {}) { for (const fn of this.listeners[type] || []) await fn({ target: this, ...ev }); }
+    scrollIntoView() { this.scrolledIntoView += 1; }
+    focus() { this.focused += 1; }
+    get textContent() { return this.nodeType === 3 ? this.data : this.childNodes.map((c) => c.textContent).join(''); }
+    set textContent(v) { this.childNodes = v === '' ? [] : [new SbEl(3, String(v))]; }
+  }
+
+  const paneSb = new SbEl(1, 'div');
+  const prevDoc = globalThis.document;
+  const prevFetch = globalThis.fetch;
+  const fetchCalls = [];
+  const notices = [];
+  const discussed = [];
+  let resolveRun = null;
+  let nextReviewResp = null;
+
+  const makeSpec = () => ({
+    title: 'Always On Agent 原理', subtitle: '合上电脑后谁帮我盯着', footer: '', core_question: '为什么合上电脑还能继续盯着', art_direction: '暖白漫画',
+    title_display: 'first_page', subtitle_display: 'page_override', characters: [],
+    pages: [
+      { page_key: 'p1', role: 'main', subtitle: '第一页', page_label: '', purpose: '提出问题', panels: [{ scene: '合上笔记本', shot_focus: '', dialogue: [{ speaker: '小林', text: '合上电脑谁盯着？' }], screen_text: '', interface_label: '', diagram: {} }] },
+      { page_key: 'p2', role: 'main', subtitle: '第二页', page_label: '', purpose: '解释触发机制', panels: [{ scene: '后台服务运行', shot_focus: '', dialogue: [{ speaker: '导师', text: '靠事件队列和定时器。' }], screen_text: '', interface_label: '', diagram: {} }] },
+    ],
+  });
+
+  const driftedReview = {
+    id: 'rev-1', work_id: 'w-nar', kind: 'narrative', status: 'ready',
+    storyboard_rev: 2, storyboard_sha256: 'sb2', intent_rev: 1, intent_sha256: 'in1',
+    stale: false, stale_reasons: [], reused: false, created_at: '2026-04-01T10:00:00Z',
+    blind_read: {
+      perceived_story: '一位开发者问合上电脑后任务怎么跑，导师介绍了后台队列。',
+      opening_question: '合上电脑后谁来盯着任务？',
+      question_answered: 'partial',
+      answer_evidence: '第 2 页提到了队列，但没有演完一次完整触发闭环。',
+      confusing_jumps: [{ page_key: 'p2', description: '从日常提问直接跳到抽象队列术语', evidence: '第 2 页第 1 格未过渡' }],
+      missing_links: [{ page_keys: ['p1', 'p2'], description: '缺少具体对比案例', evidence: '未对比一次性问答与长期托付' }],
+      without_slogan_clear: 'partial',
+      without_slogan_note: '删去结论金句后，触发器如何醒来仍略显模糊。',
+      reader_takeaway: '后台有队列在跑',
+      drop_off_pages: [{ page_key: 'p2', reason: '术语偏抽象容易走神' }],
+    },
+    editorial: {
+      verdict: 'suggest_changes',
+      narrative_coherence: 'pass',
+      narrative_coherence_summary: '两页起承连贯，陌生读者能顺畅读完。',
+      intent_alignment: 'drifted',
+      intent_alignment_summary: '讲法偏向底层队列概念，偏离了「把重复事务显式托付」的创作意图。',
+      summary: '故事本身读得顺，但第 2 页偏离了你最想表达的「显式托付」主线。',
+      strengths: ['第 1 页开场问题生活化、有代入感'],
+      issues: [{
+        id: 'iss-drift-1', category: 'intent_drift', where: '第 2 页（p2）第 1 格',
+        affected_pages: ['p2'],
+        problem: '用抽象队列术语替代了「一次性问答 vs 长期托付」的核心对照。',
+        evidence: '陌生读者读完只记住「后台有队列」，未读出托付边界。',
+        reader_impact: '读者难以建立可迁移的使用心智模型。',
+        minimal_fix: '把 p2 第 1 格改成左右分屏对照：左边一次性问完即止，右边交代触发条件后自动盯梢。',
+      }],
+    },
+  };
+
+  const passReview = {
+    ...driftedReview,
+    id: 'rev-2', reused: false,
+    editorial: {
+      verdict: 'pass',
+      narrative_coherence: 'pass',
+      narrative_coherence_summary: '全篇起承转合清晰自然。',
+      intent_alignment: 'pass',
+      intent_alignment_summary: '精准命中核心问题与必须保留的对照情节。',
+      summary: '整篇叙事与创作意图高度一致，可直接进入绘制。',
+      strengths: ['对照直观，收束回开头问题'],
+      issues: [],
+    },
+  };
+
+  globalThis.document = {
+    getElementById: (id) => (id === 'paneStoryboard' ? paneSb : null),
+    createElement: (tag) => new SbEl(1, tag),
+    createTextNode: (text) => new SbEl(3, text),
+  };
+  globalThis.fetch = async (url, opts = {}) => {
+    const method = opts.method || 'GET';
+    const body = opts.body ? JSON.parse(opts.body) : null;
+    fetchCalls.push({ method, url, body });
+    if (method === 'PUT' && url.endsWith('/storyboard')) {
+      return jsonResp({ revision: 2, spec: body.spec, stale_pages: [] });
+    }
+    if (method === 'POST' && url.endsWith('/narrative-review/run')) {
+      if (nextReviewResp) {
+        const r = nextReviewResp; nextReviewResp = null;
+        return jsonResp(r);
+      }
+      return new Promise((resolve) => { resolveRun = (data) => resolve(jsonResp(data)); });
+    }
+    if (method === 'POST' && url.endsWith('/storyboard/pages/p2/rewrite')) {
+      const updated = makeSpec();
+      updated.pages[1].purpose = '用左右分屏对照一次性问答与长期托付';
+      return jsonResp({ revision: 3, spec: updated, stale_pages: ['p2'], summary: '已改为对照分屏' });
+    }
+    return jsonResp({ ok: true });
+  };
+
+  try {
+    const { createStoryboard } = await loadJsModule('storyboard.js');
+    const sb = createStoryboard({
+      onNotify: (msg, kind) => notices.push({ msg, kind }),
+      onRefreshWork: async () => {},
+      onSwitchTab: () => {},
+      onDiscussSuggestion: (text) => discussed.push(text),
+    });
+    sb.render({
+      work: { id: 'w-nar', title: 'Always On Agent 原理' },
+      storyboard: { revision: 1, stale_pages: [], spec: makeSpec() },
+      narrative_review: null,
+      pages: [],
+    });
+
+    // 1. Make spec dirty, then click "整篇叙事试读" -> auto-saves first, then POSTs { force: false }
+    const titleInput = findElements(paneSb, 'input').find((i) => i.getAttribute('aria-label') === '漫画标题');
+    titleInput.value = 'Always On Agent 原理（修订）';
+    await titleInput.trigger('input');
+    assert.equal(sb.isDirty(), true);
+
+    const reviewBtn = findElements(paneSb, 'button').find((b) => b.dataset.narrativeReviewBtn === '1');
+    assert.ok(reviewBtn, 'must render optional narrative review button');
+    const pRun = reviewBtn.trigger('click');
+    await new Promise((r) => setTimeout(r, 0));
+
+    assert.equal(fetchCalls[0].method, 'PUT');
+    assert.ok(fetchCalls[0].url.endsWith('/storyboard'));
+    assert.equal(fetchCalls[1].method, 'POST');
+    assert.ok(fetchCalls[1].url.endsWith('/narrative-review/run'));
+    assert.deepEqual(fetchCalls[1].body, { force: false });
+
+    // Live progress bar updates in place across step 1 -> step 2
+    const liveBar = findElements(paneSb).find((n) => n.dataset.narrativeLive === '1');
+    assert.ok(liveBar, 'must render live progress bar while narrative review runs');
+    assert.ok(liveBar.textContent.includes('第 1/2 步：陌生读者盲读'));
+    sb.updateChatProgress({ work_id: 'w-nar', kind: 'narrative_review', phase: 'blind_read', message: '正在通读全篇分镜' });
+    assert.ok(liveBar.textContent.includes('正在通读全篇分镜'));
+    sb.updateChatProgress({ work_id: 'w-nar', kind: 'narrative_review', phase: 'editorial', message: '正在对照意图做编辑审查' });
+    assert.ok(liveBar.textContent.includes('第 2/2 步：对照意图编辑审查'));
+
+    resolveRun(driftedReview);
+    await pRun;
+
+    // 2. Coherent story + drifted intent: both pills independent, zero numeric score, blind read drawer has all 8 observations
+    const card = findElements(paneSb).find((n) => n.dataset.narrativeReviewCard === '1');
+    assert.ok(card, 'must render .review-card after review finishes');
+    assert.equal(findElements(card).find((n) => n.dataset.reviewVerdict === 'suggest_changes').textContent, '建议关注以下问题');
+    assert.equal(findElements(card).find((n) => n.dataset.reviewCoherence === 'pass').textContent, '叙事连贯');
+    assert.equal(findElements(card).find((n) => n.dataset.reviewIntent === 'drifted').textContent, '疑似偏离意图');
+    assert.ok(!/\/100|得分|评分/.test(card.textContent), 'must not display numeric scores');
+    assert.ok(card.textContent.includes('两页起承连贯'));
+    assert.ok(card.textContent.includes('偏离了「把重复事务显式托付」'));
+    assert.ok(card.textContent.includes('第 1 页开场问题生活化'));
+
+    const blindDrawer = findElements(card, 'details').find((d) => d.dataset.blindReadDrawer === '1');
+    assert.ok(blindDrawer, 'must render blind-read details drawer');
+    for (const expectedText of ['读到的故事', '开头疑问', '结尾是否回答', '删去金句是否仍能看懂', '读者收获', '令人困惑的跳跃', '缺失的衔接/断链', '可能流失的页面']) {
+      assert.ok(blindDrawer.textContent.includes(expectedText), `blind-read drawer missing ${expectedText}`);
+    }
+
+    // 3. Issue card actions: locatePage -> focusPage opens p2 drawer & focuses field; discuss -> onDiscussSuggestion; rewrite -> only p2
+    const locateBtn = findElements(card, 'button').find((b) => b.dataset.locatePage === 'p2');
+    await locateBtn.trigger('click');
+    const p2Card = findElements(paneSb, 'article').find((a) => a.dataset.pageKey === 'p2');
+    const p2Drawer = findElements(p2Card, 'details').find((d) => d.dataset.panelsDrawer === 'p2');
+    assert.equal(p2Drawer.open, true, 'locate button must expand target page panels drawer');
+    assert.equal(p2Card.scrolledIntoView, 1);
+
+    const cardAfterLocate = findElements(paneSb).find((n) => n.dataset.narrativeReviewCard === '1');
+    const discussBtn = findElements(cardAfterLocate, 'button').find((b) => b.dataset.discussIssue === 'iss-drift-1');
+    await discussBtn.trigger('click');
+    assert.equal(discussed.length, 1);
+    assert.ok(discussed[0].includes('偏离意图'));
+    assert.ok(discussed[0].includes('左右分屏对照'));
+
+    const rewriteBtn = findElements(cardAfterLocate, 'button').find((b) => b.dataset.rewriteIssuePage === 'p2');
+    assert.equal(rewriteBtn.textContent, '按建议重写 p2');
+    await rewriteBtn.trigger('click');
+    const rwCall = fetchCalls.find((c) => c.url.endsWith('/storyboard/pages/p2/rewrite'));
+    assert.ok(rwCall, 'must call single-page rewrite only for p2');
+    assert.ok(rwCall.body.instruction.includes('左右分屏对照'));
+
+    // 4. Dismiss hides card; clicking top narrative review button again reuses cached result and reopens with reuse notice
+    const card2 = findElements(paneSb).find((n) => n.dataset.narrativeReviewCard === '1');
+    await findElements(card2, 'button').find((b) => b.dataset.narrativeDismiss === '1').trigger('click');
+    assert.equal(findElements(paneSb).find((n) => n.dataset.narrativeReviewCard === '1'), undefined);
+
+    nextReviewResp = { ...driftedReview, reused: true };
+    await findElements(paneSb, 'button').find((b) => b.dataset.narrativeReviewBtn === '1').trigger('click');
+    assert.ok(findElements(paneSb).find((n) => n.dataset.narrativeReviewCard === '1'), 're-clicking top review button reopens card');
+    assert.ok(notices.at(-1).msg.includes('已复用'));
+
+    // 5. Re-run sends { force: true } and renders pass green box with 0 issues
+    nextReviewResp = passReview;
+    await findElements(paneSb, 'button').find((b) => b.dataset.narrativeRerun === '1').trigger('click');
+    const rerunCall = fetchCalls.filter((c) => c.url.endsWith('/narrative-review/run')).at(-1);
+    assert.deepEqual(rerunCall.body, { force: true });
+    const passCard = findElements(paneSb).find((n) => n.dataset.narrativeReviewCard === '1');
+    assert.equal(findElements(passCard).find((n) => n.dataset.reviewVerdict === 'pass').textContent, '整篇通过');
+    assert.ok(findElements(passCard).find((n) => n.dataset.reviewPass === '1'), 'pass with 0 issues shows green pass banner');
+
+    // 6. Stale banner renders stale_reasons clearly
+    sb.render({
+      work: { id: 'w-nar', title: 'Always On Agent 原理' },
+      storyboard: { revision: 3, stale_pages: [], spec: makeSpec() },
+      narrative_review: { ...passReview, stale: true, stale_reasons: ['分镜已更新', '创作意图已更新'] },
+      pages: [],
+    }, { force: true });
+    const staleBanner = findElements(paneSb).find((n) => n.dataset.reviewStale === '1');
+    assert.ok(staleBanner);
+    assert.ok(staleBanner.textContent.includes('结论已过期（分镜已更新、创作意图已更新）'));
+
+    // Zero inline style anywhere in rendered storyboard review UI
+    for (const node of findElements(paneSb)) {
+      assert.equal(node.getAttribute('style'), null, `storyboard node <${node.tag}> must not carry inline style`);
+    }
+
+    // 7. Switching work resets review card and dismiss state
+    sb.render({
+      work: { id: 'w-other', title: '另一作品' },
+      storyboard: { revision: 1, stale_pages: [], spec: makeSpec() },
+      narrative_review: null,
+      pages: [],
+    });
+    assert.equal(findElements(paneSb).find((n) => n.dataset.narrativeReviewCard === '1'), undefined);
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test('app.js wires storyboard onDiscussSuggestion to chat.prefillSuggestion and index.html defines minimal intentDrawer container', () => {
+  const appSrc = fs.readFileSync(path.join(JS_DIR, 'app.js'), 'utf8');
+  assert.match(appSrc, /onDiscussSuggestion:\s*\(text\)\s*=>\s*\{\s*if \(narrowMq\.matches\) setPane\('chat'\);\s*chat\.prefillSuggestion\(text\);\s*\}/);
+  assert.match(appSrc, /chat\.updateChatProgress\(p\);[\s\S]*storyboard\.updateChatProgress\(p\);/);
+
+  const html = fs.readFileSync(path.join(ASSETS, 'index.html'), 'utf8');
+  assert.match(html, /<details id="intentDrawer" class="materials-drawer">[\s\S]*<summary id="intentSummary">创作意图（可选 · 点击提炼或编辑）<\/summary>[\s\S]*<div id="intentBody" class="materials-body"><\/div>[\s\S]*<\/details>/);
 });

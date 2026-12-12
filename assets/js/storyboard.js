@@ -14,6 +14,20 @@ const SUBTITLE_DISPLAY_OPTS = [
 ];
 const TITLE_SHORT = { first_page: '仅第 1 页', every_page: '每页都印', none: '不印' };
 const SUBTITLE_SHORT = { page_override: '每页本页', first_both: '首页双副标题', global_only: '仅整篇副标题', none: '不印' };
+const ISSUE_CAT_LABELS = { narrative_gap: '叙事断层', intent_drift: '偏离意图', unanswered_question: '问题未答', slogan_leap: '金句跳步', pacing_drop: '节奏流失', title_mismatch: '标题偏差', other: '其他建议' };
+const YES_PARTIAL_NO = { yes: '已回答', partial: '部分回答', no: '未回答' };
+const SLOGAN_CLEAR = { yes: '依然清晰', partial: '部分清晰', no: '较难看懂' };
+const formatNarrativeProgress = (p) => {
+  const phase = String(p?.phase || ''), msg = [p?.message, p?.detail].filter(Boolean).join(' · ');
+  if (phase === 'blind_read') return msg ? `第 1/2 步：陌生读者盲读 · ${msg}` : '第 1/2 步：陌生读者盲读…';
+  if (phase === 'editorial') return msg ? `第 2/2 步：对照意图编辑审查 · ${msg}` : '第 2/2 步：对照意图编辑审查…';
+  return msg || '正在进行整篇叙事试读…';
+};
+const formatIssueDiscuss = (iss) => {
+  const cat = ISSUE_CAT_LABELS[iss.category] || '叙事建议';
+  const pages = (iss.affected_pages || []).length ? `（涉及：${iss.affected_pages.join('、')}）` : '';
+  return `【整篇叙事试读 · ${cat}】${iss.where || ''}${pages}\n问题：${iss.problem || ''}\n建议改法：${iss.minimal_fix || ''}\n想和你一起讨论怎么调整这部分分镜。`;
+};
 const normMode = (val, opts, fallback) => (opts.some(([v]) => v === val) ? val : fallback);
 const hasCls = (n, cls) => String(n?.className || '').split(/\s+/).includes(cls);
 const findDesc = (node, pred) => {
@@ -69,10 +83,12 @@ export function createStoryboard(cb) {
   let headerDefaults = { title_display: 'first_page', subtitle_display: 'page_override' };
   let stalePages = new Set(), pageInfoByKey = new Map(), selectedDrawPages = new Set(), prevPageStates = new Map();
   let busyPages = new Set(), dirty = false, allPagesBusy = false, selectionUserTouched = false, lastStateSig = '';
-  const busyWorks = new Set(), savingWorks = new Set(), openPages = new Set();
+  const busyWorks = new Set(), savingWorks = new Set(), reviewingWorks = new Set(), openPages = new Set();
   let rewriteState = null, rewriteTimer = null, headerSettingsOpen = false;
+  let narrativeReview = null, lastReviewId = '', reviewDismissed = false, blindReadOpen = false, reviewState = null, reviewTimer = null;
   const isBusy = () => Boolean(workId && busyWorks.has(workId));
   const isSaving = () => Boolean(workId && savingWorks.has(workId));
+  const isReviewing = () => Boolean(workId && reviewingWorks.has(workId));
   const isPageBusy = (pk) => allPagesBusy || busyPages.has(pk);
   const isAllPanelsOpen = () => Boolean(draftSpec?.pages?.length) && draftSpec.pages.every((p) => openPages.has(p.page_key));
   const syncToggleAllBtn = () => {
@@ -92,6 +108,11 @@ export function createStoryboard(cb) {
     rewriteState = null;
   }
 
+  function stopReview() {
+    if (reviewTimer) { clearInterval(reviewTimer); reviewTimer = null; }
+    reviewState = null;
+  }
+
   function syncRewriteBar() {
     if (!rewriteState) return;
     const bar = findDesc(root, (n) => n.dataset?.rewriteLive === rewriteState.pageKey);
@@ -102,12 +123,28 @@ export function createStoryboard(cb) {
     if (secEl) secEl.textContent = `已用 ${Math.max(0, Math.floor((Date.now() - rewriteState.startedAt) / 1000))}s`;
   }
 
+  function syncReviewBar() {
+    if (!reviewState) return;
+    const bar = findDesc(root, (n) => n.dataset?.narrativeLive === '1');
+    if (!bar) return;
+    const msgEl = findDesc(bar, (n) => hasCls(n, 'page-live-msg'));
+    const secEl = findDesc(bar, (n) => hasCls(n, 'chat-activity-elapsed'));
+    if (msgEl) msgEl.textContent = `整篇叙事试读：${reviewState.message}`;
+    if (secEl) secEl.textContent = `已用 ${Math.max(0, Math.floor((Date.now() - reviewState.startedAt) / 1000))}s`;
+  }
+
   function updateChatProgress(payload) {
-    if (!rewriteState || !payload || payload.kind !== 'rewrite') return;
-    if (payload.work_id && payload.work_id !== (rewriteState.workId || workId)) return;
-    if (payload.page_key && payload.page_key !== rewriteState.pageKey) return;
-    const msg = [payload.message, payload.detail].filter(Boolean).join(' · ');
-    if (msg) { rewriteState.message = msg; syncRewriteBar(); }
+    if (!payload) return;
+    if (payload.kind === 'rewrite' && rewriteState) {
+      if (payload.work_id && payload.work_id !== (rewriteState.workId || workId)) return;
+      if (payload.page_key && payload.page_key !== rewriteState.pageKey) return;
+      const msg = [payload.message, payload.detail].filter(Boolean).join(' · ');
+      if (msg) { rewriteState.message = msg; syncRewriteBar(); }
+    } else if (payload.kind === 'narrative_review' && reviewState) {
+      if (payload.work_id && payload.work_id !== (reviewState.workId || workId)) return;
+      reviewState.message = formatNarrativeProgress(payload);
+      syncReviewBar();
+    }
   }
 
   const pageDrawState = (pk) => {
@@ -230,6 +267,119 @@ export function createStoryboard(cb) {
       busyWorks.delete(boundWorkId);
       if (workId === boundWorkId) drawUI();
     }
+  }
+
+  async function runNarrativeReview(force = false) {
+    if (!workId || !draftSpec || busyWorks.has(workId) || reviewingWorks.has(workId)) return;
+    reviewDismissed = false;
+    if (dirty && !(await saveStoryboard())) return;
+    const boundWorkId = workId;
+    if (!boundWorkId || busyWorks.has(boundWorkId) || reviewingWorks.has(boundWorkId)) return;
+    reviewingWorks.add(boundWorkId);
+    stopReview();
+    reviewState = { workId: boundWorkId, message: '第 1/2 步：陌生读者盲读…', startedAt: Date.now() };
+    reviewTimer = setInterval(syncReviewBar, 1000);
+    reviewTimer?.unref?.();
+    drawUI();
+    try {
+      const res = await api('POST', `/api/works/${encodeURIComponent(boundWorkId)}/narrative-review/run`, { force: Boolean(force) });
+      if (workId !== boundWorkId) return;
+      narrativeReview = res; lastReviewId = res?.id || ''; reviewDismissed = false;
+      stopReview();
+      if (res?.reused) cb.onNotify('已复用当前分镜与意图对应的有效试读结论（如需重新审阅可点「重新试读」）。', 'info');
+      else { cb.onNotify('整篇叙事试读已完成。', 'good'); await cb.onRefreshWork(); }
+    } catch (err) {
+      if (workId === boundWorkId) { stopReview(); cb.onNotify(err.message, 'error'); }
+    } finally {
+      if (reviewState?.workId === boundWorkId) stopReview();
+      reviewingWorks.delete(boundWorkId);
+      if (workId === boundWorkId) drawUI();
+    }
+  }
+
+  function focusPage(pageKey) {
+    if (!pageKey || !draftSpec?.pages?.some((p) => p.page_key === pageKey)) return false;
+    openPages.add(pageKey);
+    drawUI();
+    const card = findDesc(root, (n) => n.dataset?.pageKey === pageKey);
+    if (card) {
+      const drawer = findDesc(card, (n) => n.dataset?.panelsDrawer === pageKey);
+      if (drawer) drawer.open = true;
+      card.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+      const fld = findDesc(drawer || card, (n) => n.tag === 'textarea' || n.tag === 'input' || n.tagName === 'TEXTAREA' || n.tagName === 'INPUT');
+      fld?.focus?.();
+    }
+    return true;
+  }
+
+  function renderNarrativeReviewCard(marks) {
+    if (!narrativeReview || reviewDismissed) return null;
+    const ed = narrativeReview.editorial || {}, br = narrativeReview.blind_read || {};
+    const validKeys = new Set((draftSpec?.pages || []).map((p) => p.page_key));
+    const issues = Array.isArray(ed.issues) ? ed.issues : [], strengths = Array.isArray(ed.strengths) ? ed.strengths : [];
+    const passVerdict = ed.verdict === 'pass', cohPass = ed.narrative_coherence === 'pass';
+    const intentPill = ed.intent_alignment === 'pass' ? ['good', '贴合创作意图'] : (ed.intent_alignment === 'drifted' ? ['danger', '疑似偏离意图'] : ['', '未设创作意图']);
+    const blindItem = (label, text, items = null, emptyText = '') => el('div', { className: 'blind-read-item' },
+      el('strong', { text: `${label}：` }), text ? text : null,
+      Array.isArray(items) ? (items.length ? el('ul', null, ...items.map((x) => el('li', { text: x }))) : el('span', { className: 'hint', text: emptyText })) : null);
+    const blindDrawer = el('details', { className: 'sb-sub-drawer', dataset: { blindReadDrawer: '1' }, open: blindReadOpen },
+      el('summary', { text: '查看陌生读者独立盲读反馈' }),
+      el('div', { className: 'review-drawer-body blind-read-list' },
+        blindItem('读到的故事', br.perceived_story || '（未记录）'),
+        blindItem('开头疑问', br.opening_question || '（未识别出明确开头提问）'),
+        blindItem('结尾是否回答', `${YES_PARTIAL_NO[br.question_answered] || br.question_answered || '未判定'}${br.answer_evidence ? ` · ${br.answer_evidence}` : ''}`),
+        blindItem('删去金句是否仍能看懂', `${SLOGAN_CLEAR[br.without_slogan_clear] || br.without_slogan_clear || '未判定'}${br.without_slogan_note ? ` · ${br.without_slogan_note}` : ''}`),
+        blindItem('读者收获', br.reader_takeaway || '（未记录）'),
+        blindItem('令人困惑的跳跃', '', (br.confusing_jumps || []).map((j) => `${j.page_key}：${j.description}${j.evidence ? `（依据：${j.evidence}）` : ''}`), '未发现明显跳跃'),
+        blindItem('缺失的衔接/断链', '', (br.missing_links || []).map((m) => `${(m.page_keys || []).join(' → ')}：${m.description}${m.evidence ? `（依据：${m.evidence}）` : ''}`), '未发现明显断链'),
+        blindItem('可能流失的页面', '', (br.drop_off_pages || []).map((d) => `${d.page_key}：${d.reason}`), '未发现明显流失页'),
+      ),
+    );
+    let lastBrOpen = blindReadOpen;
+    blindDrawer.addEventListener('toggle', () => { if (blindDrawer.open !== lastBrOpen) { lastBrOpen = blindDrawer.open; blindReadOpen = blindDrawer.open; } });
+    return el('section', { className: 'card review-card', dataset: { narrativeReviewCard: '1' } },
+      el('div', { className: 'card-header' },
+        el('div', { className: 'row-wrap' },
+          el('strong', { text: '整篇叙事试读' }),
+          el('span', { className: `pill ${passVerdict ? 'good' : 'warn'}`, text: passVerdict ? '整篇通过' : '建议关注以下问题', dataset: { reviewVerdict: ed.verdict || '' } }),
+          el('span', { className: `pill ${cohPass ? 'good' : 'warn'}`, text: cohPass ? '叙事连贯' : '叙事需关注', dataset: { reviewCoherence: ed.narrative_coherence || '' } }),
+          el('span', { className: `pill${intentPill[0] ? ` ${intentPill[0]}` : ''}`, text: intentPill[1], dataset: { reviewIntent: ed.intent_alignment || 'no_intent' } }),
+          narrativeReview.reused ? el('span', { className: 'pill', text: '已复用有效结论' }) : null,
+        ),
+        el('div', { className: 'row-wrap' },
+          el('button', { type: 'button', className: 'sm', text: isReviewing() ? '试读中…' : '重新试读', disabled: isBusy() || isReviewing(), dataset: { narrativeRerun: '1' }, onClick: () => runNarrativeReview(true) }),
+          el('button', { type: 'button', className: 'sm quiet', text: '忽略，先继续绘制', dataset: { narrativeDismiss: '1' }, onClick: () => { reviewDismissed = true; drawUI(); } }),
+        ),
+      ),
+      narrativeReview.stale ? el('div', { className: 'alert-banner', dataset: { reviewStale: '1' }, text: `结论已过期（${(narrativeReview.stale_reasons || []).join('、') || '内容已更新'}），建议点击「重新试读」获取最新反馈。` }) : null,
+      ed.summary ? el('p', { className: 'review-summary', text: ed.summary }) : null,
+      (ed.narrative_coherence_summary || ed.intent_alignment_summary) ? el('div', { className: 'review-notes' },
+        ed.narrative_coherence_summary ? el('p', { className: 'hint' }, el('strong', { text: '叙事连贯：' }), ed.narrative_coherence_summary) : null,
+        ed.intent_alignment_summary ? el('p', { className: 'hint' }, el('strong', { text: '意图对照：' }), ed.intent_alignment_summary) : null,
+      ) : null,
+      strengths.length ? el('div', { className: 'review-strengths' }, el('strong', { text: '已成立的亮点' }), el('ul', null, ...strengths.map((s) => el('li', { text: s })))) : null,
+      issues.length ? el('div', { className: 'review-issues' }, ...issues.map((iss) => {
+        const affected = Array.isArray(iss.affected_pages) ? iss.affected_pages : [];
+        const firstPk = affected.find((pk) => validKeys.has(pk)) || '';
+        return el('div', { className: 'review-issue', dataset: { issueId: iss.id || '' } },
+          el('div', { className: 'row-wrap' },
+            el('span', { className: `pill ${iss.category === 'intent_drift' ? 'danger' : 'warn'}`, text: ISSUE_CAT_LABELS[iss.category] || '叙事建议' }),
+            el('strong', { text: iss.where || '整篇结构' }),
+            ...affected.map((pk) => el('span', { className: 'pill accent', text: marks[pk] ? `${pk}（${marks[pk]}）` : pk })),
+          ),
+          el('p', { text: iss.problem || '' }),
+          iss.evidence ? el('p', { className: 'hint', text: `判断依据：${iss.evidence}` }) : null,
+          iss.reader_impact ? el('p', { className: 'hint', text: `为何影响理解：${iss.reader_impact}` }) : null,
+          iss.minimal_fix ? el('p', { text: `最小修改方案：${iss.minimal_fix}` }) : null,
+          el('div', { className: 'row-wrap' },
+            firstPk ? el('button', { type: 'button', className: 'sm', text: '定位分镜', dataset: { locatePage: firstPk }, onClick: () => focusPage(firstPk) }) : null,
+            el('button', { type: 'button', className: 'sm', text: '发到讨论区', dataset: { discussIssue: iss.id || '' }, onClick: () => cb.onDiscussSuggestion?.(formatIssueDiscuss(iss)) }),
+            firstPk ? el('button', { type: 'button', className: 'sm primary', text: `按建议重写 ${firstPk}`, disabled: isBusy(), dataset: { rewriteIssuePage: firstPk }, onClick: () => rewritePage(firstPk, iss.minimal_fix || iss.problem || '') }) : null,
+          ),
+        );
+      })) : (passVerdict ? el('div', { className: 'review-pass-box', dataset: { reviewPass: '1' }, text: '整篇叙事清晰连贯，可以直接进入绘制；如需局部微调也可随时继续编辑分镜。' }) : null),
+      blindDrawer,
+    );
   }
 
   function renderPanel(page, panel, pIdx, onSummary = null) {
@@ -428,6 +578,7 @@ export function createStoryboard(cb) {
           },
         }),
         el('button', { type: 'button', className: 'sm', text: isSaving() ? '保存中…' : '保存分镜', disabled: isBusy(), dataset: { saveBtn: '1' }, onClick: saveStoryboard }),
+        el('button', { type: 'button', className: 'sm', text: isReviewing() ? '试读中…' : '整篇叙事试读', disabled: isBusy() || isReviewing(), dataset: { narrativeReviewBtn: '1' }, onClick: () => runNarrativeReview(false) }),
         el('button', {
           type: 'button', className: 'sm primary', text: `绘制选中页（${selCount}）`,
           title: selCount === 0 ? '请先勾选要绘制的页面' : (selHasBusy ? '选中页面中有正在处理中的页面，请等待完成或取消勾选该页' : `绘制选中的 ${selCount} 页`),
@@ -435,6 +586,15 @@ export function createStoryboard(cb) {
         }),
       ),
     ));
+
+    if (reviewState && reviewState.workId === workId) {
+      root.append(el('div', { className: 'page-live-bar', role: 'status', dataset: { narrativeLive: '1' } },
+        el('div', { className: 'page-live-info' }, el('span', { className: 'pulse-dot', 'aria-hidden': 'true' }), el('span', { className: 'page-live-msg', text: `整篇叙事试读：${reviewState.message}` })),
+        el('span', { className: 'chat-activity-elapsed', text: `已用 ${Math.max(0, Math.floor((Date.now() - reviewState.startedAt) / 1000))}s` }),
+      ));
+    }
+    const reviewCard = renderNarrativeReviewCard(marks);
+    if (reviewCard) root.append(reviewCard);
 
     const charsBox = el('div');
     (draftSpec.characters || []).forEach((ch, idx) => {
@@ -511,10 +671,16 @@ export function createStoryboard(cb) {
   function render(detail, opts = {}) {
     const nextId = detail?.work?.id || null;
     const switched = nextId !== workId;
-    if (switched) { stopRewrite(); openPages.clear(); headerSettingsOpen = false; }
+    if (switched) { stopRewrite(); stopReview(); openPages.clear(); headerSettingsOpen = false; narrativeReview = null; lastReviewId = ''; reviewDismissed = false; blindReadOpen = false; }
     const force = Boolean(opts?.force);
     const prevRev = serverRev;
     workId = nextId;
+    if (detail && 'narrative_review' in detail) {
+      const nextRev = detail.narrative_review || null;
+      if (nextRev?.id && nextRev.id !== lastReviewId) reviewDismissed = false;
+      narrativeReview = nextRev;
+      lastReviewId = nextRev?.id || '';
+    }
     workTitle = detail?.work?.title || '';
     const hd = detail?.header_defaults || {};
     headerDefaults = {
@@ -579,5 +745,5 @@ export function createStoryboard(cb) {
     drawUI(switched);
   }
 
-  return { render, updateChatProgress, isDirty: () => dirty, resetDirty: () => { dirty = false; } };
+  return { render, updateChatProgress, focusPage, isDirty: () => dirty, resetDirty: () => { dirty = false; } };
 }

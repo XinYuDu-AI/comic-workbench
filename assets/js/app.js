@@ -152,6 +152,7 @@ const storyboard = createStoryboard({
   onNotify: notify,
   onRefreshWork: () => refreshWork(),
   onSwitchTab: (tab) => switchTab(tab, true),
+  onDiscussSuggestion: (text) => { if (narrowMq.matches) setPane('chat'); chat.prefillSuggestion(text); },
 });
 
 const formatModelName = (id) => { const m = String(id || '').trim(); return m ? (connModels.find((x) => x?.id === m)?.name || m) : '默认模型'; };
