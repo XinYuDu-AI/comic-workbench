@@ -8,6 +8,7 @@ import re
 from typing import Any, NoReturn
 
 PAGE_KEY_RE = re.compile(r"\A[a-z0-9][a-z0-9_-]{0,23}\Z")
+MAX_STORYBOARD_PAGES = 16
 _CODE_TOKENS = ("def ", "class ", "function ", "=>", "{", "};", "#!/")
 
 TITLE_DISPLAY_MODES = ("first_page", "every_page", "none")
@@ -192,8 +193,8 @@ def validate_storyboard(spec: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(spec, dict):
         _bad("分镜必须是对象。")
     raw_pages = spec.get("pages")
-    if not isinstance(raw_pages, list) or not (1 <= len(raw_pages) <= 6):
-        _bad("分镜页数必须在 1 到 6 页之间。")
+    if not isinstance(raw_pages, list) or not (1 <= len(raw_pages) <= MAX_STORYBOARD_PAGES):
+        _bad(f"分镜页数必须在 1 到 {MAX_STORYBOARD_PAGES} 页之间。")
     pages: list[dict[str, Any]] = []
     for idx, (page, key) in enumerate(zip(raw_pages, _resolve_page_keys(raw_pages)), 1):
         role = "main" if page.get("role", "main") is None else page.get("role", "main")

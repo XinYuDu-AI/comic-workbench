@@ -92,6 +92,50 @@ def _sample_spec(p1_dialogue: str = "握手从 SYN 开始。") -> dict[str, Any]
     }
 
 
+def _eight_page_charging_spec(p4_dialogue: str = "电芯电压快顶到上限，必须降流保安全。") -> dict[str, Any]:
+    beats = [
+        ("p1", "快充怎么突然慢下来了", "引出读者日常困惑：前半小时飙升，80% 后像蜗牛", "手机刚插上快充，电量从 20% 迅速跳到 78%", "半小时充了快六十格，怎么一到八十就卡住？"),
+        ("p2", "先看大家常有的误解", "指出把限速误认为厂商故意负优化的常见误区", "两位角色在咖啡桌前对着充电曲线讨论", "难道是系统故意限速想让我换新电池？"),
+        ("p3", "把电池想成停车场", "用直观类比建立锂离子嵌入电极的空间认知", "画中切到空旷停车场与整齐停入的车辆示意", "前 80% 像空停车场，锂离子随便找空位就能停。"),
+        ("p4", "为什么 80% 是分水岭", "交代恒流切换到恒压阶段的物理触发条件", "屏幕显示 CC 恒流曲线切入 CV 恒压平稳线", p4_dialogue),
+        ("p5", "硬挤进去会出什么事", "展示过流导致析锂与发热的风险，解释保护必要性", "电极表面出现尖刺状析锂警报动画与温度计上升", "如果还按大电流硬塞，锂离子就会在表面结晶发热。"),
+        ("p6", "恒压阶段怎样慢慢收尾", "说明稳住电压、逐步降流如何安全填满最后 20%", "充电功率表从 65W 平缓回落到 18W 再到 8W", "稳住电压、慢慢放缓车流，才能把角落车位停满。"),
+        ("p7", "低温与边玩边充的影响", "衔接真实使用场景，解释温度如何叠加触发限流", "角色边打大型游戏边充电，温控条亮起黄色提示", "一边散热一边快充，温控芯片会更早踩刹车。"),
+        ("p8", "日常最省心的充电习惯", "落地为可执行的认知改变，而非死记参数", "清晨桌面手机停在 80% 保护模式，角色轻松拿起出门", "短途补电充到八成最快，长途出门再充满更从容。"),
+    ]
+    return {
+        "title": "为什么手机快充到 80% 会突然变慢",
+        "subtitle": "从停车场到恒流恒压看懂电池保护",
+        "title_display": "first_page",
+        "subtitle_display": "page_override",
+        "footer": "@能量小课堂",
+        "core_question": "为什么手机前 80% 充电飞快，最后 20% 却明显变慢？",
+        "art_direction": "清新 2D 手绘墨线淡彩叙事漫画，暖白纸感背景配清晰仪表界面",
+        "characters": [
+            {"name": "林舟", "appearance": "28岁成年男性，短黑发，穿浅卡其衬衫"},
+            {"name": "苏澄", "appearance": "26岁成年女性，齐肩发戴圆框眼镜，穿薄荷绿开衫"},
+        ],
+        "pages": [
+            {
+                "page_key": pk,
+                "role": "main",
+                "subtitle": sub,
+                "page_label": "",
+                "purpose": purpose,
+                "panels": [{
+                    "scene": scene,
+                    "shot_focus": "人物动作与屏幕仪表同步呈现",
+                    "dialogue": [{"speaker": "苏澄" if idx % 2 == 0 else "林舟", "text": dlg}],
+                    "screen_text": f"STAGE-{idx:02d}",
+                    "interface_label": f"电池监测 · 第{idx}步",
+                    "diagram": {},
+                }],
+            }
+            for idx, (pk, sub, purpose, scene, dlg) in enumerate(beats, 1)
+        ],
+    }
+
+
 def _blind_blocks_from_spec(
     spec: dict[str, Any], page_key: str, *, typo_on_id: str = "", typo_text: str = ""
 ) -> str:
@@ -2212,6 +2256,217 @@ class TestV1PipelineAndApp(unittest.TestCase):
             d_after = app.get_work_detail(wid)
             self.assertEqual(d_after["pages"][0]["adopted_candidate_id"], new_p1)
             self.assertEqual(d_after["pages"][1]["adopted_candidate_id"], new_p2)
+        finally:
+            app.close()
+
+    def test_eight_page_progressive_story_full_lifecycle_and_export(self) -> None:
+        spec_v1 = _eight_page_charging_spec()
+        spec_v2 = json.loads(json.dumps(spec_v1, ensure_ascii=False))
+        spec_v2["pages"][4]["panels"][0]["dialogue"][0]["text"] = "大电流硬塞会在负极表面析出锂枝晶并迅速升温。"
+        active_spec = {"val": spec_v1}
+        img_seq = {"n": 0}
+        lock = threading.Lock()
+
+        def handler(req: ExecutionRequest, _on_event: Callable[[dict[str, Any]], None]) -> ExecutionResult:
+            pk = req.work_dir.name
+            if req.operation == "image":
+                with lock:
+                    img_seq["n"] += 1
+                    n = img_seq["n"]
+                out = req.work_dir / f"{pk}_{n}.png"
+                out.write_bytes(_png_bytes((n * 23 % 255, (n * 41) % 255, 190)))
+                return ExecutionResult(text="ok", artifacts=[out], capabilities={"image"}, image_attempts=1)
+            if req.operation == "text_read":
+                return ExecutionResult(text=_blind_blocks_from_spec(active_spec["val"], pk))
+            if req.operation == "publication":
+                return ExecutionResult(text=json.dumps({
+                    "titles": [
+                        {"angle": "日常反差", "text": "手机充到 80% 突然变慢，其实是在救电池"},
+                        {"angle": "反常识追问", "text": "为什么最后 20% 电量总要多等半小时？"},
+                    ],
+                    "bodies": [
+                        {"angle": "日常反差", "text": "前 80% 像开进空停车场，后面 20% 必须恒压慢停，这才是电池耐用的关键。"},
+                    ],
+                    "hashtags": [{"text": "#快充原理 #知识漫画 #数码科普"}],
+                }, ensure_ascii=False))
+            raise AssertionError(f"Unexpected op: {req.operation}")
+
+        backend = ScriptedBackend(handler)
+        data_dir = self.root / "data_case3_8pages"
+        app1 = WorkbenchApp(data_dir, backend=backend)
+        try:
+            work = app1.library.create_work("快充为什么到80%变慢")
+            wid = work["id"]
+            sb1 = app1.chat.save_storyboard(wid, spec_v1)
+            self.assertEqual(sb1["revision"], 1)
+            self.assertEqual(len(sb1["spec"]["pages"]), 8)
+            self.assertEqual(sb1["page_marks"], {f"p{i}": f"{i}/8" for i in range(1, 9)})
+        finally:
+            app1.close()
+
+        # Simulate restart and verify all 8 pages recover cleanly without 6-page truncation
+        app2 = WorkbenchApp(data_dir, backend=backend)
+        try:
+            recovered = app2.get_work_detail(wid)
+            self.assertEqual([p["page_key"] for p in recovered["pages"]], [f"p{i}" for i in range(1, 9)])
+            self.assertEqual([p["display_mark"] for p in recovered["pages"]], [f"{i}/8" for i in range(1, 9)])
+
+            # Batch draw all 8 pages
+            draw_job = app2.pipeline.start_draw(wid, request_id="draw-all-8", sync=True)
+            self.assertEqual(draw_job["status"], "completed")
+            self.assertEqual(sum(1 for r in backend.requests if r.operation == "image"), 8)
+
+            d_drawn = app2.get_work_detail(wid)
+            self.assertEqual(len(d_drawn["pages"]), 8)
+            for idx, page in enumerate(d_drawn["pages"], 1):
+                self.assertEqual(page["page_key"], f"p{idx}")
+                self.assertEqual(page["display_mark"], f"{idx}/8")
+                self.assertIsNotNone(page["adopted_candidate_id"])
+                self.assertFalse(page["stale"])
+                self.assertTrue(page["has_current_candidate"])
+
+            # Edit page 5, redraw only page 5, and adopt the new candidate
+            old_p5_cand = d_drawn["pages"][4]["adopted_candidate_id"]
+            active_spec["val"] = spec_v2
+            sb2 = app2.chat.save_storyboard(wid, spec_v2)
+            self.assertEqual(sb2["stale_pages"], ["p5"])
+            redraw_job = app2.pipeline.redraw_page(wid, "p5", sync=True)
+            self.assertEqual(redraw_job["status"], "completed")
+
+            d_after_p5 = app2.get_work_detail(wid)
+            p5_page = d_after_p5["pages"][4]
+            self.assertEqual(len(p5_page["candidates"]), 2)
+            new_p5_cand = p5_page["candidates"][0]["id"]
+            self.assertNotEqual(new_p5_cand, old_p5_cand)
+            # Explicit redraw does not auto-adopt; adopt new p5 candidate manually
+            self.assertEqual(p5_page["adopted_candidate_id"], old_p5_cand)
+            app2.pipeline.adopt_candidate(wid, "p5", new_p5_cand)
+
+            # Generate & select publication copy, then export ZIP and verify all 8 pages are intact
+            pub = app2.chat.generate_publication(wid)
+            app2.chat.select_publication(wid, {
+                "title_id": pub["titles"][0]["id"],
+                "body_id": pub["bodies"][0]["id"],
+                "hashtag_id": pub["hashtags"][0]["id"],
+            })
+            fp = app2.get_work_detail(wid)["export_fingerprint"]
+            zip_bytes, zip_name = app2.export.export_zip(wid, expected_fingerprint=fp)
+            self.assertTrue(zip_name.endswith("-comic.zip"))
+            with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+                names = set(zf.namelist())
+                expected_pngs = {f"pages/{i:02d}_p{i}.png" for i in range(1, 9)}
+                self.assertTrue(expected_pngs <= names, f"Missing pages in ZIP: {expected_pngs - names}")
+                report = json.loads(zf.read("report.json").decode("utf-8"))
+                self.assertEqual(len(report["pages"]), 8)
+                self.assertEqual([p["page_key"] for p in report["pages"]], [f"p{i}" for i in range(1, 9)])
+                self.assertEqual([p["page_mark"] for p in report["pages"]], [f"{i}/8" for i in range(1, 9)])
+                self.assertEqual(report["pages"][4]["candidate_id"], new_p5_cand)
+                sb_md = zf.read("storyboard.md").decode("utf-8")
+                self.assertIn("半小时充了快六十格", sb_md)
+                self.assertIn("大电流硬塞会在负极表面析出锂枝晶", sb_md)
+                self.assertIn("短途补电充到八成最快", sb_md)
+                pub_md = zf.read("publication.md").decode("utf-8")
+                self.assertIn("手机充到 80% 突然变慢，其实是在救电池", pub_md)
+        finally:
+            app2.close()
+
+    def test_eight_page_single_line_edit_isolates_page4_and_preserves_history(self) -> None:
+        spec_v1 = _eight_page_charging_spec("电芯电压快顶到上限，必须降流保安全。")
+        spec_v2 = _eight_page_charging_spec("电压接近 4.4V 上限时，芯片会切到恒压慢充护芯。")
+        active_spec = {"val": spec_v1}
+        drawn_pages: list[str] = []
+        img_seq = {"n": 0}
+        lock = threading.Lock()
+
+        def handler(req: ExecutionRequest, _on_event: Callable[[dict[str, Any]], None]) -> ExecutionResult:
+            pk = req.work_dir.name
+            if req.operation == "image":
+                with lock:
+                    img_seq["n"] += 1
+                    n = img_seq["n"]
+                    drawn_pages.append(pk)
+                out = req.work_dir / f"{pk}_{n}.png"
+                out.write_bytes(_png_bytes((n * 29 % 255, (n * 53) % 255, 140)))
+                return ExecutionResult(text="ok", artifacts=[out], capabilities={"image"}, image_attempts=1)
+            if req.operation == "text_read":
+                return ExecutionResult(text=_blind_blocks_from_spec(active_spec["val"], pk))
+            raise AssertionError(f"Unexpected op: {req.operation}")
+
+        backend = ScriptedBackend(handler)
+        app = WorkbenchApp(self.root / "data_case4_isolate_p4", backend=backend)
+        try:
+            work = app.library.create_work("局部修改第4页隔离")
+            wid = work["id"]
+            app.chat.save_storyboard(wid, spec_v1)
+
+            # Initial draw of all 8 pages
+            j1 = app.pipeline.start_draw(wid, request_id="case4-init-8", sync=True)
+            self.assertEqual(j1["status"], "completed")
+            self.assertEqual(len(drawn_pages), 8)
+
+            d_before = app.get_work_detail(wid)
+            adopted_before = {p["page_key"]: p["adopted_candidate_id"] for p in d_before["pages"]}
+            self.assertTrue(all(adopted_before.values()))
+            p4_old_cand_id = adopted_before["p4"]
+            p4_old_bytes, _, _ = app.pipeline.read_candidate_image(wid, p4_old_cand_id)
+
+            # Modify ONLY one line of dialogue on page 4
+            active_spec["val"] = spec_v2
+            sb_updated = app.chat.save_storyboard(wid, spec_v2)
+            self.assertEqual(sb_updated["stale_pages"], ["p4"])
+
+            d_stale = app.get_work_detail(wid)
+            for page in d_stale["pages"]:
+                pk = page["page_key"]
+                if pk == "p4":
+                    self.assertTrue(page["stale"])
+                    self.assertFalse(page["has_current_candidate"])
+                    self.assertEqual(page["adopted_candidate_id"], p4_old_cand_id)
+                else:
+                    self.assertFalse(page["stale"], f"{pk} must not become stale")
+                    self.assertTrue(page["has_current_candidate"], f"{pk} must keep current candidate")
+                    self.assertEqual(page["adopted_candidate_id"], adopted_before[pk])
+
+            # Default batch draw (no page_keys) MUST redraw ONLY p4
+            drawn_pages.clear()
+            j2 = app.pipeline.start_draw(wid, request_id="case4-redraw-stale", sync=True)
+            self.assertEqual(j2["status"], "completed")
+            self.assertEqual(j2["snapshot"]["page_keys"], ["p4"])
+            self.assertEqual(drawn_pages, ["p4"])
+
+            d_after = app.get_work_detail(wid)
+            p4_new_cand_id = ""
+            for page in d_after["pages"]:
+                pk = page["page_key"]
+                if pk == "p4":
+                    # New candidate exists for updated manuscript, while old adopted version is preserved without silent overwrite
+                    self.assertTrue(page["stale"])
+                    self.assertTrue(page["has_current_candidate"])
+                    self.assertEqual(len(page["candidates"]), 2)
+                    cand_ids = [c["id"] for c in page["candidates"]]
+                    self.assertIn(p4_old_cand_id, cand_ids)
+                    p4_new_cand_id = page["candidates"][0]["id"]
+                    self.assertNotEqual(p4_new_cand_id, p4_old_cand_id)
+                    self.assertEqual(page["adopted_candidate_id"], p4_old_cand_id)
+                    # Native redraw produces a fresh image while historical adopted version remains intact
+                    p4_old_still, _, _ = app.pipeline.read_candidate_image(wid, p4_old_cand_id)
+                    p4_new_bytes, _, _ = app.pipeline.read_candidate_image(wid, p4_new_cand_id)
+                    self.assertEqual(p4_old_still, p4_old_bytes)
+                    self.assertNotEqual(p4_new_bytes, p4_old_bytes)
+                else:
+                    self.assertFalse(page["stale"])
+                    self.assertTrue(page["has_current_candidate"])
+                    self.assertEqual(len(page["candidates"]), 1)
+                    self.assertEqual(page["adopted_candidate_id"], adopted_before[pk])
+
+            # After user reviews and explicitly adopts new p4 candidate, p4 clears stale while keeping history
+            app.pipeline.adopt_candidate(wid, "p4", p4_new_cand_id)
+            d_final = app.get_work_detail(wid)
+            p4_final = d_final["pages"][3]
+            self.assertFalse(p4_final["stale"])
+            self.assertEqual(p4_final["adopted_candidate_id"], p4_new_cand_id)
+            self.assertEqual(len(p4_final["candidates"]), 2)
+            self.assertIn(p4_old_cand_id, [c["id"] for c in p4_final["candidates"]])
         finally:
             app.close()
 

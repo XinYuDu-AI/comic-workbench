@@ -43,6 +43,7 @@ from comic_workbench.db import (
 from comic_workbench.export import ExportService
 from comic_workbench.library import MAX_REF_BYTES, LibraryService
 from comic_workbench.models import (
+    MAX_STORYBOARD_PAGES,
     effective_page_header,
     page_manuscript_sha256,
     sha256_bytes,
@@ -661,6 +662,55 @@ class TestChatAndExportServices(BaseServiceTest):
         self.assertNotIn("subtitle", ctx_obj)
         self.assertEqual(ctx_obj["global_subtitle_reference"], "为什么不是两次")
         self.assertEqual(ctx_obj["pages_overview"][1]["subtitle"], "二次确认")
+
+    def test_storyboard_schema_limit_and_narrative_prompt_guidance(self) -> None:
+        pages_schema = prompts.STORYBOARD_SCHEMA["properties"]["pages"]
+        self.assertEqual(MAX_STORYBOARD_PAGES, 16)
+        self.assertEqual(pages_schema["minItems"], 1)
+        self.assertEqual(pages_schema["maxItems"], 16)
+        # Keep panel cap (1..12) and publication cap untouched
+        self.assertEqual(prompts._PAGE_SCHEMA["properties"]["panels"]["minItems"], 1)
+        self.assertEqual(prompts._PAGE_SCHEMA["properties"]["panels"]["maxItems"], 12)
+        self.assertEqual(prompts.PUBLICATION_SCHEMA["properties"]["titles"]["maxItems"], 10)
+
+        sb_prompt = prompts.storyboard_prompt("参考材料：锂电池恒流与恒压充电阶段", [], "按叙事需要自然分页")
+        self.assertIn("1 到 16 页，每页 1 到 12 格", sb_prompt)
+        self.assertNotIn("1 到 6 页", sb_prompt)
+        for phrase in (
+            "核心问题",
+            "常见误解",
+            "递进式",
+            "对照式",
+            "悬念揭晓式",
+            "因果推演式",
+            "日常冲突式",
+            "实验验证式",
+            "反直觉式",
+            "人物成长式",
+            "可选参考",
+            "严禁套用固定模板",
+            "冲突、反转、互动页或金句",
+            "篇幅服从叙事需要",
+            "不硬凑也不硬砍",
+            "为什么需要这一页 / 读者看完产生什么认知变化",
+            "逻辑衔接",
+            "视觉反差",
+            "通过人物行动",
+            "带插画的知识卡片",
+        ):
+            self.assertIn(phrase, sb_prompt)
+
+        rw_prompt = prompts.page_rewrite_prompt(_sample_spec(), "p2", "加强与第 1 页的因果递进")
+        for phrase in (
+            "pages_overview",
+            "逻辑衔接",
+            "为什么需要这一页 / 读者看完产生什么认知变化",
+            "人物行动",
+            "视觉反差",
+            "带插画的知识卡片",
+            "严禁套用固定模板",
+        ):
+            self.assertIn(phrase, rw_prompt)
 
     def test_no_action_and_legacy_empty_meta_assistant_isolation(self) -> None:
         work = self.library.create_work("防无动作助手泄漏作品")

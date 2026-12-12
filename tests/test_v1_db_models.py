@@ -30,6 +30,7 @@ from comic_workbench.models import (
     DEFAULT_SYSTEM_PROMPT,
     LEGACY_SUBTITLE_DISPLAY,
     LEGACY_TITLE_DISPLAY,
+    MAX_STORYBOARD_PAGES,
     REASONING_EFFORTS,
     SUBTITLE_DISPLAY_MODES,
     TITLE_DISPLAY_MODES,
@@ -105,6 +106,7 @@ def _sample_spec() -> dict:
 
 class TestModels(unittest.TestCase):
     def test_defaults_and_hashing_helpers(self) -> None:
+        self.assertEqual(MAX_STORYBOARD_PAGES, 16)
         self.assertIn("原生整页", DEFAULT_SYSTEM_PROMPT)
         self.assertEqual(DEFAULT_SETTINGS["system_prompt"], DEFAULT_SYSTEM_PROMPT)
         self.assertFalse(DEFAULT_SETTINGS["enable_visual_review"])
@@ -174,10 +176,27 @@ class TestModels(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate_storyboard(bad)
 
-        # > 6 pages
+        # 0 pages and > MAX_STORYBOARD_PAGES (17) rejected; 1, 8, and 16 pages accepted
         bad = _sample_spec()
-        bad["pages"] = [{"panels": [{"scene": f"s{i}"}]} for i in range(7)]
-        with self.assertRaises(ValueError):
+        bad["pages"] = []
+        with self.assertRaisesRegex(ValueError, "1 到 16 页"):
+            validate_storyboard(bad)
+
+        for ok_count in (1, 8, MAX_STORYBOARD_PAGES):
+            ok_spec = _sample_spec()
+            ok_spec["pages"] = [
+                {"page_key": f"p{i}", "role": "main", "panels": [{"scene": f"第 {i} 页场景"}]}
+                for i in range(1, ok_count + 1)
+            ]
+            norm_ok = validate_storyboard(ok_spec)
+            self.assertEqual(len(norm_ok["pages"]), ok_count)
+            marks = page_display_marks(norm_ok)
+            self.assertEqual(marks["p1"], f"1/{ok_count}")
+            self.assertEqual(marks[f"p{ok_count}"], f"{ok_count}/{ok_count}")
+
+        bad = _sample_spec()
+        bad["pages"] = [{"panels": [{"scene": f"s{i}"}]} for i in range(MAX_STORYBOARD_PAGES + 1)]
+        with self.assertRaisesRegex(ValueError, "1 到 16 页"):
             validate_storyboard(bad)
 
         # > 12 panels
@@ -262,6 +281,38 @@ class TestModels(unittest.TestCase):
             "panels": [{"scene": "第三页正文"}],
         })
         self.assertNotEqual(page_manuscript_sha256(with_main3, "p1"), p1_hash_before)
+
+        # 8-page single-line edit isolation: editing only p4 dialogue changes ONLY p4 hash
+        eight_spec = {
+            **_sample_spec(),
+            "title_display": "first_page",
+            "subtitle_display": "page_override",
+            "pages": [
+                {
+                    "page_key": f"p{i}",
+                    "role": "main",
+                    "subtitle": f"第 {i} 步机制",
+                    "purpose": f"说明第 {i} 步因果",
+                    "panels": [{
+                        "scene": f"角色演示第 {i} 步操作",
+                        "dialogue": [{"speaker": "阿哲", "text": f"这是第 {i} 页原台词。"}],
+                    }],
+                }
+                for i in range(1, 9)
+            ],
+        }
+        before_hashes = {f"p{i}": page_manuscript_sha256(eight_spec, f"p{i}") for i in range(1, 9)}
+        before_sb_sha = storyboard_sha256(eight_spec)
+        edited_eight = json.loads(json.dumps(eight_spec, ensure_ascii=False))
+        edited_eight["pages"][3]["panels"][0]["dialogue"][0]["text"] = "这是第 4 页修改后的台词。"
+        self.assertNotEqual(storyboard_sha256(edited_eight), before_sb_sha)
+        for i in range(1, 9):
+            pk = f"p{i}"
+            after_sha = page_manuscript_sha256(edited_eight, pk)
+            if pk == "p4":
+                self.assertNotEqual(after_sha, before_hashes[pk])
+            else:
+                self.assertEqual(after_sha, before_hashes[pk])
 
     def test_effective_subtitle_and_text_requirement_extraction(self) -> None:
         spec = _sample_spec()

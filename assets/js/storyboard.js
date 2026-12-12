@@ -1,5 +1,6 @@
 import { api, clear, el, reqId } from './api.js';
 
+const MAX_STORYBOARD_PAGES = 16;
 const TITLE_DISPLAY_OPTS = [
   ['first_page', '仅第 1 页印主标题（推荐）'],
   ['every_page', '每页都印主标题'],
@@ -287,6 +288,7 @@ export function createStoryboard(cb) {
     };
 
     const pk = page.page_key, st = pageDrawState(pk), pkBusy = isPageBusy(pk), isAppendix = page.role === 'appendix';
+    const showLocalEditHint = Boolean(pageInfoByKey.get(pk)?.hasAdopted || st.key === 'changed');
     const isRewriting = Boolean(rewriteState && rewriteState.workId === workId && rewriteState.pageKey === pk);
     const drawChk = el('input', {
       type: 'checkbox', checked: selectedDrawPages.has(pk),
@@ -350,6 +352,10 @@ export function createStoryboard(cb) {
           }) : null,
         ),
       ),
+      showLocalEditHint ? el('p', {
+        className: 'hint', dataset: { localEditHint: pk },
+        text: '提示：仅修改本页文案只会让本页过期，不会重画其他页或丢失历史采用版本；但原生整页重绘可能会微调本页画面细节。',
+      }) : null,
       isAppendix ? el('div', { className: 'sb-meta-grid' },
         el('div', null, el('label', { text: '页码标签（附页可选）' }), bindField(el('input', { className: 'field', type: 'text', placeholder: '附页' }), () => page.page_label, (v) => { page.page_label = v; }, true)),
         subField,
@@ -482,7 +488,7 @@ export function createStoryboard(cb) {
 
     draftSpec.pages.forEach((page, idx) => root.append(renderPage(page, idx, marks)));
 
-    if (draftSpec.pages.length < 6) {
+    if (draftSpec.pages.length < MAX_STORYBOARD_PAGES) {
       root.append(el('button', {
         type: 'button', className: 'field', text: '+ 添加页面',
         onClick: () => {
@@ -496,6 +502,8 @@ export function createStoryboard(cb) {
           markDirty(); drawUI();
         },
       }));
+    } else {
+      root.append(el('p', { className: 'hint', dataset: { pageLimitHint: '1' }, text: `单篇分镜最多 ${MAX_STORYBOARD_PAGES} 页。` }));
     }
     root.scrollTop = resetScroll ? 0 : savedTop;
   }
@@ -528,6 +536,7 @@ export function createStoryboard(cb) {
     stalePages = new Set(sb?.stale_pages || []);
     pageInfoByKey = new Map((detail?.pages || []).map((p) => [p.page_key, {
       hasCurrent: Boolean(p.has_current_candidate),
+      hasAdopted: Boolean(p.adopted_candidate_id),
       stale: Boolean(p.stale),
       hasCandidates: Boolean(p.candidates?.length),
     }]));

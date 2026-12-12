@@ -6980,3 +6980,147 @@ test('chat.js supports chat images via picker, paste, drag-drop, validation guar
     URL.revokeObjectURL = prevRevokeObjUrl;
   }
 });
+
+test('storyboard.js allows adding pages beyond 6 up to 16 and shows plain-Chinese local-edit hint on adopted or changed pages', async () => {
+  class SbEl {
+    constructor(nodeType, tagOrText) {
+      this.nodeType = nodeType;
+      this.tag = nodeType === 1 ? tagOrText.toLowerCase() : null;
+      this.data = nodeType === 3 ? String(tagOrText) : null;
+      this.className = '';
+      this.dataset = {};
+      this.attrs = {};
+      this.childNodes = [];
+      this.listeners = {};
+      this.value = '';
+      this.checked = false;
+      this.disabled = false;
+      this.hidden = false;
+      this.open = false;
+      this.scrollTop = 0;
+    }
+    get firstChild() { return this.childNodes[0] || null; }
+    append(...nodes) { for (const n of nodes) this.childNodes.push(typeof n === 'string' ? new SbEl(3, n) : n); }
+    appendChild(child) { this.childNodes.push(child); return child; }
+    removeChild(child) {
+      const i = this.childNodes.indexOf(child);
+      if (i !== -1) this.childNodes.splice(i, 1);
+      return child;
+    }
+    querySelector(sel) {
+      const m = sel.match(/^\[data-([a-z-]+)\]$/);
+      if (!m) return null;
+      const key = m[1].replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+      return findElements(this).find((n) => Object.prototype.hasOwnProperty.call(n.dataset, key)) || null;
+    }
+    setAttribute(k, v) { this.attrs[k] = String(v); }
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+    addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
+    async trigger(type, ev = {}) { for (const fn of this.listeners[type] || []) await fn({ target: this, ...ev }); }
+    get textContent() { return this.nodeType === 3 ? this.data : this.childNodes.map((c) => c.textContent).join(''); }
+    set textContent(v) { this.childNodes = v === '' ? [] : [new SbEl(3, String(v))]; }
+  }
+
+  const paneSb = new SbEl(1, 'div');
+  const prevDoc = globalThis.document;
+  const prevFetch = globalThis.fetch;
+  const savedSpecs = [];
+  let savedRev = 1;
+  globalThis.document = {
+    getElementById: (id) => (id === 'paneStoryboard' ? paneSb : null),
+    createElement: (tag) => new SbEl(1, tag),
+    createTextNode: (text) => new SbEl(3, text),
+  };
+  globalThis.fetch = async (url, opts = {}) => {
+    if (opts.method === 'PUT' && url.endsWith('/storyboard')) {
+      savedRev += 1;
+      const body = JSON.parse(opts.body);
+      savedSpecs.push(body.spec);
+      return jsonResp({ revision: savedRev, spec: body.spec, stale_pages: [] });
+    }
+    return jsonResp({ ok: true });
+  };
+
+  const makePage = (i) => ({
+    page_key: `p${i}`, role: 'main', subtitle: `第 ${i} 页副标题`, page_label: '', purpose: `推进第 ${i} 步认知`,
+    panels: [{ scene: `第 ${i} 页场景`, shot_focus: '', dialogue: [{ speaker: '甲', text: `第 ${i} 页台词` }], screen_text: '', interface_label: '', diagram: {} }],
+  });
+  const makeSpec = (count) => ({
+    title: '多页长篇知识漫画', subtitle: '逐步展开', footer: '', core_question: '核心问题', art_direction: '手绘叙事漫画',
+    title_display: 'first_page', subtitle_display: 'page_override', characters: [],
+    pages: Array.from({ length: count }, (_, idx) => makePage(idx + 1)),
+  });
+
+  const getAddPageBtn = () => findElements(paneSb, 'button').find((b) => b.textContent === '+ 添加页面');
+  const getSaveBtn = () => findElements(paneSb, 'button').find((b) => b.dataset.saveBtn === '1');
+  const getPageCards = () => findElements(paneSb, 'article').filter((a) => Boolean(a.dataset.pageKey));
+  const getCard = (pk) => getPageCards().find((a) => a.dataset.pageKey === pk);
+  const getLocalHint = (pk) => findElements(getCard(pk), 'p').find((p) => p.dataset.localEditHint === pk) || null;
+  const getLimitHint = () => findElements(paneSb, 'p').find((p) => p.dataset.pageLimitHint === '1') || null;
+
+  try {
+    const { createStoryboard } = await loadJsModule('storyboard.js');
+    const sb = createStoryboard({ onNotify: () => {}, onRefreshWork: async () => {}, onSwitchTab: () => {} });
+
+    // 1. Start at 6 pages -> "+ 添加页面" MUST still be available; add to 8 pages and save
+    sb.render({
+      work: { id: 'w-multi', title: '多页长篇知识漫画' },
+      storyboard: { revision: 1, stale_pages: [], spec: makeSpec(6) },
+      pages: [],
+    });
+    assert.equal(getPageCards().length, 6);
+    assert.ok(getAddPageBtn(), 'at 6 pages, "+ 添加页面" must remain visible');
+
+    await getAddPageBtn().trigger('click');
+    await getAddPageBtn().trigger('click');
+    assert.equal(getPageCards().length, 8);
+    assert.ok(getCard('p8').textContent.includes('8/8'));
+    assert.ok(getAddPageBtn(), 'at 8 pages, "+ 添加页面" must remain visible');
+
+    await getSaveBtn().trigger('click');
+    assert.equal(savedSpecs.length, 1);
+    assert.equal(savedSpecs[0].pages.length, 8);
+
+    // 2. Continue adding up to 16 pages -> "+ 添加页面" hides at 16 and limit hint appears; deleting 1 restores button
+    for (let i = 0; i < 8; i++) {
+      await getAddPageBtn().trigger('click');
+    }
+    assert.equal(getPageCards().length, 16);
+    assert.ok(getCard('p16').textContent.includes('16/16'));
+    assert.equal(getAddPageBtn(), undefined, 'at 16 pages, "+ 添加页面" must hide');
+    assert.ok(getLimitHint()?.textContent.includes('16 页'));
+
+    const delLast = findElements(getCard('p16'), 'button').find((b) => b.textContent === '删页');
+    await delLast.trigger('click');
+    assert.equal(getPageCards().length, 15);
+    assert.ok(getAddPageBtn(), 'deleting back to 15 pages must restore "+ 添加页面"');
+
+    // 3. Local-edit hint visibility across todo, un-adopted ready, adopted ready, stale adopted, and un-adopted changed
+    sb.render({
+      work: { id: 'w-hints', title: '局部修改提示测试' },
+      storyboard: { revision: 2, stale_pages: ['p4'], spec: makeSpec(5) },
+      pages: [
+        { page_key: 'p1', has_current_candidate: false, adopted_candidate_id: null, stale: false, candidates: [] },
+        { page_key: 'p2', has_current_candidate: true, adopted_candidate_id: null, stale: false, candidates: [{ id: 'c2' }] },
+        { page_key: 'p3', has_current_candidate: true, adopted_candidate_id: 'c3', stale: false, candidates: [{ id: 'c3' }] },
+        { page_key: 'p4', has_current_candidate: false, adopted_candidate_id: 'c4', stale: true, candidates: [{ id: 'c4' }] },
+        { page_key: 'p5', has_current_candidate: false, adopted_candidate_id: null, stale: false, candidates: [{ id: 'c5' }] },
+      ],
+    }, { force: true });
+
+    assert.equal(getLocalHint('p1'), null, 'todo page without candidates must not show local-edit hint');
+    assert.equal(getLocalHint('p2'), null, 'un-adopted up-to-date page must not show local-edit hint');
+
+    for (const pk of ['p3', 'p4', 'p5']) {
+      const hint = getLocalHint(pk);
+      assert.ok(hint, `${pk} must show local-edit hint`);
+      assert.equal(hint.getAttribute('style'), null, 'hint must not carry inline style');
+      assert.ok(hint.textContent.includes('仅修改本页文案只会让本页过期'));
+      assert.ok(hint.textContent.includes('不会重画其他页或丢失历史采用版本'));
+      assert.ok(hint.textContent.includes('原生整页重绘可能会微调本页画面细节'));
+    }
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.fetch = prevFetch;
+  }
+});

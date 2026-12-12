@@ -8,6 +8,7 @@ from typing import Any
 
 from .models import (
     DEFAULT_SYSTEM_PROMPT,
+    MAX_STORYBOARD_PAGES,
     SUBTITLE_DISPLAY_MODES,
     TITLE_DISPLAY_MODES,
     effective_page_header,
@@ -38,6 +39,15 @@ _COMIC_MEDIUM_RULE = (
     '除非画风说明中作者明确指定写实摄影风格，否则严禁画成真人实拍摄影照片或剧照拼贴气泡。'
 )
 _NO_SHELL_RULE = '所有原图与参考图均已直接随本轮消息附上；禁止运行任何终端命令、脚本或扫描工作目录（如 ls/rg/find/python），请直接调用内置绘图/图像编辑工具完成本页。'
+_STORYBOARD_NARRATIVE_RULES = (
+    '【叙事构思与分页原则（非模板化）】\n'
+    '- 分页前先理清三件事：这篇要回答什么核心问题、读者最容易卡在哪个常见误解、怎样推进最顺畅自然。\n'
+    '- 可按题材自由选择合适的叙事结构（例如递进式、对照式、悬念揭晓式、因果推演式、日常冲突式、实验验证式、反直觉式、人物成长式等），'
+    '以上仅作可选参考；严禁套用固定模板，严禁强求每篇都硬塞冲突、反转、互动页或金句。\n'
+    f'- 篇幅服从叙事需要（1 到 {MAX_STORYBOARD_PAGES} 页，不硬凑也不硬砍）：短议题几页讲透即可，多步推演或复杂机制可自然展开。\n'
+    '- 每页 purpose 必须写清“为什么需要这一页 / 读者看完产生什么认知变化”；跨页与多案例之间须有清晰的逻辑衔接，让前页疑问、对照或现象自然带出后页。\n'
+    '- 善用视觉反差、悬念、小幽默与前后呼应，通过人物行动、神态、环境与软件界面自然体现观点，避免把知识漫画退化为“带插画的知识卡片”。'
+)
 _STORYBOARD_PHYSICAL_RULES = (
     '【物理常识与镜头可画性规范】\n'
     '- 每格只画一个清晰瞬时定格，不在单格硬塞前后冲突的多步动作。\n'
@@ -92,7 +102,7 @@ STORYBOARD_SCHEMA: dict[str, Any] = _obj({
     'footer': _s(160),
     'core_question': _s(400), 'art_direction': _s(1000),
     'characters': _arr(_obj({'name': _s(60, True), 'appearance': _s(300)}), hi=20),
-    'pages': _arr(_PAGE_SCHEMA, lo=1, hi=6),
+    'pages': _arr(_PAGE_SCHEMA, lo=1, hi=MAX_STORYBOARD_PAGES),
 })
 PAGE_REWRITE_SCHEMA: dict[str, Any] = _obj({'page': _PAGE_SCHEMA, 'summary': _s(1000, True)})
 PUBLICATION_SCHEMA: dict[str, Any] = _obj({
@@ -566,12 +576,13 @@ def storyboard_prompt(
         '- 严禁把整篇主标题、整篇副标题或本页副标题塞进分格的 diagram 中充当页眉。'
     )
     return _join([
-        ('请整理一份可直接用于原生整页绘制的知识漫画分镜，只返回符合给定 Schema 的严格 JSON（1 到 6 页，每页 1 到 12 格）。'
+        (f'请整理一份可直接用于原生整页绘制的知识漫画分镜，只返回符合给定 Schema 的严格 JSON（1 到 {MAX_STORYBOARD_PAGES} 页，每页 1 到 12 格）。'
          '用具体场景、人物动作、环境和软件界面解释核心机制，不画空洞头像配文字卡片。所有可见文案均为最终入画权威文案，不得占位。'
          '正文页 role 填 "main"（程序按 1/N 编号）；总结或互动附页 role 填 "appendix"（page_label 默认填 "附页"）。'
          'art_direction 开头必须明确写出具体的 2D 漫画插画画风与媒介（如清新日系/国风叙事漫画、手绘墨线淡彩、轻线条知识插画等），'
          '除非作者明确要求写实摄影风格，否则严禁只写“自然日光 / 温暖木色 / 真实演示”这类易被误解为真人实拍摄影的泛词。'
          'characters[].appearance 必须写清角色的年龄段、漫画语境下的成年人物比例（避免写真人写真头身数据诱发照片风，同时避免把成年人画成小孩）与核心外观辨识特征（如发型、眼镜、服饰），避免跨格或跨页人物忽大忽小或身份漂移。'),
+        _STORYBOARD_NARRATIVE_RULES,
         header_guidance,
         _STORYBOARD_PHYSICAL_RULES,
         '本篇需要包含一页总结与互动附页（role="appendix"，page_label="附页"），与正文分开编号。' if default_appendix else '',
@@ -608,6 +619,7 @@ def page_rewrite_prompt(storyboard: dict[str, Any], page_key: str, instruction: 
         'global_subtitle_reference 仅作整篇参考，仅当出现在 effective_header.subtitles 时才入画）。\n'
         '- 严禁把整篇主标题、整篇副标题、本页副标题或页码写入任何分格的 diagram、screen_text 或 interface_label。\n'
         '- 除非【本轮改写要求】明确要求修改某句台词/文案或副标题，否则严格保留原分镜的 subtitle 与各格既定文案，不得擅自增删或从整篇副标题/其他页面搬运文案。\n'
+        '- 叙事衔接与非模板化表达：对照 pages_overview 保持与前后页及多案例之间的逻辑衔接，并在 purpose 中清楚说明“为什么需要这一页 / 读者看完产生什么认知变化”；通过人物行动、视觉反差、悬念或幽默与界面细节自然体现观点，避免退化为带插画的知识卡片，严禁套用固定模板或强求硬塞冲突、反转、互动页或金句。\n'
         '- 做减法、人体自然度优先：单格 scene 保持清晰简洁（交代谁、在哪、做什么自然动作与镜头方向即可），遇到别扭机位直接换成顺手机位或删去多余并发动作，严禁通过堆砌毫米级手臂绕行路线或装饰道具压角细则来硬补旧机位。'
     )
     return _join([
