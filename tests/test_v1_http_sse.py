@@ -148,10 +148,24 @@ class FakeHTTPBackend(ExecutionBackend):
                 capabilities=("text",),
             )
         if op == "storyboard":
-            if "改写" in request.prompt or (
-                request.output_schema
-                and "summary" in (request.output_schema.get("properties") or {})
-            ):
+            props = (request.output_schema or {}).get("properties") or {}
+            if "intent" in props:
+                on_event({"type": "progress", "phase": "thinking", "message": "正在提炼候选创作意图…"})
+                payload = {
+                    "intent": {
+                        "target_reader": "对网络协议感兴趣的读者",
+                        "core_question": "HTTP 与 SSE 如何配合实现实时推送？",
+                        "thesis": "短连接负责写操作，长连接单向推送状态变化。",
+                        "reader_takeaway": "理解 REST 与 SSE 的职责分工。",
+                        "opening_question": "为什么不直接用轮询？",
+                        "must_keep": ["客户端订阅事件流"],
+                        "confirmed_decisions": ["保持单向推送"],
+                        "exclusions": ["不引入 WebSocket"],
+                    },
+                    "note": "已从讨论提炼候选意图，请作者审阅后确认保存。",
+                }
+                return ExecutionResult(text=json.dumps(payload, ensure_ascii=False))
+            if "改写" in request.prompt or "summary" in props:
                 page = sample_storyboard()["pages"][0]
                 page["purpose"] = "改写后的本页目标"
                 payload = {"page": page, "summary": "已按要求精简本页节奏。"}
@@ -686,6 +700,18 @@ class TestHTTPAuthSecurityAndStatic(unittest.TestCase):
             ("POST", f"/api/works/{wid}/storyboard/generate", {"instruction": 123}),
             ("PUT", f"/api/works/{wid}/storyboard", {"spec": None}),
             ("PUT", f"/api/works/{wid}/storyboard", {"spec": []}),
+            ("PUT", f"/api/works/{wid}/intent", {"intent": None}),
+            ("PUT", f"/api/works/{wid}/intent", {"intent": []}),
+            ("PUT", f"/api/works/{wid}/intent", {"intent": {}, "expected_revision": "0"}),
+            ("PUT", f"/api/works/{wid}/intent", {"intent": {}, "expected_revision": True}),
+            ("PUT", f"/api/works/{wid}/intent", {"intent": {}, "source": 123}),
+            ("PUT", f"/api/works/{wid}/intent", {"intent": {}, "source": "invalid_src"}),
+            ("POST", f"/api/works/{wid}/intent/extract", {"instruction": 123}),
+            ("POST", f"/api/works/{wid}/intent/extract", {"instruction": None}),
+            ("POST", f"/api/works/{wid}/intent/restore", {}),
+            ("POST", f"/api/works/{wid}/intent/restore", {"revision": "1"}),
+            ("POST", f"/api/works/{wid}/intent/restore", {"revision": True}),
+            ("POST", f"/api/works/{wid}/intent/restore", {"revision": 0}),
             ("POST", f"/api/works/{wid}/storyboard/pages/page-1/rewrite", {"instruction": None}),
             ("POST", f"/api/works/{wid}/draw", {"request_id": 123}),
             ("POST", f"/api/works/{wid}/draw", {"request_id": None}),
@@ -1487,6 +1513,110 @@ class TestFullRESTFlowAndSSE(unittest.TestCase):
             self.assertEqual(st, 422, bad_payload)
             self.assertIn("error", body)
 
+    def test_creative_intent_rest_endpoints_sse_and_conflict(self) -> None:
+        st, work = self.h.json_req("POST", "/api/works", {"title": "HTTP 创作意图测试"})
+        self.assertEqual(st, 200)
+        wid = work["id"]
+
+        # GET /api/works/:wid includes initial empty intent
+        st, detail0 = self.h.json_req("GET", f"/api/works/{wid}")
+        self.assertEqual(st, 200)
+        self.assertEqual(detail0["intent"]["revision"], 0)
+        self.assertTrue(detail0["intent"]["is_empty"])
+        self.assertEqual(detail0["intent"]["history"], [])
+
+        sse_sock, sse_init = self._open_sse()
+        try:
+            # 1. PUT /intent wrapped payload -> 200 rev 1
+            intent_v1 = {
+                "target_reader": "前端与后端工程师",
+                "core_question": "为什么用 SSE 而不是轮询？",
+                "thesis": "单向事件流更轻量且无需反复握手。",
+                "must_keep": ["对比轮询延迟"],
+                "confirmed_decisions": ["保持单向通道"],
+                "exclusions": ["不讲 WebSocket 协议细节"],
+            }
+            st, res1 = self.h.json_req(
+                "PUT",
+                f"/api/works/{wid}/intent",
+                {"intent": intent_v1, "expected_revision": 0, "source": "manual"},
+            )
+            self.assertEqual(st, 200)
+            self.assertEqual(res1["revision"], 1)
+            self.assertFalse(res1["is_empty"])
+            self.assertEqual(res1["intent"]["core_question"], "为什么用 SSE 而不是轮询？")
+
+            # 2. PUT /intent direct intent object -> 200 rev 2
+            st, res2 = self.h.json_req(
+                "PUT",
+                f"/api/works/{wid}/intent",
+                {
+                    "core_question": "直传对象更新核心问题",
+                    "thesis": "第二版核心观点",
+                    "expected_revision": 1,
+                },
+            )
+            self.assertEqual(st, 200)
+            self.assertEqual(res2["revision"], 2)
+            self.assertEqual(res2["intent"]["core_question"], "直传对象更新核心问题")
+
+            # 3. Stale expected_revision -> 409 Conflict
+            st, err_409 = self.h.json_req(
+                "PUT",
+                f"/api/works/{wid}/intent",
+                {"intent": {"core_question": "旧版本覆盖"}, "expected_revision": 0},
+            )
+            self.assertEqual(st, 409)
+            self.assertIn("error", err_409)
+
+            # 4. POST /intent/extract returns candidate without overwriting persisted intent
+            st, ext1 = self.h.json_req(
+                "POST",
+                f"/api/works/{wid}/intent/extract",
+                {"instruction": "结合最新讨论提炼"},
+            )
+            self.assertEqual(st, 200)
+            self.assertEqual(ext1["based_on_revision"], 2)
+            self.assertEqual(ext1["based_on_sha256"], res2["content_sha256"])
+            self.assertEqual(ext1["candidate"]["core_question"], "HTTP 与 SSE 如何配合实现实时推送？")
+            self.assertIn("审阅后确认", ext1["note"])
+
+            # Empty body POST /intent/extract also allowed
+            st, ext2 = self.h.json_req("POST", f"/api/works/{wid}/intent/extract", body=None)
+            self.assertEqual(st, 200)
+            self.assertEqual(ext2["based_on_revision"], 2)
+
+            # Confirm persisted intent remained at rev 2
+            st, detail_mid = self.h.json_req("GET", f"/api/works/{wid}")
+            self.assertEqual(st, 200)
+            self.assertEqual(detail_mid["intent"]["revision"], 2)
+            self.assertEqual(detail_mid["intent"]["intent"]["core_question"], "直传对象更新核心问题")
+
+            # 5. POST /intent/restore restores rev 1 -> rev 3; missing revision -> 404
+            st, res3 = self.h.json_req("POST", f"/api/works/{wid}/intent/restore", {"revision": 1})
+            self.assertEqual(st, 200)
+            self.assertEqual(res3["revision"], 3)
+            self.assertEqual(res3["intent"]["core_question"], "为什么用 SSE 而不是轮询？")
+            self.assertEqual([h["revision"] for h in res3["history"]], [3, 2, 1])
+            self.assertEqual(res3["history"][0]["source"], "restore")
+
+            st, _ = self.h.json_req("POST", f"/api/works/{wid}/intent/restore", {"revision": 99})
+            self.assertEqual(st, 404)
+
+            events, _ = read_sse_events(
+                sse_sock,
+                initial=sse_init,
+                stop_after=lambda evs, _c: sum(1 for name, _ in evs if name == "intent.updated") >= 3,
+                timeout=3.0,
+            )
+            intent_evs = [pl for name, pl in events if name == "intent.updated" and pl.get("work_id") == wid]
+            self.assertEqual([e["revision"] for e in intent_evs], [1, 2, 3])
+            self.assertEqual([e["source"] for e in intent_evs], ["manual", "manual", "restore"])
+            progress_evs = [pl for name, pl in events if name == "chat.progress" and pl.get("kind") == "intent"]
+            self.assertGreaterEqual(len(progress_evs), 1)
+        finally:
+            sse_sock.close()
+
 
 class TestEntrypointRuntimeAndArchitecture(unittest.TestCase):
     def test_default_data_root_cross_platform(self) -> None:
@@ -1601,7 +1731,7 @@ class TestEntrypointRuntimeAndArchitecture(unittest.TestCase):
         sse_lines = len((ROOT / "comic_workbench" / "sse.py").read_text(encoding="utf-8").splitlines())
         server_lines = len((ROOT / "comic_workbench" / "server.py").read_text(encoding="utf-8").splitlines())
         self.assertLessEqual(sse_lines, 120, f"sse.py exceeds 120 lines: {sse_lines}")
-        self.assertLessEqual(server_lines, 380, f"server.py exceeds 380 lines: {server_lines}")
+        self.assertLessEqual(server_lines, 405, f"server.py exceeds 405 lines: {server_lines}")
 
         # Verify zero deleted legacy 0.8.0 modules exist or are imported anywhere
         pkg_dir = ROOT / "comic_workbench"

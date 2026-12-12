@@ -18,21 +18,32 @@ from .backend import (
     policy_for,
     validate_json_output,
 )
-from .db import Database, NotFoundError, atomic_write_bytes, new_id, now_iso
+from .db import (
+    ConflictError,
+    Database,
+    NotFoundError,
+    atomic_write_bytes,
+    new_id,
+    now_iso,
+)
 from .models import (
     DEFAULT_PROJECT_SETTINGS,
     SUBTITLE_DISPLAY_MODES,
     TITLE_DISPLAY_MODES,
+    creative_intent_sha256,
+    is_empty_creative_intent,
     page_display_marks,
     page_manuscript_sha256,
+    publication_digest,
     sha256_bytes,
-    sha256_text,
     stable_json,
     storyboard_sha256,
+    validate_creative_intent,
     validate_storyboard,
 )
 
 _UNTITLED = frozenset({"", "未命名主题", "新主题"})
+_INTENT_SOURCES = frozenset({"manual", "extract", "extract_confirmed", "restore"})
 _PUB_LIMITS = {"titles": 120, "bodies": 4000, "hashtags": 500}
 _SEL_MAP = {"title_id": "titles", "body_id": "bodies", "hashtag_id": "hashtags"}
 _PUB_CTX_FIELDS = frozenset({"mode", "part", "option_id", "label", "angle", "text"})
@@ -334,10 +345,23 @@ class ChatService:
             self.db.query_one("SELECT * FROM storyboards WHERE work_id = ? AND revision = ?", (work_id, int(work["active_storyboard_rev"])))
             if int(work["active_storyboard_rev"]) > 0 else None
         )
+        intent_rev = int(work.get("active_intent_rev") or 0)
+        intent_row = (
+            self.db.query_one("SELECT * FROM work_intents WHERE work_id = ? AND revision = ?", (work_id, intent_rev))
+            if intent_rev > 0 else None
+        )
+        creative_intent: dict[str, Any] | None = None
+        intent_sha = ""
+        if intent_row is not None:
+            parsed_intent = validate_creative_intent(json.loads(intent_row["intent_json"]))
+            if not is_empty_creative_intent(parsed_intent):
+                creative_intent = parsed_intent
+                intent_sha = intent_row["content_sha256"] or creative_intent_sha256(parsed_intent)
         return {
             "work": work, "project_settings": ps, "project_description": project_description, "messages": messages,
             "storyboard": json.loads(sb_row["spec_json"]) if sb_row else None,
-            "storyboard_row": sb_row, "settings": self.db.get_settings(),
+            "storyboard_row": sb_row, "creative_intent": creative_intent, "intent_sha256": intent_sha,
+            "settings": self.db.get_settings(),
         }
 
     def _instructions(self, ctx: dict[str, Any]) -> str:
@@ -495,6 +519,7 @@ class ChatService:
             storyboard=ctx["storyboard"], need_title=need_title,
             attached_page=attached_page, publication_context=pub_ctx,
             chat_images=chat_img_metas or None,
+            creative_intent=ctx["creative_intent"],
         )
         tid = task_id or new_id()
         on_progress = self._progress_emitter(
@@ -580,6 +605,140 @@ class ChatService:
         filename = base_name if base_name.lower().endswith(f".{ext}") else f"{base_name}.{ext}"
         return data, mime, filename
 
+    def get_intent(self, work_id: str) -> dict[str, Any]:
+        work = self._require_work(work_id)
+        active_rev = int(work.get("active_intent_rev") or 0)
+        row = (
+            self.db.query_one("SELECT * FROM work_intents WHERE work_id = ? AND revision = ?", (work_id, active_rev))
+            if active_rev > 0 else None
+        )
+        if row is not None:
+            intent = validate_creative_intent(json.loads(row["intent_json"]))
+            is_empty = is_empty_creative_intent(intent)
+            content_sha = "" if is_empty else (row["content_sha256"] or creative_intent_sha256(intent))
+            revision = int(row["revision"])
+            updated_at = row["created_at"]
+        else:
+            intent = validate_creative_intent({})
+            is_empty = True
+            content_sha = ""
+            revision = 0
+            updated_at = ""
+        hist_rows = self.db.query_all(
+            "SELECT revision, source, intent_json, content_sha256, created_at "
+            "FROM work_intents WHERE work_id = ? ORDER BY revision DESC LIMIT 20",
+            (work_id,),
+        )
+        history: list[dict[str, Any]] = []
+        for hr in hist_rows:
+            parsed = _jload_dict(hr.get("intent_json")) or {}
+            history.append({
+                "revision": int(hr["revision"]),
+                "source": hr["source"],
+                "content_sha256": hr["content_sha256"],
+                "core_question": str(parsed.get("core_question") or ""),
+                "thesis": str(parsed.get("thesis") or ""),
+                "created_at": hr["created_at"],
+            })
+        return {
+            "revision": revision,
+            "intent": intent,
+            "content_sha256": content_sha,
+            "is_empty": is_empty,
+            "updated_at": updated_at,
+            "history": history,
+        }
+
+    def save_intent(
+        self, work_id: str, intent: dict[str, Any], *,
+        expected_revision: int | None = None, source: str = "manual",
+    ) -> dict[str, Any]:
+        if expected_revision is not None and (
+            isinstance(expected_revision, bool) or not isinstance(expected_revision, int) or expected_revision < 0
+        ):
+            _bad("创作意图版本号必须是非负整数。")
+        if not isinstance(source, str) or (clean_src := source.strip()) not in _INTENT_SOURCES:
+            _bad("不支持的创作意图来源类型。")
+        norm = validate_creative_intent(intent)
+        digest, ts = creative_intent_sha256(norm), now_iso()
+        with self.db.transaction():
+            work = self._require_work(work_id)
+            cur_rev = int(work.get("active_intent_rev") or 0)
+            if expected_revision is not None and expected_revision != cur_rev:
+                raise ConflictError("创作意图已被其他操作修改，请刷新后再保存。")
+            new_rev = cur_rev + 1
+            self.db.execute(
+                "INSERT INTO work_intents(work_id, revision, source, intent_json, content_sha256, created_at) "
+                "VALUES(?, ?, ?, ?, ?, ?)",
+                (work_id, new_rev, clean_src, stable_json(norm), digest, ts),
+            )
+            self.db.execute(
+                "UPDATE works SET active_intent_rev = ?, updated_at = ? WHERE id = ?",
+                (new_rev, ts, work_id),
+            )
+        view = self.get_intent(work_id)
+        self._emit(
+            "intent.updated",
+            {"work_id": work_id, "revision": view["revision"], "is_empty": view["is_empty"], "source": clean_src},
+        )
+        return view
+
+    def restore_intent(self, work_id: str, revision: int) -> dict[str, Any]:
+        if isinstance(revision, bool) or not isinstance(revision, int) or revision <= 0:
+            _bad("要恢复的版本号必须是正整数。")
+        ts = now_iso()
+        with self.db.transaction():
+            work = self._require_work(work_id)
+            target = self.db.query_one(
+                "SELECT intent_json FROM work_intents WHERE work_id = ? AND revision = ?",
+                (work_id, revision),
+            )
+            if target is None:
+                raise NotFoundError(f"找不到创作意图版本 v{revision}。")
+            norm = validate_creative_intent(json.loads(target["intent_json"]))
+            digest = creative_intent_sha256(norm)
+            new_rev = int(work.get("active_intent_rev") or 0) + 1
+            self.db.execute(
+                "INSERT INTO work_intents(work_id, revision, source, intent_json, content_sha256, created_at) "
+                "VALUES(?, ?, 'restore', ?, ?, ?)",
+                (work_id, new_rev, stable_json(norm), digest, ts),
+            )
+            self.db.execute(
+                "UPDATE works SET active_intent_rev = ?, updated_at = ? WHERE id = ?",
+                (new_rev, ts, work_id),
+            )
+        view = self.get_intent(work_id)
+        self._emit(
+            "intent.updated",
+            {"work_id": work_id, "revision": view["revision"], "is_empty": view["is_empty"], "source": "restore"},
+        )
+        return view
+
+    def extract_intent(
+        self, work_id: str, instruction: str = "", task_id: str | None = None,
+    ) -> dict[str, Any]:
+        if not isinstance(instruction, str) or len(instruction) > 4000:
+            _bad("提炼补充说明必须是文字且不能超过 4000 字。")
+        ctx = self._load_context(work_id)
+        active_rev = int(ctx["work"].get("active_intent_rev") or 0)
+        prompt = prompts.intent_extract_prompt(
+            ctx["work"]["materials"], ctx["messages"],
+            current_intent=ctx["creative_intent"],
+            storyboard=ctx["storyboard"],
+            instruction=instruction.strip(),
+        )
+        tid = task_id or new_id()
+        on_progress = self._progress_emitter(work_id, tid, "intent")
+        parsed = self._run_json(
+            work_id, ctx, "storyboard", prompt, prompts.INTENT_EXTRACT_SCHEMA, tid, on_event=on_progress,
+        )
+        return {
+            "candidate": validate_creative_intent(parsed["intent"]),
+            "note": str(parsed.get("note") or "").strip(),
+            "based_on_revision": active_rev,
+            "based_on_sha256": ctx["intent_sha256"],
+        }
+
     def get_storyboard(self, work_id: str) -> dict[str, Any] | None:
         work = self._require_work(work_id)
         if (rev := int(work["active_storyboard_rev"])) <= 0:
@@ -631,6 +790,7 @@ class ChatService:
             default_appendix=bool((ctx["project_settings"] or {}).get("default_appendix", False)),
             default_title_display=default_td,
             default_subtitle_display=default_sd,
+            creative_intent=ctx["creative_intent"],
         )
         tid = task_id or new_id()
         on_progress = self._progress_emitter(work_id, tid, "storyboard")
@@ -664,7 +824,8 @@ class ChatService:
         tid = task_id or new_id()
         on_progress = self._progress_emitter(work_id, tid, "rewrite", page_key=page_key)
         parsed = self._run_json(
-            work_id, ctx, "storyboard", prompts.page_rewrite_prompt(ctx["storyboard"], page_key, clean),
+            work_id, ctx, "storyboard",
+            prompts.page_rewrite_prompt(ctx["storyboard"], page_key, clean, creative_intent=ctx["creative_intent"]),
             prompts.PAGE_REWRITE_SCHEMA, tid, on_event=on_progress,
         )
         new_page = {**parsed["page"], "page_key": page_key}
@@ -677,11 +838,17 @@ class ChatService:
         work = self._require_work(work_id)
         rev = int(work["active_storyboard_rev"])
         sb = self.db.query_one("SELECT content_sha256 FROM storyboards WHERE work_id = ? AND revision = ?", (work_id, rev)) if rev > 0 else None
+        intent_rev = int(work.get("active_intent_rev") or 0)
+        intent_row = self.db.query_one("SELECT content_sha256 FROM work_intents WHERE work_id = ? AND revision = ?", (work_id, intent_rev)) if intent_rev > 0 else None
         adopted = self.db.query_all(
             "SELECT p.page_key, c.image_sha256 FROM pages p JOIN candidates c ON c.id = p.adopted_candidate_id "
             "WHERE p.work_id = ? AND p.adopted_candidate_id IS NOT NULL ORDER BY p.sort_order ASC, p.page_key ASC", (work_id,),
         )
-        return sha256_text(stable_json({"storyboard_sha256": sb["content_sha256"] if sb else "", "adopted_pages": [[r["page_key"], r["image_sha256"]] for r in adopted]}))
+        return publication_digest(
+            sb["content_sha256"] if sb else "",
+            [[r["page_key"], r["image_sha256"]] for r in adopted],
+            intent_row["content_sha256"] if intent_row else "",
+        )
 
     def _upsert_pub(self, work_id: str, pub: dict[str, Any], ts: str) -> None:
         self.db.execute(
@@ -727,6 +894,7 @@ class ChatService:
             materials=ctx["work"]["materials"], history=ctx["messages"],
             project_description=ctx.get("project_description", ""), existing_publication=cur_pub,
             instruction=clean_inst, focus_option=focus_opt,
+            creative_intent=ctx["creative_intent"],
         )
         parsed = self._run_json(work_id, ctx, "publication", prompt, prompts.PUBLICATION_SCHEMA, tid, on_event=on_progress)
         on_progress({"type": "progress", "phase": "saving", "message": "正在保存发布文案候选…"})

@@ -174,6 +174,7 @@ class WorkbenchApp:
             "header_defaults": {"title_display": td, "subtitle_display": sd},
             "references": references,
             "messages": messages,
+            "intent": self.chat.get_intent(work_id),
             "storyboard": storyboard,
             "pages": pages,
             "publication": self.chat.get_publication(work_id),

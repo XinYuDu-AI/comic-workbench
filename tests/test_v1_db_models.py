@@ -28,21 +28,26 @@ from comic_workbench.models import (
     DEFAULT_PROJECT_SETTINGS,
     DEFAULT_SETTINGS,
     DEFAULT_SYSTEM_PROMPT,
+    EMPTY_CREATIVE_INTENT,
     LEGACY_SUBTITLE_DISPLAY,
     LEGACY_TITLE_DISPLAY,
     MAX_STORYBOARD_PAGES,
     REASONING_EFFORTS,
     SUBTITLE_DISPLAY_MODES,
     TITLE_DISPLAY_MODES,
+    creative_intent_sha256,
     effective_page_header,
     effective_subtitle,
     extract_page_text_requirements,
+    is_empty_creative_intent,
     page_display_marks,
     page_manuscript_sha256,
+    publication_digest,
     sha256_bytes,
     sha256_text,
     stable_json,
     storyboard_sha256,
+    validate_creative_intent,
     validate_storyboard,
 )
 
@@ -518,6 +523,95 @@ class TestModels(unittest.TestCase):
             page_manuscript_sha256({**base_matrix, "subtitle_display": "page_override"}, "p3"),
         )
 
+    def test_creative_intent_validation_hashing_and_publication_digest(self) -> None:
+        # Empty & whitespace-only intents are valid and treated as empty
+        self.assertEqual(validate_creative_intent({}), EMPTY_CREATIVE_INTENT)
+        self.assertTrue(is_empty_creative_intent(None))
+        self.assertTrue(is_empty_creative_intent({}))
+        self.assertTrue(is_empty_creative_intent(EMPTY_CREATIVE_INTENT))
+        self.assertTrue(is_empty_creative_intent({
+            "target_reader": "   ",
+            "must_keep": ["", "   "],
+            "exclusions": None,
+        }))
+        self.assertEqual(creative_intent_sha256(None), "")
+        self.assertEqual(creative_intent_sha256({}), "")
+        self.assertEqual(creative_intent_sha256({"core_question": "  ", "must_keep": [" "]}), "")
+
+        # Normalization trims strings, strips/filters empty list entries, and deduplicates preserving order
+        raw_intent = {
+            "target_reader": "  刚接触并发编程的开发者  ",
+            "core_question": "为什么缓存穿透会打垮数据库？",
+            "thesis": "穿透的本质是缺失数据绕过了缓存屏障。",
+            "reader_takeaway": "学会按流量特征选用空值缓存或布隆过滤器。",
+            "opening_question": "明明加了缓存，为什么数据库还是突然飙红？",
+            "must_keep": ["  监控飙红对照  ", "", "白板机制拆解", "监控飙红对照", "  "],
+            "confirmed_decisions": ["不画抽象概念卡", "保留终端真实命令"],
+            "exclusions": ["不讲分布式锁", "不讲分布式锁"],
+        }
+        norm = validate_creative_intent(raw_intent)
+        self.assertEqual(norm["target_reader"], "刚接触并发编程的开发者")
+        self.assertEqual(norm["must_keep"], ["监控飙红对照", "白板机制拆解"])
+        self.assertEqual(norm["exclusions"], ["不讲分布式锁"])
+        self.assertFalse(is_empty_creative_intent(norm))
+        # Detached copy & idempotent
+        raw_intent["must_keep"].append("不应泄漏")
+        self.assertEqual(norm["must_keep"], ["监控飙红对照", "白板机制拆解"])
+        self.assertEqual(validate_creative_intent(norm), norm)
+
+        # Deterministic canonical hash
+        h1 = creative_intent_sha256(norm)
+        h2 = creative_intent_sha256({**norm, "must_keep": [" 监控飙红对照 ", "", "白板机制拆解", "监控飙红对照"]})
+        self.assertEqual(len(h1), 64)
+        self.assertEqual(h1, h2)
+        h3 = creative_intent_sha256({**norm, "thesis": "更新后的核心观点。"})
+        self.assertNotEqual(h1, h3)
+
+        # Boundary acceptance: exact string caps & 12 items of 300 chars
+        max_valid = {
+            "target_reader": "a" * 300,
+            "core_question": "b" * 400,
+            "thesis": "c" * 500,
+            "reader_takeaway": "d" * 500,
+            "opening_question": "e" * 400,
+            "must_keep": [f"{i:02d}" + ("x" * 298) for i in range(12)],
+            "confirmed_decisions": [f"决定 {i}" for i in range(12)],
+            "exclusions": [f"排除 {i}" for i in range(12)],
+        }
+        self.assertEqual(len(validate_creative_intent(max_valid)["must_keep"]), 12)
+
+        # Reject invalid types & length/count overflows
+        for bad in (
+            "not-a-dict",
+            123,
+            {"target_reader": 123},
+            {"target_reader": "a" * 301},
+            {"core_question": "b" * 401},
+            {"thesis": "c" * 501},
+            {"reader_takeaway": "d" * 501},
+            {"opening_question": "e" * 401},
+            {"must_keep": "should-be-list"},
+            {"must_keep": [123]},
+            {"must_keep": ["x" * 301]},
+            {"must_keep": [f"条目 {i}" for i in range(13)]},
+            {"confirmed_decisions": [f"决定 {i}" for i in range(13)]},
+            {"exclusions": [f"排除 {i}" for i in range(13)]},
+        ):
+            with self.assertRaises(ValueError, msg=f"should reject {bad!r}"):
+                validate_creative_intent(bad)
+
+        # publication_digest matches legacy hash byte-for-byte when intent_sha256 is empty
+        sb_sha = "abc123"
+        adopted = [["p1", "img1"], ["p2", "img2"]]
+        legacy_hash = sha256_text(stable_json({"storyboard_sha256": sb_sha, "adopted_pages": adopted}))
+        self.assertEqual(publication_digest(sb_sha, adopted), legacy_hash)
+        self.assertEqual(publication_digest(sb_sha, adopted, ""), legacy_hash)
+        # Non-empty intent_sha256 changes publication_digest deterministically
+        with_intent_1 = publication_digest(sb_sha, adopted, h1)
+        with_intent_3 = publication_digest(sb_sha, adopted, h3)
+        self.assertNotEqual(with_intent_1, legacy_hash)
+        self.assertNotEqual(with_intent_1, with_intent_3)
+
 
 class TestDatabase(unittest.TestCase):
     def setUp(self) -> None:
@@ -562,10 +656,12 @@ class TestDatabase(unittest.TestCase):
             }
             expected = {
                 "schema_meta", "settings", "projects", "reference_images", "works",
-                "messages", "storyboards", "pages", "candidates", "jobs", "calls",
+                "messages", "storyboards", "work_intents", "pages", "candidates", "jobs", "calls",
                 "publications",
             }
             self.assertTrue(expected.issubset(tables))
+            work_cols = {r["name"] for r in db.query_all("PRAGMA table_info(works)")}
+            self.assertIn("active_intent_rev", work_cols)
             db.update_settings({"model": "gpt-5.4"}, expected_revision=1)
         finally:
             db.close()
@@ -685,6 +781,11 @@ class TestDatabase(unittest.TestCase):
                     "INSERT INTO publications(work_id,updated_at) VALUES(?,?)",
                     (wid, ts),
                 )
+                db.execute(
+                    "INSERT INTO work_intents(work_id,revision,source,intent_json,content_sha256,created_at) "
+                    "VALUES(?,?,?,?,?,?)",
+                    (wid, 1, "manual", '{"core_question":"测试"}', "abc", ts),
+                )
 
             msgs = db.query_all("SELECT content FROM messages WHERE work_id = ?", (wid,))
             self.assertEqual([m["content"] for m in msgs], ["保留消息"])
@@ -713,9 +814,9 @@ class TestDatabase(unittest.TestCase):
             w = db.query_one("SELECT project_id FROM works WHERE id = ?", (wid,))
             self.assertEqual(w, {"project_id": None})
 
-            # Deleting work cascades to messages, jobs, calls, publications
+            # Deleting work cascades to messages, jobs, calls, publications, work_intents
             db.execute("DELETE FROM works WHERE id = ?", (wid,))
-            for tbl in ("messages", "jobs", "calls", "publications"):
+            for tbl in ("messages", "jobs", "calls", "publications", "work_intents"):
                 self.assertEqual(db.query_all(f"SELECT * FROM {tbl}"), [])
         finally:
             db.close()
@@ -950,6 +1051,176 @@ class TestDatabase(unittest.TestCase):
                 )
             newest = db.query_one("SELECT content, meta_json FROM messages WHERE work_id = 'w-old' ORDER BY id DESC LIMIT 1")
             self.assertEqual(newest, {"content": "带元数据新消息", "meta_json": '{"attachment":{"page_key":"p1"}}'})
+        finally:
+            db.close()
+
+    def test_legacy_v101_db_without_intent_schema_migrates_losslessly(self) -> None:
+        from comic_workbench.backend import ExecutionResult
+        from comic_workbench.chat import ChatService
+        from comic_workbench.export import ExportService
+
+        old_dir = self.root / "old_v101_no_intent"
+        old_dir.mkdir()
+        spec = validate_storyboard(_sample_spec())
+        sb_sha = storyboard_sha256(spec)
+        p1_sha = page_manuscript_sha256(spec, "p1")
+        png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+        img_sha = sha256_bytes(png_bytes)
+        img_rel = "works/w-legacy/pages/p1/cand-1.png"
+        atomic_write_bytes(old_dir / img_rel, png_bytes)
+        legacy_pub_sha = sha256_text(stable_json({
+            "storyboard_sha256": sb_sha,
+            "adopted_pages": [["p1", img_sha]],
+        }))
+
+        conn = sqlite3.connect(str(old_dir / "workbench.sqlite3"))
+        conn.executescript(
+            """
+            CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            INSERT INTO schema_meta(key, value) VALUES('schema_version', '1');
+            CREATE TABLE settings (
+                key TEXT PRIMARY KEY, revision INTEGER NOT NULL,
+                value_json TEXT NOT NULL, updated_at TEXT NOT NULL
+            );
+            CREATE TABLE projects (
+                id TEXT PRIMARY KEY, name TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '', settings_json TEXT NOT NULL,
+                deleted_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+            );
+            CREATE TABLE reference_images (
+                id TEXT PRIMARY KEY, owner_type TEXT NOT NULL, owner_id TEXT NOT NULL,
+                name TEXT NOT NULL, use_mode TEXT NOT NULL, rel_path TEXT NOT NULL,
+                sha256 TEXT NOT NULL, source_work_id TEXT NOT NULL DEFAULT '',
+                source_page_key TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL
+            );
+            CREATE TABLE works (
+                id TEXT PRIMARY KEY, project_id TEXT, title TEXT NOT NULL,
+                materials TEXT NOT NULL DEFAULT '', composer_draft TEXT NOT NULL DEFAULT '',
+                active_storyboard_rev INTEGER NOT NULL DEFAULT 0,
+                deleted_at TEXT, deleted_with_project INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+            );
+            CREATE TABLE messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                work_id TEXT NOT NULL REFERENCES works(id) ON DELETE CASCADE,
+                role TEXT NOT NULL CHECK(role IN ('user','assistant','system')),
+                content TEXT NOT NULL, created_at TEXT NOT NULL,
+                meta_json TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE storyboards (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                work_id TEXT NOT NULL REFERENCES works(id) ON DELETE CASCADE,
+                revision INTEGER NOT NULL, spec_json TEXT NOT NULL,
+                content_sha256 TEXT NOT NULL, created_at TEXT NOT NULL,
+                UNIQUE(work_id, revision)
+            );
+            CREATE TABLE pages (
+                id TEXT PRIMARY KEY,
+                work_id TEXT NOT NULL REFERENCES works(id) ON DELETE CASCADE,
+                page_key TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('main','appendix')),
+                sort_order INTEGER NOT NULL, adopted_candidate_id TEXT, adopted_at TEXT,
+                UNIQUE(work_id, page_key)
+            );
+            CREATE TABLE candidates (
+                id TEXT PRIMARY KEY,
+                work_id TEXT NOT NULL REFERENCES works(id) ON DELETE CASCADE,
+                page_key TEXT NOT NULL, job_id TEXT NOT NULL DEFAULT '',
+                storyboard_rev INTEGER NOT NULL DEFAULT 0,
+                manuscript_sha256 TEXT NOT NULL DEFAULT '',
+                prompt_sha256 TEXT NOT NULL DEFAULT '',
+                image_path TEXT NOT NULL, image_sha256 TEXT NOT NULL,
+                text_check_json TEXT, review_json TEXT,
+                status TEXT NOT NULL DEFAULT 'ready', created_at TEXT NOT NULL
+            );
+            CREATE TABLE publications (
+                work_id TEXT PRIMARY KEY REFERENCES works(id) ON DELETE CASCADE,
+                requirements TEXT NOT NULL DEFAULT '',
+                titles_json TEXT NOT NULL DEFAULT '[]',
+                bodies_json TEXT NOT NULL DEFAULT '[]',
+                hashtags_json TEXT NOT NULL DEFAULT '[]',
+                selected_json TEXT NOT NULL DEFAULT '{}',
+                content_sha256 TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL
+            );
+            """
+        )
+        conn.execute(
+            "INSERT INTO works(id, title, materials, active_storyboard_rev, created_at, updated_at) "
+            "VALUES('w-legacy', '旧版1.0.1作品', '旧参考资料', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')"
+        )
+        conn.execute(
+            "INSERT INTO storyboards(work_id, revision, spec_json, content_sha256, created_at) "
+            "VALUES('w-legacy', 1, ?, ?, '2026-01-01T00:00:01Z')",
+            (stable_json(spec), sb_sha),
+        )
+        conn.execute(
+            "INSERT INTO pages(id, work_id, page_key, role, sort_order, adopted_candidate_id, adopted_at) "
+            "VALUES('pg-1', 'w-legacy', 'p1', 'main', 0, 'cand-1', '2026-01-01T00:00:02Z')"
+        )
+        conn.execute(
+            "INSERT INTO candidates(id, work_id, page_key, storyboard_rev, manuscript_sha256, image_path, image_sha256, created_at) "
+            "VALUES('cand-1', 'w-legacy', 'p1', 1, ?, ?, ?, '2026-01-01T00:00:02Z')",
+            (p1_sha, img_rel, img_sha),
+        )
+        conn.execute(
+            "INSERT INTO publications(work_id, titles_json, selected_json, content_sha256, updated_at) "
+            "VALUES('w-legacy', ?, ?, ?, '2026-01-01T00:00:03Z')",
+            (
+                json.dumps([{"id": "t1", "angle": "实操", "text": "旧版标题", "content_sha256": legacy_pub_sha}], ensure_ascii=False),
+                json.dumps({"title_id": "t1", "body_id": None, "hashtag_id": None}),
+                legacy_pub_sha,
+            ),
+        )
+        conn.commit()
+        conn.close()
+
+        class _StubBackend:
+            def probe(self) -> dict:
+                return {"ok": True}
+
+            def start(self, request: object, on_event: object) -> ExecutionResult:
+                return ExecutionResult(text="ok")
+
+            def respond(self, task_id: str, request_id: str, answer: dict) -> None:
+                return None
+
+            def cancel(self, task_id: str) -> None:
+                return None
+
+        db = Database(old_dir)
+        try:
+            self.assertEqual(db.query_one("SELECT value FROM schema_meta WHERE key = 'schema_version'"), {"value": "1"})
+            work_cols = {r["name"] for r in db.query_all("PRAGMA table_info(works)")}
+            self.assertIn("active_intent_rev", work_cols)
+            tables = {r["name"] for r in db.query_all("SELECT name FROM sqlite_master WHERE type='table'")}
+            self.assertIn("work_intents", tables)
+            w_row = db.query_one("SELECT title, materials, active_intent_rev FROM works WHERE id = 'w-legacy'")
+            self.assertEqual(w_row, {"title": "旧版1.0.1作品", "materials": "旧参考资料", "active_intent_rev": 0})
+
+            chat = ChatService(db, _StubBackend())
+            exp = ExportService(db)
+            intent_view = chat.get_intent("w-legacy")
+            self.assertEqual(intent_view["revision"], 0)
+            self.assertTrue(intent_view["is_empty"])
+            self.assertEqual(intent_view["content_sha256"], "")
+            self.assertEqual(intent_view["history"], [])
+            self.assertEqual(intent_view["intent"], EMPTY_CREATIVE_INTENT)
+
+            # Existing publication remains fresh (legacy digest preserved) and exports cleanly
+            pub_view = chat.get_publication("w-legacy")
+            self.assertFalse(pub_view["stale"])
+            self.assertEqual(pub_view["current_content_sha256"], legacy_pub_sha)
+            import io
+            import zipfile
+            zip_bytes, _ = exp.export_zip("w-legacy")
+            with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+                self.assertFalse(json.loads(zf.read("publication.json").decode("utf-8"))["stale"])
+                self.assertNotIn("creative_intent", json.loads(zf.read("report.json").decode("utf-8")))
+
+            # Legacy work can seamlessly save & restore creative intent afterwards
+            saved = chat.save_intent("w-legacy", {"core_question": "新增核心问题"}, expected_revision=0)
+            self.assertEqual(saved["revision"], 1)
+            self.assertFalse(saved["is_empty"])
+            self.assertTrue(chat.get_publication("w-legacy")["stale"])
         finally:
             db.close()
 

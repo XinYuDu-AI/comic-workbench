@@ -111,6 +111,7 @@ _SCHEMA_STMTS: tuple[str, ...] = (
         title TEXT NOT NULL, materials TEXT NOT NULL DEFAULT '',
         composer_draft TEXT NOT NULL DEFAULT '',
         active_storyboard_rev INTEGER NOT NULL DEFAULT 0,
+        active_intent_rev INTEGER NOT NULL DEFAULT 0,
         deleted_at TEXT, deleted_with_project INTEGER NOT NULL DEFAULT 0,
         created_at TEXT NOT NULL, updated_at TEXT NOT NULL
     )""",
@@ -167,6 +168,16 @@ _SCHEMA_STMTS: tuple[str, ...] = (
         fingerprint TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '',
         created_at TEXT NOT NULL, finished_at TEXT
     )""",
+    """CREATE TABLE IF NOT EXISTS work_intents (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        work_id TEXT NOT NULL REFERENCES works(id) ON DELETE CASCADE,
+        revision INTEGER NOT NULL,
+        source TEXT NOT NULL DEFAULT 'manual',
+        intent_json TEXT NOT NULL,
+        content_sha256 TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        UNIQUE(work_id, revision)
+    )""",
     """CREATE TABLE IF NOT EXISTS publications (
         work_id TEXT PRIMARY KEY REFERENCES works(id) ON DELETE CASCADE,
         requirements TEXT NOT NULL DEFAULT '',
@@ -182,6 +193,7 @@ _SCHEMA_STMTS: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_works_updated ON works(updated_at DESC)",
     "CREATE INDEX IF NOT EXISTS idx_messages_work ON messages(work_id, id)",
     "CREATE INDEX IF NOT EXISTS idx_storyboards_work ON storyboards(work_id, revision)",
+    "CREATE INDEX IF NOT EXISTS idx_work_intents_work ON work_intents(work_id, revision)",
     "CREATE INDEX IF NOT EXISTS idx_pages_work ON pages(work_id, sort_order)",
     "CREATE INDEX IF NOT EXISTS idx_candidates_work_page ON candidates(work_id, page_key, created_at DESC)",
     "CREATE INDEX IF NOT EXISTS idx_jobs_work_status ON jobs(work_id, status, updated_at DESC)",
@@ -311,6 +323,14 @@ class Database:
             if "meta_json" not in msg_cols:
                 self._conn.execute(
                     "ALTER TABLE messages ADD COLUMN meta_json TEXT NOT NULL DEFAULT ''"
+                )
+            work_cols = {
+                str(r["name"])
+                for r in self._conn.execute("PRAGMA table_info(works)").fetchall()
+            }
+            if "active_intent_rev" not in work_cols:
+                self._conn.execute(
+                    "ALTER TABLE works ADD COLUMN active_intent_rev INTEGER NOT NULL DEFAULT 0"
                 )
             self._conn.execute(
                 "INSERT OR IGNORE INTO schema_meta(key, value) VALUES('schema_version', '1')"

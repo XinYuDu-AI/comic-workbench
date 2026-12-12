@@ -12,8 +12,10 @@ from .models import (
     SUBTITLE_DISPLAY_MODES,
     TITLE_DISPLAY_MODES,
     effective_page_header,
+    is_empty_creative_intent,
     page_display_marks,
     stable_json,
+    validate_creative_intent,
 )
 
 _STR: dict[str, Any] = {'type': 'string'}
@@ -115,6 +117,20 @@ REVISION_REFINE_SCHEMA: dict[str, Any] = _obj({
     'recommended_mode': {'type': 'string', 'enum': ['revise', 'clean_redraw']},
     'positive_instruction': _s(2000, True),
 })
+_CREATIVE_INTENT_SCHEMA: dict[str, Any] = _obj({
+    'target_reader': _s(300),
+    'core_question': _s(400),
+    'thesis': _s(500),
+    'reader_takeaway': _s(500),
+    'opening_question': _s(400),
+    'must_keep': _arr(_s(300), hi=12),
+    'confirmed_decisions': _arr(_s(300), hi=12),
+    'exclusions': _arr(_s(300), hi=12),
+})
+INTENT_EXTRACT_SCHEMA: dict[str, Any] = _obj({
+    'intent': _CREATIVE_INTENT_SCHEMA,
+    'note': _s(600),
+})
 
 
 def _find_page(storyboard: dict[str, Any], page_key: str) -> dict[str, Any]:
@@ -186,6 +202,35 @@ def _format_project_settings(settings: dict[str, Any] | None) -> str:
         return ''
     labels = (('characters', '默认角色设定'), ('palette', '默认配色与画风'), ('text_style', '默认文字与文案风格'))
     return '\n'.join(f'- {label}：{val}' for key, label in labels if (val := str(settings.get(key) or '').strip()))
+
+
+def _format_creative_intent(creative_intent: dict[str, Any] | None) -> str:
+    if not isinstance(creative_intent, dict) or not creative_intent:
+        return ''
+    norm = validate_creative_intent(creative_intent)
+    if is_empty_creative_intent(norm):
+        return ''
+    lines: list[str] = []
+    str_labels = (
+        ('target_reader', '目标读者'),
+        ('core_question', '核心问题'),
+        ('thesis', '作者真正想表达的观点'),
+        ('reader_takeaway', '读者最终应获得的收获'),
+        ('opening_question', '开头向读者提出的问题'),
+    )
+    for key, label in str_labels:
+        if val := norm[key]:
+            lines.append(f'- {label}：{val}')
+    list_labels = (
+        ('must_keep', '必须保留的关键情节与对照'),
+        ('confirmed_decisions', '已确认的创作决定'),
+        ('exclusions', '明确排除或不可偏离的方向'),
+    )
+    for key, label in list_labels:
+        if items := norm[key]:
+            lines.append(f'- {label}：')
+            lines.extend(f'  * {item}' for item in items)
+    return '\n'.join(lines)
 
 
 def _format_references(references_meta: tuple[dict[str, Any], ...], *, first_is_candidate: bool = False) -> str:
@@ -386,11 +431,19 @@ def discussion_prompt(
     attached_page: dict[str, Any] | None = None,
     publication_context: dict[str, Any] | None = None,
     chat_images: list[dict[str, Any]] | None = None,
+    creative_intent: dict[str, Any] | None = None,
 ) -> str:
     """Build natural streaming Chinese discussion prompt (never JSON)."""
     attached_block = _format_attached_page(attached_page)
     pub_ctx_block = '' if attached_block else _format_publication_context(publication_context)
     chat_images_block = _format_chat_images(chat_images, has_attached_page=bool(attached_block))
+    intent_text = _format_creative_intent(creative_intent)
+    intent_block = (
+        '【已确认的创作意图（最高约束，讨论时切勿偏离）】\n'
+        f'{intent_text}\n'
+        '请以以上已确认的创作意图为最高锚点推进讨论，不擅自推翻作者已拍板的决定或滑向明确排除的方向；'
+        '若发现新想法与已确认意图冲突，请先明确提醒作者再讨论是否调整。'
+    ) if intent_text else ''
     attached_pk = (
         str(attached_page.get('page_key') or '').strip()
         if isinstance(attached_page, dict) else ''
@@ -440,6 +493,7 @@ def discussion_prompt(
     )
     return _join([
         opening,
+        intent_block,
         header_confirm_hint,
         pub_discuss_hint,
         pub_ctx_block,
@@ -547,14 +601,74 @@ def extract_stream_title(text: str) -> tuple[str, str]:
     return raw, ''
 
 
+def intent_extract_prompt(
+    materials: str,
+    history: list[dict[str, Any]],
+    current_intent: dict[str, Any] | None = None,
+    storyboard: dict[str, Any] | None = None,
+    instruction: str = '',
+) -> str:
+    """Build read-only structured prompt extracting candidate creative intent for author review."""
+    mat = (materials or '').strip()
+    if len(mat) > 12000:
+        mat = mat[:12000].rstrip() + '\n（参考资料较长，已截断保留前 12000 字）'
+    hist = _format_history(history or [], include_page_scoped=False).strip()
+    if len(hist) > 16000:
+        hist = '（较早讨论已省略，以下保留末尾最新 16000 字）\n' + hist[-16000:].lstrip()
+    cur_text = _format_creative_intent(current_intent)
+    sb_overview = ''
+    if isinstance(storyboard, dict) and storyboard:
+        sb_summary = {
+            'title': storyboard.get('title', ''),
+            'subtitle': storyboard.get('subtitle', ''),
+            'core_question': storyboard.get('core_question', ''),
+            'pages': [
+                {
+                    'page_key': p.get('page_key', ''),
+                    'role': p.get('role', 'main'),
+                    'subtitle': p.get('subtitle', ''),
+                    'purpose': p.get('purpose', ''),
+                }
+                for p in (storyboard.get('pages') or [])
+                if isinstance(p, dict)
+            ],
+        }
+        sb_overview = '【当前分镜概览（仅作背景参考，若与作者明确发言冲突，以作者发言为准）】\n' + stable_json(sb_summary)
+    return _join([
+        ('请从下面的讨论记录、参考资料与当前基线中，帮作者提炼一份简洁、准确的候选「创作意图（Creative Intent）」，'
+         '只返回符合 Schema 的严格 JSON（包含 intent 与 note）。不要调用任何工具、不要绘图、不要运行命令。'),
+        ('【严格提炼红线（防止把未拍板建议冒充成已确认决定）】\n'
+         '- 严格区分「作者已确认的决定」与「模型/助手曾提过但作者未明确拍板的建议」：'
+         '只有作者亲口提出、明确同意或已在当前基线中确认的内容，才能写入 confirmed_decisions、must_keep 或 exclusions；'
+         '助手单方面提过、作者尚未表态或仍在犹豫的方案，严禁写入 confirmed_decisions。\n'
+         '- 绝不编造作者没说过的读者画像、核心观点、保留情节或排除约束；没有明确依据的字段一律留空字符串 "" 或空列表 []。\n'
+         '- 若下方已有【当前已确认的创作意图】，请把它视为已有基线：除非作者在更新的讨论或本轮说明中明确改口，否则保留原已确认条目，仅增量补充或修订有明确依据的部分。\n'
+         '- 每条文案简明扼要、直接用自然中文陈述，不写空话套话；note 用 1～3 句白话向作者说明本轮提炼/更新了什么，以及哪些未拍板建议已特意留待作者确认。'),
+        f'【当前已确认的创作意图（已有基线）】\n{cur_text}' if cur_text else '',
+        f'【参考资料】\n{mat}' if mat else '',
+        f'【讨论记录】\n{hist}' if hist else '',
+        sb_overview,
+        f'【本轮提炼补充说明】\n{inst}' if (inst := (instruction or '').strip()) else '',
+    ])
+
+
 def storyboard_prompt(
     materials: str, history: list[dict[str, Any]], instruction: str = '',
     current_storyboard: dict[str, Any] | None = None, default_appendix: bool = False,
     default_title_display: str = 'first_page', default_subtitle_display: str = 'page_override',
+    creative_intent: dict[str, Any] | None = None,
 ) -> str:
     """Build strict JSON storyboard generation or update prompt."""
     td_def = default_title_display if default_title_display in TITLE_DISPLAY_MODES else 'first_page'
     sd_def = default_subtitle_display if default_subtitle_display in SUBTITLE_DISPLAY_MODES else 'page_override'
+    intent_text = _format_creative_intent(creative_intent)
+    intent_block = (
+        '【已确认的创作意图（整篇分镜与选材的最高锚点）】\n'
+        f'{intent_text}\n'
+        '硬性要求：\n'
+        '- 整篇分页、选材、剧情推进与收束必须紧扣上述创作意图，完整落实必须保留的关键情节与对照以及已确认的创作决定，绝不偏离或触碰明确排除的方向。\n'
+        '- 严禁把上述创作意图字段（目标读者、核心观点、创作决定、排除项等内部构思说明）直接当作需要印在漫画画面、标题、气泡、屏幕或示意图里的文字；它们仅用于指导叙事构思与选材。'
+    ) if intent_text else ''
     header_guidance = (
         '【页眉标题与副标题规则（必须通过结构化字段控制）】\n'
         '- title_display（主标题显示方式）：\n'
@@ -583,6 +697,7 @@ def storyboard_prompt(
          '除非作者明确要求写实摄影风格，否则严禁只写“自然日光 / 温暖木色 / 真实演示”这类易被误解为真人实拍摄影的泛词。'
          'characters[].appearance 必须写清角色的年龄段、漫画语境下的成年人物比例（避免写真人写真头身数据诱发照片风，同时避免把成年人画成小孩）与核心外观辨识特征（如发型、眼镜、服饰），避免跨格或跨页人物忽大忽小或身份漂移。'),
         _STORYBOARD_NARRATIVE_RULES,
+        intent_block,
         header_guidance,
         _STORYBOARD_PHYSICAL_RULES,
         '本篇需要包含一页总结与互动附页（role="appendix"，page_label="附页"），与正文分开编号。' if default_appendix else '',
@@ -593,10 +708,20 @@ def storyboard_prompt(
     ])
 
 
-def page_rewrite_prompt(storyboard: dict[str, Any], page_key: str, instruction: str) -> str:
+def page_rewrite_prompt(
+    storyboard: dict[str, Any], page_key: str, instruction: str,
+    creative_intent: dict[str, Any] | None = None,
+) -> str:
     """Build single-page rewrite prompt returning PAGE_REWRITE_SCHEMA JSON."""
     page, marks = _find_page(storyboard, page_key), page_display_marks(storyboard)
     hdr = effective_page_header(storyboard, page_key)
+    intent_text = _format_creative_intent(creative_intent)
+    intent_block = (
+        '【已确认的创作意图（单页改写必须保持一致）】\n'
+        f'{intent_text}\n'
+        '硬性要求：改写本页时必须与上述创作意图保持一致，不得违背已确认的创作决定或触碰明确排除的方向；'
+        '严禁把创作意图说明文字直接当作需要印进漫画画面、气泡、界面或示意图里的文案。'
+    ) if intent_text else ''
     ctx: dict[str, Any] = {k: storyboard.get(k, '') for k in ('title', 'footer', 'core_question', 'art_direction')}
     ctx['title_display'], ctx['subtitle_display'] = hdr['title_display'], hdr['subtitle_display']
     ctx['effective_header'] = hdr
@@ -624,6 +749,7 @@ def page_rewrite_prompt(storyboard: dict[str, Any], page_key: str, instruction: 
     )
     return _join([
         f'请只重写页面「{page_key}」（页码标识：{marks[page_key]}），保持与其他页衔接自然，只返回符合 Schema 的 JSON（page 与 summary）。保持 page_key 不变；文案须简洁可读。',
+        intent_block,
         rewrite_rules,
         _STORYBOARD_PHYSICAL_RULES,
         '【整篇上下文】\n' + stable_json(ctx),
@@ -854,6 +980,7 @@ def publication_prompt(
     existing_publication: dict[str, Any] | None = None,
     instruction: str = '',
     focus_option: dict[str, Any] | None = None,
+    creative_intent: dict[str, Any] | None = None,
 ) -> str:
     """Build multi-candidate publication copy prompt (titles, bodies, hashtags)."""
     n_t, n_b, n_h = (v if type(v := (counts or {}).get(k, 3)) is int and 1 <= v <= 10 else 3 for k in ('titles', 'bodies', 'hashtags'))
@@ -865,6 +992,13 @@ def publication_prompt(
         hist = '（较早讨论已省略，以下保留末尾最新 16000 字）\n' + hist[-16000:].lstrip()
     existing_summary = _format_existing_publication(existing_publication)
     focus_block = _format_focus_option(focus_option)
+    intent_text = _format_creative_intent(creative_intent)
+    intent_block = (
+        '【已确认的创作意图（发布文案必须紧扣作品初衷）】\n'
+        f'{intent_text}\n'
+        '请确保生成的标题、正文与标签紧扣上述核心问题、作者真正想表达的观点与读者收获，遵守排除方向，'
+        '避免标题、封面感或正文视角与作品初衷脱节；不要生硬照搬内部意图字段名。'
+    ) if intent_text else ''
     return _join([
         f'请结合下面的知识漫画分镜、参考资料与作者讨论记录，生成可直接用于社交媒体发布的候选文案，严格输出符合 Schema 的 JSON：titles 恰好 {n_t} 条、bodies 恰好 {n_b} 条、hashtags 恰好 {n_h} 组。',
         ('【陌生读者视角与防自嗨铁律】\n'
@@ -880,6 +1014,7 @@ def publication_prompt(
          '- 严禁按分格逐格复述漫画剧情（不要按分格逐格复述），读者自己会看图，正文应给出背景、洞察、现实联想或真正值得琢磨的问题。\n'
          '- 严禁使用 AI 运营模板腔：禁止出现「你是否也曾遇到……」「今天用一幅漫画带你秒懂」「核心收获有以下三点」「总结来说」「欢迎在评论区聊聊你的看法」「干货满满」等八股套话；拒绝空洞鸡汤与夸张标题党，用克制、具体、有回味的人话收束。'),
         f'【所属系列说明】\n{pd}' if (pd := (project_description or '').strip()) else '',
+        intent_block,
         f'【参考资料】\n{mat}' if mat else '',
         f'【作者构思与发布讨论记录】\n{hist}' if hist else '',
         '【作品分镜】\n' + stable_json(storyboard),

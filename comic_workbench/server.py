@@ -111,6 +111,11 @@ def _add_reference(app: WorkbenchApp, owner_type: str, owner_id: str, p: dict[st
     return app.library.add_reference_image(owner_type, owner_id, raw, _opt_str(p, "name", ""), use_mode=use_mode)
 
 
+def _save_intent(app: WorkbenchApp, wid: str, p: dict[str, Any]) -> dict[str, Any]:
+    raw = _opt_dict(p, "intent", required=True) if "intent" in p else {k: v for k, v in p.items() if k not in ("expected_revision", "source")}
+    return app.chat.save_intent(wid, raw or {}, expected_revision=p.get("expected_revision"), source=_opt_str(p, "source", "manual"))
+
+
 class WorkbenchHandler(BaseHTTPRequestHandler):
     """Thin authenticated REST + SSE handler delegating solely to WorkbenchApp."""
 
@@ -275,6 +280,10 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                 return (lambda p: app.library.create_work(title=_opt_str(p, "title", "未命名主题"), project_id=_opt_str(p, "project_id", None))), MAX_BODY, True
             case ["api", "works", wid, "messages"]:
                 return (lambda p: app.chat.send_message(wid, _opt_str(p, "text", ""), candidate_id=_opt_str(p, "candidate_id", ""), page_key=_opt_str(p, "page_key", ""), publication_context=_opt_dict(p, "publication_context"), images=_parse_chat_images(p))), CHAT_BODY_MAX, False
+            case ["api", "works", wid, "intent", "extract"]:
+                return (lambda p: app.chat.extract_intent(wid, _opt_str(p, "instruction", ""))), MAX_BODY, True
+            case ["api", "works", wid, "intent", "restore"]:
+                return (lambda p: app.chat.restore_intent(wid, p["revision"] if "revision" in p and type(p["revision"]) is int else _bad("参数 revision 必须是整数。"))), MAX_BODY, False
             case ["api", "works", wid, "storyboard", "generate"]:
                 return (lambda p: app.chat.generate_storyboard(wid, _opt_str(p, "instruction", ""))), MAX_BODY, True
             case ["api", "works", wid, "storyboard", "pages", pk, "rewrite"]:
@@ -322,6 +331,8 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                 fn = lambda p: app.library.update_work(wid, composer_draft=_req_str(p, "text"))
             case ["api", "works", wid, "materials"]:
                 fn = lambda p: app.library.update_work(wid, materials=_req_str(p, "text"))
+            case ["api", "works", wid, "intent"]:
+                fn = lambda p: _save_intent(app, wid, p)
             case ["api", "works", wid, "storyboard"]:
                 fn = lambda p: app.chat.save_storyboard(wid, _opt_dict(p, "spec", required=True) if "spec" in p else p)
             case ["api", "works", wid, "publication", "selection"]:

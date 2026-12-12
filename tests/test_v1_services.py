@@ -1692,6 +1692,221 @@ class TestChatAndExportServices(BaseServiceTest):
         with self.assertRaises(NotFoundError):
             chat.read_chat_image(w1["id"], imgs_meta[1]["id"])
 
+    def test_creative_intent_versioning_extract_no_overwrite_prompt_anchoring_and_export(self) -> None:
+        work_a = self.library.create_work("创作意图作品 A")
+        work_b = self.library.create_work("隔离对比作品 B")
+        wid_a, wid_b = work_a["id"], work_b["id"]
+        self.library.update_work(wid_a, materials="参考资料：TCP 三次握手防旧包半开连接。")
+
+        def handle(req: ExecutionRequest, on_event: Callable[[dict], None]) -> ExecutionResult:
+            props = (req.output_schema or {}).get("properties") or {}
+            if req.operation == "discussion":
+                return ExecutionResult(text="明白，我们紧扣已确认的核心观点展开。")
+            if req.operation == "storyboard":
+                if "intent" in props:
+                    on_event({"type": "progress", "phase": "thinking", "message": "正在提炼候选创作意图…", "detail": "intent"})
+                    return ExecutionResult(text=json.dumps({
+                        "intent": {
+                            "target_reader": "后端与网络初学者",
+                            "core_question": "为什么两次握手挡不住旧包重现？",
+                            "thesis": "多一次确认是为了让双方核对本次连接的真实起点。",
+                            "reader_takeaway": "能用日常类比讲清历史旧包风险。",
+                            "opening_question": "两次握手明明通了，为什么还要多发一次？",
+                            "must_keep": ["旧 SYN 延迟到达的对照", "旧 SYN 延迟到达的对照"],
+                            "confirmed_decisions": ["全程用快递签收类比"],
+                            "exclusions": ["不展开滑动窗口公式"],
+                        },
+                        "note": "已根据讨论提炼候选意图，助手之前随口提的四次挥手彩蛋未写入已确认决定。",
+                    }, ensure_ascii=False))
+                if "summary" in props:
+                    return ExecutionResult(text=json.dumps({
+                        "page": _sample_spec()["pages"][0],
+                        "summary": "已按创作意图调整第 1 页节奏。",
+                    }, ensure_ascii=False))
+                return ExecutionResult(text=json.dumps(_sample_spec(), ensure_ascii=False))
+            if req.operation == "publication":
+                return ExecutionResult(text=json.dumps({
+                    "titles": [{"angle": "反常识追问", "text": "为什么两次握手挡不住幽灵旧包？"}],
+                    "bodies": [{"angle": "反常识追问", "text": "真正要防的不是丢包，而是迟到的旧请求。"}],
+                    "hashtags": [{"text": "#计算机网络 #知识漫画"}],
+                }, ensure_ascii=False))
+            raise AssertionError(req.operation)
+
+        backend = FakeBackend(handle)
+        chat = ChatService(self.db, backend, emit=self.emit)
+
+        # 1. Fresh work starts with empty intent (rev 0)
+        v0 = chat.get_intent(wid_a)
+        self.assertEqual(v0["revision"], 0)
+        self.assertTrue(v0["is_empty"])
+        self.assertEqual(v0["content_sha256"], "")
+        self.assertEqual(v0["updated_at"], "")
+        self.assertEqual(v0["history"], [])
+
+        # 2. Save rev 1 with expected_revision=0; emits intent.updated
+        self.events.clear()
+        intent_v1 = {
+            "target_reader": "对网络协议感到抽象的开发者",
+            "core_question": "为什么建立可靠连接必须三次握手？",
+            "thesis": "三次握手核心是防历史延迟 SYN 制造半开连接。",
+            "reader_takeaway": "一眼看懂双向序列号同步的必要性。",
+            "opening_question": "只握两次手到底会出什么乱子？",
+            "must_keep": ["旧 SYN 幽灵包对照", "终端抓包界面", "旧 SYN 幽灵包对照"],
+            "confirmed_decisions": ["采用双角色对话", "保留最小三格对照"],
+            "exclusions": ["不讲拥塞控制算法"],
+        }
+        v1 = chat.save_intent(wid_a, intent_v1, expected_revision=0, source="manual")
+        self.assertEqual(v1["revision"], 1)
+        self.assertFalse(v1["is_empty"])
+        self.assertEqual(len(v1["content_sha256"]), 64)
+        self.assertEqual(v1["intent"]["must_keep"], ["旧 SYN 幽灵包对照", "终端抓包界面"])
+        self.assertEqual(len(v1["history"]), 1)
+        self.assertEqual(v1["history"][0]["revision"], 1)
+        self.assertEqual(v1["history"][0]["source"], "manual")
+        self.assertEqual(v1["history"][0]["core_question"], intent_v1["core_question"])
+        self.assertEqual(v1["history"][0]["thesis"], intent_v1["thesis"])
+        self.assertEqual(
+            [ev for ev, _ in self.events],
+            ["intent.updated"],
+        )
+
+        # 3. Optimistic lock conflict & invalid params do NOT modify DB
+        with self.assertRaises(ConflictError):
+            chat.save_intent(wid_a, {"core_question": "冲突写入"}, expected_revision=0)
+        for bad_rev in (True, False, -1, "1"):
+            with self.assertRaises(ValueError):
+                chat.save_intent(wid_a, {"core_question": "坏版本"}, expected_revision=bad_rev)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            chat.save_intent(wid_a, {"core_question": "坏来源"}, source="unknown_source")
+        self.assertEqual(chat.get_intent(wid_a)["revision"], 1)
+
+        # 4. Save rev 2 and restore rev 1 -> rev 3 (lossless history, source='restore')
+        v2 = chat.save_intent(
+            wid_a,
+            {**intent_v1, "core_question": "改版核心问题：二次握手为什么不安全？", "thesis": "第二版观点"},
+            expected_revision=1,
+            source="extract_confirmed",
+        )
+        self.assertEqual(v2["revision"], 2)
+        self.assertEqual([h["revision"] for h in v2["history"]], [2, 1])
+
+        self.events.clear()
+        v3 = chat.restore_intent(wid_a, 1)
+        self.assertEqual(v3["revision"], 3)
+        self.assertEqual(v3["intent"], v1["intent"])
+        self.assertEqual(v3["content_sha256"], v1["content_sha256"])
+        self.assertEqual([h["revision"] for h in v3["history"]], [3, 2, 1])
+        self.assertEqual([h["source"] for h in v3["history"]], ["restore", "extract_confirmed", "manual"])
+        self.assertEqual([ev for ev, _ in self.events], ["intent.updated"])
+
+        # Restore validation & cross-work isolation
+        with self.assertRaises(NotFoundError):
+            chat.restore_intent(wid_a, 99)
+        with self.assertRaises(NotFoundError):
+            chat.restore_intent(wid_b, 1)
+        for bad_r in (0, -2, True, "1"):
+            with self.assertRaises(ValueError):
+                chat.restore_intent(wid_a, bad_r)  # type: ignore[arg-type]
+
+        # 5. extract_intent uses read-only storyboard sandbox, emits chat.progress(kind='intent'),
+        #    and NEVER overwrites confirmed intent or DB rows!
+        self.events.clear()
+        extracted = chat.extract_intent(wid_a, instruction="帮我梳理核心对照", task_id="task-intent-1")
+        req_ext = backend.requests[-1]
+        self.assertEqual(req_ext.operation, "storyboard")
+        self.assertEqual(req_ext.output_schema, prompts.INTENT_EXTRACT_SCHEMA)
+        assert req_ext.stage_policy is not None
+        self.assertFalse(req_ext.stage_policy.allow_image)
+        self.assertFalse(req_ext.stage_policy.allow_commands)
+        self.assertIn("作者已确认的决定", req_ext.prompt)
+        self.assertIn("绝不编造", req_ext.prompt)
+        self.assertIn("帮我梳理核心对照", req_ext.prompt)
+        self.assertIn(intent_v1["thesis"], req_ext.prompt)
+        self.assertEqual(extracted["based_on_revision"], 3)
+        self.assertEqual(extracted["based_on_sha256"], v3["content_sha256"])
+        self.assertEqual(extracted["candidate"]["must_keep"], ["旧 SYN 延迟到达的对照"])
+        self.assertIn("四次挥手彩蛋", extracted["note"])
+        # Zero DB mutation & zero intent.updated event
+        self.assertEqual(chat.get_intent(wid_a)["revision"], 3)
+        self.assertEqual(chat.get_intent(wid_a)["intent"], v1["intent"])
+        self.assertEqual([ev for ev, _ in self.events], ["chat.progress"])
+        self.assertEqual(self.events[0][1]["kind"], "intent")
+        self.assertEqual(self.events[0][1]["task_id"], "task-intent-1")
+
+        # 6. Full-flow prompt anchoring: discussion, storyboard, page_rewrite, publication
+        backend.requests.clear()
+        chat.send_message(wid_a, "我们怎么设计第一页开场？")
+        chat.generate_storyboard(wid_a, "按创作意图生成分镜")
+        chat.rewrite_page(wid_a, "p1", "加强第一格反差")
+        chat.generate_publication(wid_a, requirements="克制面向工程师")
+        disc_p, sb_p, rw_p, pub_p = (r.prompt for r in backend.requests)
+        for p in (disc_p, sb_p, rw_p, pub_p):
+            self.assertIn("【已确认的创作意图", p)
+            self.assertIn("对网络协议感到抽象的开发者", p)
+            self.assertIn("为什么建立可靠连接必须三次握手？", p)
+            self.assertIn("三次握手核心是防历史延迟 SYN 制造半开连接。", p)
+            self.assertIn("旧 SYN 幽灵包对照", p)
+            self.assertIn("不讲拥塞控制算法", p)
+        # Hard rule forbidding printing intent metadata into comic panels/bubbles
+        self.assertIn("严禁把上述创作意图字段", sb_p)
+        self.assertIn("直接当作需要印在漫画画面", sb_p)
+        self.assertIn("严禁把创作意图说明文字直接当作需要印进漫画画面", rw_p)
+        self.assertIn("紧扣上述核心问题", pub_p)
+
+        # Cross-work prompt isolation: work_b has empty intent -> NO creative intent block in prompts
+        backend.requests.clear()
+        chat.send_message(wid_b, "独立作品讨论")
+        self.assertNotIn("【已确认的创作意图", backend.requests[-1].prompt)
+        self.assertNotIn("旧 SYN 幽灵包对照", backend.requests[-1].prompt)
+
+        # 7. Publication staleness & export consistency when creative intent changes
+        sb = chat.get_storyboard(wid_a)
+        assert sb is not None
+        _insert_candidate(self.db, wid_a, "p1", _make_img(color=(10, 80, 160)), page_manuscript_sha256(sb["spec"], "p1"))
+        pub_fresh = chat.generate_publication(wid_a)
+        chat.select_publication(wid_a, {
+            "title_id": pub_fresh["titles"][-1]["id"],
+            "body_id": pub_fresh["bodies"][-1]["id"],
+            "hashtag_id": pub_fresh["hashtags"][-1]["id"],
+        })
+        self.assertFalse(chat.get_publication(wid_a)["stale"])
+        fp_before = self.export.export_fingerprint(wid_a)
+        zip1, _ = self.export.export_zip(wid_a, expected_fingerprint=fp_before)
+        with zipfile.ZipFile(io.BytesIO(zip1)) as zf:
+            self.assertEqual(set(zf.namelist()), {
+                "pages/01_p1.png", "storyboard.json", "storyboard.md",
+                "publication.json", "publication.md", "report.json",
+            })
+            self.assertFalse(json.loads(zf.read("publication.json").decode("utf-8"))["stale"])
+            rep1 = json.loads(zf.read("report.json").decode("utf-8"))
+            self.assertEqual(rep1["creative_intent"]["revision"], 3)
+            self.assertEqual(rep1["creative_intent"]["intent"], v1["intent"])
+
+        # Updating confirmed intent marks publication stale & updates export fingerprint + report.json
+        v4 = chat.save_intent(wid_a, {**v1["intent"], "thesis": "更新后的核心观点，触发发布文案过期"}, expected_revision=3)
+        self.assertEqual(v4["revision"], 4)
+        self.assertTrue(chat.get_publication(wid_a)["stale"])
+        with self.assertRaises(ConflictError):
+            self.export.export_zip(wid_a, expected_fingerprint=fp_before)
+        zip2, _ = self.export.export_zip(wid_a)
+        with zipfile.ZipFile(io.BytesIO(zip2)) as zf:
+            self.assertTrue(json.loads(zf.read("publication.json").decode("utf-8"))["stale"])
+            self.assertIn("已过期", zf.read("publication.md").decode("utf-8"))
+            rep2 = json.loads(zf.read("report.json").decode("utf-8"))
+            self.assertEqual(rep2["creative_intent"]["revision"], 4)
+            self.assertEqual(rep2["creative_intent"]["intent"]["thesis"], "更新后的核心观点，触发发布文案过期")
+
+        # Clearing creative intent to empty omits creative_intent block from prompts & report.json
+        v5 = chat.save_intent(wid_a, {}, expected_revision=4)
+        self.assertTrue(v5["is_empty"])
+        self.assertEqual(v5["content_sha256"], "")
+        backend.requests.clear()
+        chat.send_message(wid_a, "清空意图后的普通讨论")
+        self.assertNotIn("【已确认的创作意图", backend.requests[-1].prompt)
+        zip3, _ = self.export.export_zip(wid_a)
+        with zipfile.ZipFile(io.BytesIO(zip3)) as zf:
+            self.assertNotIn("creative_intent", json.loads(zf.read("report.json").decode("utf-8")))
+
 
 class TestImportDAG(unittest.TestCase):
     def _imports_of(self, rel_path: str) -> tuple[set[str], set[str]]:

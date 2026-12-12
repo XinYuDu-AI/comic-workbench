@@ -11,11 +11,14 @@ from typing import Any
 from .db import ConflictError, Database, NotFoundError, now_iso
 from .models import (
     effective_subtitle,
+    is_empty_creative_intent,
     page_display_marks,
     page_manuscript_sha256,
+    publication_digest,
     sha256_bytes,
     sha256_text,
     stable_json,
+    validate_creative_intent,
 )
 
 _SLUG_RE = re.compile(r"[^\w\u4e00-\u9fff-]+")
@@ -67,10 +70,12 @@ def _render_storyboard_md(spec: dict[str, Any] | None, marks: dict[str, str]) ->
     return "\n".join(lines) + "\n"
 
 
-def _build_pub(pub_row: dict[str, Any] | None, sb_sha: str, adopted: list[dict[str, Any]]) -> tuple[dict[str, Any], str]:
-    cur_digest = sha256_text(stable_json({
-        "storyboard_sha256": sb_sha, "adopted_pages": [[r["page_key"], r["image_sha256"]] for r in adopted],
-    }))
+def _build_pub(
+    pub_row: dict[str, Any] | None, sb_sha: str, adopted: list[dict[str, Any]], intent_sha: str = "",
+) -> tuple[dict[str, Any], str]:
+    cur_digest = publication_digest(
+        sb_sha, [[r["page_key"], r["image_sha256"]] for r in adopted], intent_sha,
+    )
     titles = json.loads(pub_row["titles_json"]) if pub_row and pub_row["titles_json"] else []
     bodies = json.loads(pub_row["bodies_json"]) if pub_row and pub_row["bodies_json"] else []
     hashtags = json.loads(pub_row["hashtags_json"]) if pub_row and pub_row["hashtags_json"] else []
@@ -113,6 +118,15 @@ class ExportService:
             raise NotFoundError(f"找不到作品：{work_id}")
         rev = int(work["active_storyboard_rev"])
         sb_row = self.db.query_one("SELECT * FROM storyboards WHERE work_id = ? AND revision = ?", (work_id, rev)) if rev > 0 else None
+        intent_rev = int(work.get("active_intent_rev") or 0)
+        intent_row = (
+            self.db.query_one(
+                "SELECT revision, source, intent_json, content_sha256, created_at "
+                "FROM work_intents WHERE work_id = ? AND revision = ?",
+                (work_id, intent_rev),
+            )
+            if intent_rev > 0 else None
+        )
         adopted = self.db.query_all(
             "SELECT p.page_key, p.role, p.sort_order, p.adopted_at, c.id AS candidate_id, c.storyboard_rev, "
             "c.manuscript_sha256, c.image_path, c.image_sha256, c.text_check_json, c.review_json "
@@ -122,12 +136,16 @@ class ExportService:
         )
         pub_row = self.db.query_one("SELECT * FROM publications WHERE work_id = ?", (work_id,))
         pub_fp = {k: (pub_row[k] if pub_row else "") for k in ("requirements", "titles_json", "bodies_json", "hashtags_json", "selected_json", "content_sha256")}
-        fp = sha256_text(stable_json({
+        intent_sha = intent_row["content_sha256"] if intent_row else ""
+        fp_payload: dict[str, Any] = {
             "active_storyboard_rev": rev,
             "adopted": [[r["page_key"], r["role"], r["candidate_id"], r["image_sha256"], r["manuscript_sha256"]] for r in adopted],
             "publication": pub_fp,
-        }))
-        return {"work": work, "sb_row": sb_row, "adopted": adopted, "pub_row": pub_row, "fingerprint": fp}
+        }
+        if intent_sha:
+            fp_payload["intent_sha256"] = intent_sha
+        fp = sha256_text(stable_json(fp_payload))
+        return {"work": work, "sb_row": sb_row, "intent_row": intent_row, "adopted": adopted, "pub_row": pub_row, "fingerprint": fp}
 
     def export_fingerprint(self, work_id: str) -> str:
         with self.db.transaction():
@@ -151,10 +169,12 @@ class ExportService:
                 verified.append((f"pages/{idx:02d}_{row['page_key']}.png", raw, row))
         spec = json.loads(snap["sb_row"]["spec_json"]) if snap["sb_row"] else None
         sb_sha = snap["sb_row"]["content_sha256"] if snap["sb_row"] else ""
+        intent_row = snap["intent_row"]
+        intent_sha = intent_row["content_sha256"] if intent_row else ""
         marks = page_display_marks(spec) if spec else {}
         sb_json = {"revision": int(snap["work"]["active_storyboard_rev"]), "content_sha256": sb_sha, "page_marks": marks, "spec": spec}
-        pub_json, pub_md = _build_pub(snap["pub_row"], sb_sha, snap["adopted"])
-        report = {
+        pub_json, pub_md = _build_pub(snap["pub_row"], sb_sha, snap["adopted"], intent_sha)
+        report: dict[str, Any] = {
             "work_id": work_id, "title": snap["work"]["title"], "active_storyboard_rev": int(snap["work"]["active_storyboard_rev"]),
             "fingerprint": snap["fingerprint"], "exported_at": now_iso(),
             "pages": [
@@ -170,6 +190,16 @@ class ExportService:
                 for idx, (zp, _raw, r) in enumerate(verified, 1)
             ],
         }
+        if intent_row is not None:
+            parsed_intent = validate_creative_intent(json.loads(intent_row["intent_json"]))
+            if not is_empty_creative_intent(parsed_intent):
+                report["creative_intent"] = {
+                    "revision": int(intent_row["revision"]),
+                    "source": intent_row["source"],
+                    "content_sha256": intent_sha,
+                    "updated_at": intent_row["created_at"],
+                    "intent": parsed_intent,
+                }
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
             for zp, raw, _r in verified:

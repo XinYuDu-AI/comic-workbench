@@ -40,6 +40,30 @@ DEFAULT_PROJECT_SETTINGS: dict[str, Any] = {
     "publication_counts": {"titles": 3, "bodies": 3, "hashtags": 3},
 }
 
+EMPTY_CREATIVE_INTENT: dict[str, Any] = {
+    "target_reader": "",
+    "core_question": "",
+    "thesis": "",
+    "reader_takeaway": "",
+    "opening_question": "",
+    "must_keep": [],
+    "confirmed_decisions": [],
+    "exclusions": [],
+}
+
+_INTENT_STR_FIELDS: tuple[tuple[str, int, str], ...] = (
+    ("target_reader", 300, "目标读者"),
+    ("core_question", 400, "核心问题"),
+    ("thesis", 500, "作者真正想表达的观点"),
+    ("reader_takeaway", 500, "读者最终应获得的收获"),
+    ("opening_question", 400, "开头向读者提出的问题"),
+)
+_INTENT_LIST_FIELDS: tuple[tuple[str, str], ...] = (
+    ("must_keep", "必须保留的关键情节与对照"),
+    ("confirmed_decisions", "已确认的创作决定"),
+    ("exclusions", "明确排除或不可偏离的方向"),
+)
+
 
 def stable_json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
@@ -353,3 +377,65 @@ def extract_page_text_requirements(spec: dict[str, Any], page_key: str) -> list[
                 add(f"p{pi}_diag_{ri}_{ci}", "data", cell,
                     f"panel_{pi}.diagram_{ri}_{ci}", panel=pi, role="diagram", line=ci)
     return items
+
+
+def _norm_intent_list(raw: Any, label: str) -> list[str]:
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        _bad(f"{label}必须是文字列表。")
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str):
+            _bad(f"{label}的每一项必须是文字。")
+        clean = item.strip()
+        if not clean:
+            continue
+        if len(clean) > 300:
+            _bad(f"{label}的单条内容不能超过 300 字。")
+        if clean not in seen:
+            seen.add(clean)
+            out.append(clean)
+    if len(out) > 12:
+        _bad(f"{label}最多只能保留 12 条。")
+    return out
+
+
+def validate_creative_intent(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        _bad("创作意图必须是对象。")
+    out: dict[str, Any] = {}
+    for key, cap, label in _INTENT_STR_FIELDS:
+        out[key] = _str(raw, key, cap, label)
+    for key, label in _INTENT_LIST_FIELDS:
+        out[key] = _norm_intent_list(raw.get(key), label)
+    return out
+
+
+def is_empty_creative_intent(intent: dict[str, Any] | None) -> bool:
+    if intent is None:
+        return True
+    norm = validate_creative_intent(intent)
+    return not any(norm.values())
+
+
+def creative_intent_sha256(intent: dict[str, Any] | None) -> str:
+    if intent is None:
+        return ""
+    norm = validate_creative_intent(intent)
+    return "" if not any(norm.values()) else sha256_text(stable_json(norm))
+
+
+def publication_digest(
+    storyboard_sha256: str,
+    adopted_pages: list[list[str]],
+    intent_sha256: str = "",
+) -> str:
+    payload: dict[str, Any] = {
+        "storyboard_sha256": storyboard_sha256,
+        "adopted_pages": adopted_pages,
+    }
+    if intent_sha256:
+        payload["intent_sha256"] = intent_sha256
+    return sha256_text(stable_json(payload))
