@@ -176,6 +176,8 @@ class WorkbenchApp:
             "messages": messages,
             "intent": self.chat.get_intent(work_id),
             "storyboard": storyboard,
+            "narrative_review": self.chat.get_narrative_review(work_id),
+            "work_review": self.chat.get_work_review(work_id),
             "pages": pages,
             "publication": self.chat.get_publication(work_id),
             "export_fingerprint": self.export.export_fingerprint(work_id),

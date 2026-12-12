@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import struct
+import threading
 from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
@@ -30,6 +31,7 @@ from .models import (
     DEFAULT_PROJECT_SETTINGS,
     SUBTITLE_DISPLAY_MODES,
     TITLE_DISPLAY_MODES,
+    adopted_pages_fingerprint,
     creative_intent_sha256,
     is_empty_creative_intent,
     page_display_marks,
@@ -309,6 +311,42 @@ def _msg_view(row: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _sanitize_editorial(
+    parsed: dict[str, Any], valid_page_keys: set[str], *, has_intent: bool,
+) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, val in parsed.items():
+        if key == "strengths":
+            out[key] = [s.strip() for s in val if isinstance(s, str) and s.strip()][:4]
+        elif key == "issues":
+            clean_issues: list[dict[str, Any]] = []
+            for item in val[:3]:
+                seen_pks: set[str] = set()
+                filtered_pks: list[str] = []
+                for pk in item.get("affected_pages") or []:
+                    if pk in valid_page_keys and pk not in seen_pks:
+                        seen_pks.add(pk)
+                        filtered_pks.append(pk)
+                clean_issues.append({
+                    "id": item["id"].strip(),
+                    "category": item["category"],
+                    "where": item["where"].strip(),
+                    "affected_pages": filtered_pks,
+                    "problem": item["problem"].strip(),
+                    "evidence": item["evidence"].strip(),
+                    "reader_impact": item["reader_impact"].strip(),
+                    "minimal_fix": item["minimal_fix"].strip(),
+                })
+            out[key] = clean_issues
+        elif isinstance(val, str):
+            out[key] = val.strip()
+        else:
+            out[key] = val
+    if not has_intent:
+        out["intent_alignment"] = "no_intent"
+    return out
+
+
 class ChatService:
     """Manage streaming discussions, editable storyboards, and mix-and-match publication copy."""
 
@@ -318,6 +356,8 @@ class ChatService:
         self.db = db
         self.backend = backend
         self._emit = emit or (lambda _ev, _pl: None)
+        self._review_lock = threading.RLock()
+        self._review_inflight: set[tuple[str, str]] = set()
 
     def _require_work(self, work_id: str) -> dict[str, Any]:
         if (row := self.db.query_one("SELECT * FROM works WHERE id = ? AND deleted_at IS NULL", (work_id,))) is None:
@@ -985,3 +1025,357 @@ class ChatService:
             self._upsert_pub(work_id, pub, ts)
         self._emit("publication.updated", {"work_id": work_id})
         return self.get_publication(work_id)
+
+    def _acquire_review_slot(self, work_id: str, kind: str) -> None:
+        key = (work_id, kind)
+        with self._review_lock:
+            if key in self._review_inflight:
+                label = "整篇叙事审查" if kind == "narrative" else "整篇成稿复核"
+                raise ConflictError(f"当前作品正在执行{label}，请等待完成后再试。")
+            self._review_inflight.add(key)
+
+    def _release_review_slot(self, work_id: str, kind: str) -> None:
+        with self._review_lock:
+            self._review_inflight.discard((work_id, kind))
+
+    def _review_state_snapshot(self, work_id: str) -> dict[str, Any]:
+        work = self._require_work(work_id)
+        ps = None
+        if work["project_id"] and (
+            proj := self.db.query_one(
+                "SELECT settings_json FROM projects WHERE id = ? AND deleted_at IS NULL",
+                (work["project_id"],),
+            )
+        ):
+            ps = _parse_ps(proj["settings_json"])
+        sb_rev = int(work.get("active_storyboard_rev") or 0)
+        sb_row = (
+            self.db.query_one(
+                "SELECT revision, spec_json, content_sha256 FROM storyboards WHERE work_id = ? AND revision = ?",
+                (work_id, sb_rev),
+            )
+            if sb_rev > 0
+            else None
+        )
+        spec = validate_storyboard(json.loads(sb_row["spec_json"])) if sb_row else None
+        sb_sha = (sb_row["content_sha256"] or storyboard_sha256(spec)) if (sb_row and spec) else ""
+        marks = page_display_marks(spec) if spec else {}
+
+        intent_rev = int(work.get("active_intent_rev") or 0)
+        intent_row = (
+            self.db.query_one(
+                "SELECT revision, intent_json, content_sha256 FROM work_intents WHERE work_id = ? AND revision = ?",
+                (work_id, intent_rev),
+            )
+            if intent_rev > 0
+            else None
+        )
+        creative_intent: dict[str, Any] | None = None
+        intent_sha = ""
+        if intent_row is not None:
+            parsed_intent = validate_creative_intent(json.loads(intent_row["intent_json"]))
+            if not is_empty_creative_intent(parsed_intent):
+                creative_intent = parsed_intent
+                intent_sha = intent_row["content_sha256"] or creative_intent_sha256(parsed_intent)
+
+        adopted_rows = self.db.query_all(
+            "SELECT p.page_key, p.role, p.sort_order, p.adopted_candidate_id AS candidate_id, "
+            "c.manuscript_sha256, c.image_path, c.image_sha256 "
+            "FROM pages p JOIN candidates c ON c.id = p.adopted_candidate_id AND c.work_id = p.work_id "
+            "WHERE p.work_id = ? AND p.adopted_candidate_id IS NOT NULL "
+            "ORDER BY p.sort_order ASC, p.page_key ASC",
+            (work_id,),
+        )
+        adopted_in_order: list[dict[str, Any]] = []
+        inspected_pages: list[dict[str, Any]] = []
+        missing_pages: list[dict[str, Any]] = []
+        stale_pages: list[dict[str, Any]] = []
+        if spec is not None:
+            by_key = {r["page_key"]: r for r in adopted_rows}
+            for page in spec["pages"]:
+                pk = page["page_key"]
+                mark = marks[pk]
+                role = page["role"]
+                if (ar := by_key.get(pk)) is not None:
+                    is_stale = ar["manuscript_sha256"] != page_manuscript_sha256(spec, pk)
+                    adopted_in_order.append(ar)
+                    inspected_pages.append({
+                        "page_key": pk,
+                        "page_mark": mark,
+                        "role": role,
+                        "candidate_id": ar["candidate_id"],
+                        "image_sha256": ar["image_sha256"],
+                        "stale": is_stale,
+                    })
+                    if is_stale:
+                        stale_pages.append({
+                            "page_key": pk,
+                            "page_mark": mark,
+                            "role": role,
+                            "candidate_id": ar["candidate_id"],
+                        })
+                else:
+                    missing_pages.append({"page_key": pk, "page_mark": mark, "role": role})
+        else:
+            adopted_in_order = adopted_rows
+
+        return {
+            "work": work,
+            "project_settings": ps,
+            "storyboard_rev": sb_rev,
+            "storyboard_sha256": sb_sha,
+            "spec": spec,
+            "intent_rev": intent_rev,
+            "intent_sha256": intent_sha,
+            "creative_intent": creative_intent,
+            "adopted_in_order": adopted_in_order,
+            "adopted_fingerprint": adopted_pages_fingerprint(adopted_in_order),
+            "inspected_pages": inspected_pages,
+            "missing_pages": missing_pages,
+            "stale_pages": stale_pages,
+        }
+
+    def _latest_review_row(self, work_id: str, kind: str) -> dict[str, Any] | None:
+        return self.db.query_one(
+            "SELECT * FROM work_reviews WHERE work_id = ? AND kind = ? "
+            "ORDER BY created_at DESC, rowid DESC LIMIT 1",
+            (work_id, kind),
+        )
+
+    def _review_view(
+        self, row: dict[str, Any], cur_snap: dict[str, Any], *, reused: bool = False,
+    ) -> dict[str, Any]:
+        kind = row["kind"]
+        stale_reasons: list[str] = []
+        if row["storyboard_sha256"] != cur_snap["storyboard_sha256"]:
+            stale_reasons.append("分镜已更新")
+        if row["intent_sha256"] != cur_snap["intent_sha256"]:
+            stale_reasons.append("创作意图已更新")
+        if kind == "finished" and row["adopted_fingerprint"] != cur_snap["adopted_fingerprint"]:
+            stale_reasons.append("已采用画稿版本已变更")
+        view: dict[str, Any] = {
+            "id": row["id"],
+            "work_id": row["work_id"],
+            "kind": kind,
+            "status": row["status"],
+            "storyboard_rev": int(row["storyboard_rev"]),
+            "storyboard_sha256": row["storyboard_sha256"],
+            "intent_rev": int(row["intent_rev"]),
+            "intent_sha256": row["intent_sha256"],
+            "editorial": _jload_dict(row.get("editorial_json")) or {},
+            "stale": bool(stale_reasons),
+            "stale_reasons": stale_reasons,
+            "reused": reused,
+            "created_at": row["created_at"],
+        }
+        if kind == "narrative":
+            view["blind_read"] = _jload_dict(row.get("blind_read_json")) or {}
+        else:
+            view["adopted_fingerprint"] = row["adopted_fingerprint"] or ""
+            view["coverage"] = _jload_dict(row.get("blind_read_json")) or {}
+        return view
+
+    def get_narrative_review(self, work_id: str) -> dict[str, Any] | None:
+        snap = self._review_state_snapshot(work_id)
+        if (row := self._latest_review_row(work_id, "narrative")) is None:
+            return None
+        return self._review_view(row, snap, reused=False)
+
+    def run_narrative_review(
+        self, work_id: str, *, force: bool = False, task_id: str | None = None,
+    ) -> dict[str, Any]:
+        if not isinstance(force, bool):
+            _bad("参数 force 必须是布尔值。")
+        self._acquire_review_slot(work_id, "narrative")
+        try:
+            snap = self._review_state_snapshot(work_id)
+            if snap["spec"] is None:
+                _bad("请先生成或保存分镜，再发起整篇叙事审查。")
+            if (
+                not force
+                and (existing := self._latest_review_row(work_id, "narrative")) is not None
+                and existing["status"] == "ready"
+                and existing["storyboard_sha256"] == snap["storyboard_sha256"]
+                and existing["intent_sha256"] == snap["intent_sha256"]
+            ):
+                return self._review_view(existing, snap, reused=True)
+
+            settings = self.db.get_settings()
+            tid = task_id or new_id()
+            on_progress = self._progress_emitter(work_id, tid, "narrative_review")
+            work_dir = self._work_tmp_dir(work_id)
+
+            on_progress({"type": "progress", "phase": "blind_read", "message": "第一步：正在以陌生读者视角盲读整篇分镜…"})
+            blind_req = ExecutionRequest(
+                task_id=f"{tid}-blind",
+                operation="review",
+                prompt=prompts.blind_reader_prompt(snap["spec"]),
+                instructions=prompts.BLIND_READER_INSTRUCTIONS,
+                work_dir=work_dir,
+                output_schema=prompts.BLIND_READER_SCHEMA,
+                model=settings["model"] or None,
+                reasoning_effort=settings["reasoning_effort"],
+                stage_policy=policy_for("review"),
+                limits=limits_for("review"),
+            )
+            blind_read = validate_json_output(
+                self.backend.start(blind_req, on_progress).text,
+                prompts.BLIND_READER_SCHEMA,
+            )
+
+            on_progress({"type": "progress", "phase": "editorial", "message": "第二步：正在对照创作意图与盲读反馈做编辑审查…"})
+            editorial_req = ExecutionRequest(
+                task_id=f"{tid}-editorial",
+                operation="review",
+                prompt=prompts.narrative_editorial_prompt(
+                    snap["spec"], blind_read, creative_intent=snap["creative_intent"],
+                ),
+                instructions=prompts.compose_instructions(
+                    settings["system_prompt"], settings["personal_prompt"], snap["project_settings"],
+                ),
+                work_dir=work_dir,
+                output_schema=prompts.NARRATIVE_EDITORIAL_SCHEMA,
+                model=settings["model"] or None,
+                reasoning_effort=settings["reasoning_effort"],
+                stage_policy=policy_for("review"),
+                limits=limits_for("review"),
+            )
+            raw_editorial = validate_json_output(
+                self.backend.start(editorial_req, on_progress).text,
+                prompts.NARRATIVE_EDITORIAL_SCHEMA,
+            )
+            valid_keys = {p["page_key"] for p in snap["spec"]["pages"]}
+            editorial = _sanitize_editorial(
+                raw_editorial, valid_keys, has_intent=snap["creative_intent"] is not None,
+            )
+
+            on_progress({"type": "progress", "phase": "saving", "message": "正在保存整篇叙事审查结果…"})
+            rid, ts = new_id(), now_iso()
+            with self.db.transaction():
+                self._require_work(work_id)
+                self.db.execute(
+                    "INSERT INTO work_reviews(id, work_id, kind, storyboard_rev, storyboard_sha256, "
+                    "intent_rev, intent_sha256, adopted_fingerprint, blind_read_json, editorial_json, status, created_at) "
+                    "VALUES(?, ?, 'narrative', ?, ?, ?, ?, '', ?, ?, 'ready', ?)",
+                    (
+                        rid, work_id, snap["storyboard_rev"], snap["storyboard_sha256"],
+                        snap["intent_rev"], snap["intent_sha256"],
+                        stable_json(blind_read), stable_json(editorial), ts,
+                    ),
+                )
+                self.db.execute("UPDATE works SET updated_at = ? WHERE id = ?", (ts, work_id))
+                row = self.db.query_one("SELECT * FROM work_reviews WHERE id = ?", (rid,))
+            assert row is not None
+            cur_snap = self._review_state_snapshot(work_id)
+            view = self._review_view(row, cur_snap, reused=False)
+            self._emit("review.updated", {"work_id": work_id, "kind": "narrative"})
+            return view
+        finally:
+            self._release_review_slot(work_id, "narrative")
+
+    def get_work_review(self, work_id: str) -> dict[str, Any] | None:
+        snap = self._review_state_snapshot(work_id)
+        if (row := self._latest_review_row(work_id, "finished")) is None:
+            return None
+        return self._review_view(row, snap, reused=False)
+
+    def run_work_review(
+        self, work_id: str, *, force: bool = False, task_id: str | None = None,
+    ) -> dict[str, Any]:
+        if not isinstance(force, bool):
+            _bad("参数 force 必须是布尔值。")
+        self._acquire_review_slot(work_id, "finished")
+        try:
+            snap = self._review_state_snapshot(work_id)
+            if snap["spec"] is None:
+                _bad("请先生成或保存分镜并采用至少 1 页成稿，再发起整篇成稿复核。")
+            if not snap["adopted_in_order"]:
+                _bad("当前作品还没有已采用的成稿页面，请先至少采用 1 页画稿后再复核。")
+
+            image_paths: list[Path] = []
+            for item in snap["adopted_in_order"]:
+                img_path = self.db.safe_path(item["image_path"])
+                if not img_path.is_file():
+                    raise NotFoundError(f"页面「{item['page_key']}」的已采用画稿文件缺失，请重新绘制或切换版本。")
+                if sha256_bytes(img_path.read_bytes()) != item["image_sha256"]:
+                    _bad(f"页面「{item['page_key']}」的已采用画稿文件校验失败，请重新绘制该页。")
+                image_paths.append(img_path)
+
+            if (
+                not force
+                and (existing := self._latest_review_row(work_id, "finished")) is not None
+                and existing["status"] == "ready"
+                and existing["storyboard_sha256"] == snap["storyboard_sha256"]
+                and existing["intent_sha256"] == snap["intent_sha256"]
+                and existing["adopted_fingerprint"] == snap["adopted_fingerprint"]
+            ):
+                return self._review_view(existing, snap, reused=True)
+
+            settings = self.db.get_settings()
+            tid = task_id or new_id()
+            on_progress = self._progress_emitter(work_id, tid, "work_review")
+            on_progress({
+                "type": "progress",
+                "phase": "reviewing",
+                "message": f"正在审阅 {len(image_paths)} 张已采用成稿并核对整篇一致性…",
+            })
+            req = ExecutionRequest(
+                task_id=tid,
+                operation="review",
+                prompt=prompts.work_finished_review_prompt(
+                    snap["spec"],
+                    snap["inspected_pages"],
+                    snap["missing_pages"],
+                    snap["stale_pages"],
+                    creative_intent=snap["creative_intent"],
+                ),
+                instructions=prompts.compose_instructions(
+                    settings["system_prompt"], settings["personal_prompt"], snap["project_settings"],
+                ),
+                work_dir=self._work_tmp_dir(work_id),
+                images=tuple(image_paths),
+                output_schema=prompts.WORK_FINISHED_REVIEW_SCHEMA,
+                model=settings["model"] or None,
+                reasoning_effort=settings["reasoning_effort"],
+                stage_policy=policy_for("review"),
+                limits=limits_for("review"),
+            )
+            raw_editorial = validate_json_output(
+                self.backend.start(req, on_progress).text,
+                prompts.WORK_FINISHED_REVIEW_SCHEMA,
+            )
+            valid_keys = {p["page_key"] for p in snap["spec"]["pages"]}
+            editorial = _sanitize_editorial(
+                raw_editorial, valid_keys, has_intent=snap["creative_intent"] is not None,
+            )
+            coverage = {
+                "inspected_pages": snap["inspected_pages"],
+                "missing_pages": snap["missing_pages"],
+                "stale_pages": snap["stale_pages"],
+                "inspected_count": len(snap["inspected_pages"]),
+                "total_pages": len(snap["spec"]["pages"]),
+            }
+
+            on_progress({"type": "progress", "phase": "saving", "message": "正在保存整篇成稿复核结果…"})
+            rid, ts = new_id(), now_iso()
+            with self.db.transaction():
+                self._require_work(work_id)
+                self.db.execute(
+                    "INSERT INTO work_reviews(id, work_id, kind, storyboard_rev, storyboard_sha256, "
+                    "intent_rev, intent_sha256, adopted_fingerprint, blind_read_json, editorial_json, status, created_at) "
+                    "VALUES(?, ?, 'finished', ?, ?, ?, ?, ?, ?, ?, 'ready', ?)",
+                    (
+                        rid, work_id, snap["storyboard_rev"], snap["storyboard_sha256"],
+                        snap["intent_rev"], snap["intent_sha256"], snap["adopted_fingerprint"],
+                        stable_json(coverage), stable_json(editorial), ts,
+                    ),
+                )
+                self.db.execute("UPDATE works SET updated_at = ? WHERE id = ?", (ts, work_id))
+                row = self.db.query_one("SELECT * FROM work_reviews WHERE id = ?", (rid,))
+            assert row is not None
+            cur_snap = self._review_state_snapshot(work_id)
+            view = self._review_view(row, cur_snap, reused=False)
+            self._emit("review.updated", {"work_id": work_id, "kind": "finished"})
+            return view
+        finally:
+            self._release_review_slot(work_id, "finished")

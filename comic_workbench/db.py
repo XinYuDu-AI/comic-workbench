@@ -178,6 +178,20 @@ _SCHEMA_STMTS: tuple[str, ...] = (
         created_at TEXT NOT NULL,
         UNIQUE(work_id, revision)
     )""",
+    """CREATE TABLE IF NOT EXISTS work_reviews (
+        id TEXT PRIMARY KEY,
+        work_id TEXT NOT NULL REFERENCES works(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL CHECK(kind IN ('narrative','finished')),
+        storyboard_rev INTEGER NOT NULL DEFAULT 0,
+        storyboard_sha256 TEXT NOT NULL DEFAULT '',
+        intent_rev INTEGER NOT NULL DEFAULT 0,
+        intent_sha256 TEXT NOT NULL DEFAULT '',
+        adopted_fingerprint TEXT NOT NULL DEFAULT '',
+        blind_read_json TEXT NOT NULL DEFAULT '{}',
+        editorial_json TEXT NOT NULL DEFAULT '{}',
+        status TEXT NOT NULL DEFAULT 'ready',
+        created_at TEXT NOT NULL
+    )""",
     """CREATE TABLE IF NOT EXISTS publications (
         work_id TEXT PRIMARY KEY REFERENCES works(id) ON DELETE CASCADE,
         requirements TEXT NOT NULL DEFAULT '',
@@ -194,6 +208,7 @@ _SCHEMA_STMTS: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_messages_work ON messages(work_id, id)",
     "CREATE INDEX IF NOT EXISTS idx_storyboards_work ON storyboards(work_id, revision)",
     "CREATE INDEX IF NOT EXISTS idx_work_intents_work ON work_intents(work_id, revision)",
+    "CREATE INDEX IF NOT EXISTS idx_work_reviews_work_kind ON work_reviews(work_id, kind, created_at DESC)",
     "CREATE INDEX IF NOT EXISTS idx_pages_work ON pages(work_id, sort_order)",
     "CREATE INDEX IF NOT EXISTS idx_candidates_work_page ON candidates(work_id, page_key, created_at DESC)",
     "CREATE INDEX IF NOT EXISTS idx_jobs_work_status ON jobs(work_id, status, updated_at DESC)",

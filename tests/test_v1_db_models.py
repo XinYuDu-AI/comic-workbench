@@ -35,6 +35,8 @@ from comic_workbench.models import (
     REASONING_EFFORTS,
     SUBTITLE_DISPLAY_MODES,
     TITLE_DISPLAY_MODES,
+    adopted_pages_fingerprint,
+    build_reader_facing_storyboard,
     creative_intent_sha256,
     effective_page_header,
     effective_subtitle,
@@ -612,6 +614,113 @@ class TestModels(unittest.TestCase):
         self.assertNotEqual(with_intent_1, legacy_hash)
         self.assertNotEqual(with_intent_1, with_intent_3)
 
+    def test_build_reader_facing_storyboard_and_adopted_pages_fingerprint(self) -> None:
+        spec = {
+            **_sample_spec(),
+            "title_display": "first_page",
+            "subtitle_display": "page_override",
+            "core_question": "隐藏核心问题_绝不能出现在盲读视图",
+            "art_direction": "隐藏画风内部设定_绝不能出现在盲读视图",
+            "characters": [{"name": "阿哲", "appearance": "隐藏角色内部外观设定"}],
+            "pages": [
+                {
+                    **_sample_spec()["pages"][0],
+                    "purpose": "隐藏第一页创作目的_绝不能出现在盲读视图",
+                },
+                {
+                    **_sample_spec()["pages"][1],
+                    "purpose": "隐藏第二页创作目的_绝不能出现在盲读视图",
+                },
+                {
+                    "page_key": "a1",
+                    "role": "appendix",
+                    "page_label": "总结附页",
+                    "purpose": "隐藏附页创作目的_绝不能出现在盲读视图",
+                    "panels": [{"scene": "附页回顾图"}],
+                },
+            ],
+        }
+        view = build_reader_facing_storyboard(spec)
+        self.assertEqual(set(view.keys()), {"pages"})
+        self.assertEqual([p["page_key"] for p in view["pages"]], ["p1", "p2", "a1"])
+        expected_page_keys = {
+            "page_key", "role", "page_mark", "visible_title", "visible_subtitles", "footer", "panels",
+        }
+        expected_panel_keys = {
+            "panel", "scene", "shot_focus", "dialogue", "interface_label", "screen_text", "diagram",
+        }
+        for page in view["pages"]:
+            self.assertEqual(set(page.keys()), expected_page_keys)
+            for idx, panel in enumerate(page["panels"], 1):
+                self.assertEqual(set(panel.keys()), expected_panel_keys)
+                self.assertEqual(panel["panel"], idx)
+        self.assertEqual(view["pages"][0]["page_mark"], "1/2")
+        self.assertEqual(view["pages"][0]["visible_title"], "为什么缓存会穿透")
+        self.assertEqual(view["pages"][0]["visible_subtitles"], ["三分钟看懂空值查询"])
+        self.assertEqual(view["pages"][1]["page_mark"], "2/2")
+        self.assertEqual(view["pages"][1]["visible_title"], "")
+        self.assertEqual(view["pages"][1]["visible_subtitles"], ["两种常见解法对比"])
+        self.assertEqual(view["pages"][2]["page_mark"], "总结附页")
+        self.assertEqual(view["pages"][2]["visible_title"], "")
+
+        serialized = stable_json(view)
+        for forbidden in (
+            "core_question",
+            "purpose",
+            "art_direction",
+            "characters",
+            "隐藏核心问题",
+            "隐藏第一页创作目的",
+            "隐藏第二页创作目的",
+            "隐藏附页创作目的",
+            "隐藏画风内部设定",
+            "隐藏角色内部外观设定",
+        ):
+            self.assertNotIn(forbidden, serialized)
+
+        # Hidden title/subtitle modes must not leak spec title/subtitle into reader view
+        hidden_hdr = {
+            **spec,
+            "title": "不可见内部标题",
+            "subtitle": "不可见内部副标题",
+            "title_display": "none",
+            "subtitle_display": "none",
+        }
+        hidden_serialized = stable_json(build_reader_facing_storyboard(hidden_hdr))
+        self.assertNotIn("不可见内部标题", hidden_serialized)
+        self.assertNotIn("不可见内部副标题", hidden_serialized)
+
+        # Detached copy: mutating view does not affect spec
+        view["pages"][0]["panels"][0]["dialogue"][0]["text"] = "被改写"
+        self.assertEqual(spec["pages"][0]["panels"][0]["dialogue"][0]["text"], "缓存命中率怎么掉到 10% 了？")
+
+        # adopted_pages_fingerprint: empty -> "", deterministic, order/candidate/image sensitive
+        self.assertEqual(adopted_pages_fingerprint([]), "")
+        items_a = [
+            {"page_key": "p1", "candidate_id": "c1", "image_sha256": "sha1"},
+            {"page_key": "p2", "candidate_id": "c2", "image_sha256": "sha2"},
+        ]
+        fp1 = adopted_pages_fingerprint(items_a)
+        self.assertEqual(len(fp1), 64)
+        self.assertEqual(fp1, adopted_pages_fingerprint(list(items_a)))
+        # Switching candidate_id even with identical image_sha256 changes fingerprint
+        self.assertNotEqual(
+            fp1,
+            adopted_pages_fingerprint([
+                {"page_key": "p1", "candidate_id": "c1-alt", "image_sha256": "sha1"},
+                {"page_key": "p2", "candidate_id": "c2", "image_sha256": "sha2"},
+            ]),
+        )
+        # Reordering pages or changing image_sha256 changes fingerprint
+        self.assertNotEqual(fp1, adopted_pages_fingerprint(list(reversed(items_a))))
+        self.assertNotEqual(
+            fp1,
+            adopted_pages_fingerprint([
+                {"page_key": "p1", "candidate_id": "c1", "image_sha256": "sha1-new"},
+                {"page_key": "p2", "candidate_id": "c2", "image_sha256": "sha2"},
+            ]),
+        )
+
 
 class TestDatabase(unittest.TestCase):
     def setUp(self) -> None:
@@ -656,10 +765,15 @@ class TestDatabase(unittest.TestCase):
             }
             expected = {
                 "schema_meta", "settings", "projects", "reference_images", "works",
-                "messages", "storyboards", "work_intents", "pages", "candidates", "jobs", "calls",
-                "publications",
+                "messages", "storyboards", "work_intents", "work_reviews", "pages",
+                "candidates", "jobs", "calls", "publications",
             }
             self.assertTrue(expected.issubset(tables))
+            indexes = {
+                r["name"]
+                for r in db.query_all("SELECT name FROM sqlite_master WHERE type='index'")
+            }
+            self.assertIn("idx_work_reviews_work_kind", indexes)
             work_cols = {r["name"] for r in db.query_all("PRAGMA table_info(works)")}
             self.assertIn("active_intent_rev", work_cols)
             db.update_settings({"model": "gpt-5.4"}, expected_revision=1)
@@ -786,6 +900,12 @@ class TestDatabase(unittest.TestCase):
                     "VALUES(?,?,?,?,?,?)",
                     (wid, 1, "manual", '{"core_question":"测试"}', "abc", ts),
                 )
+                db.execute(
+                    "INSERT INTO work_reviews(id,work_id,kind,storyboard_rev,storyboard_sha256,"
+                    "intent_rev,intent_sha256,adopted_fingerprint,blind_read_json,editorial_json,status,created_at) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (new_id(), wid, "narrative", 1, "sbsha", 1, "intsha", "", "{}", "{}", "ready", ts),
+                )
 
             msgs = db.query_all("SELECT content FROM messages WHERE work_id = ?", (wid,))
             self.assertEqual([m["content"] for m in msgs], ["保留消息"])
@@ -807,6 +927,11 @@ class TestDatabase(unittest.TestCase):
                     "INSERT INTO messages(work_id,role,content,created_at) VALUES(?,?,?,?)",
                     (wid, "invalid_role", "bad", ts),
                 )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO work_reviews(id,work_id,kind,created_at) VALUES(?,?,?,?)",
+                    (new_id(), wid, "invalid_kind", ts),
+                )
             self.assertTrue(issubclass(NotFoundError, ValueError))
 
             # Deleting project sets work.project_id = NULL
@@ -814,9 +939,9 @@ class TestDatabase(unittest.TestCase):
             w = db.query_one("SELECT project_id FROM works WHERE id = ?", (wid,))
             self.assertEqual(w, {"project_id": None})
 
-            # Deleting work cascades to messages, jobs, calls, publications, work_intents
+            # Deleting work cascades to messages, jobs, calls, publications, work_intents, work_reviews
             db.execute("DELETE FROM works WHERE id = ?", (wid,))
-            for tbl in ("messages", "jobs", "calls", "publications", "work_intents"):
+            for tbl in ("messages", "jobs", "calls", "publications", "work_intents", "work_reviews"):
                 self.assertEqual(db.query_all(f"SELECT * FROM {tbl}"), [])
         finally:
             db.close()
@@ -1193,11 +1318,16 @@ class TestDatabase(unittest.TestCase):
             self.assertIn("active_intent_rev", work_cols)
             tables = {r["name"] for r in db.query_all("SELECT name FROM sqlite_master WHERE type='table'")}
             self.assertIn("work_intents", tables)
+            self.assertIn("work_reviews", tables)
+            indexes = {r["name"] for r in db.query_all("SELECT name FROM sqlite_master WHERE type='index'")}
+            self.assertIn("idx_work_reviews_work_kind", indexes)
             w_row = db.query_one("SELECT title, materials, active_intent_rev FROM works WHERE id = 'w-legacy'")
             self.assertEqual(w_row, {"title": "旧版1.0.1作品", "materials": "旧参考资料", "active_intent_rev": 0})
 
             chat = ChatService(db, _StubBackend())
             exp = ExportService(db)
+            self.assertIsNone(chat.get_narrative_review("w-legacy"))
+            self.assertIsNone(chat.get_work_review("w-legacy"))
             intent_view = chat.get_intent("w-legacy")
             self.assertEqual(intent_view["revision"], 0)
             self.assertTrue(intent_view["is_empty"])

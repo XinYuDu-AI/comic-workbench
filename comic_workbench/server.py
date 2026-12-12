@@ -288,6 +288,10 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                 return (lambda p: app.chat.generate_storyboard(wid, _opt_str(p, "instruction", ""))), MAX_BODY, True
             case ["api", "works", wid, "storyboard", "pages", pk, "rewrite"]:
                 return (lambda p: app.chat.rewrite_page(wid, pk, _req_str(p, "instruction"))), MAX_BODY, False
+            case ["api", "works", wid, "narrative-review", "run"]:
+                return (lambda p: app.chat.run_narrative_review(wid, force=_opt_bool(p, "force", False))), MAX_BODY, True
+            case ["api", "works", wid, "work-review", "run"]:
+                return (lambda p: app.chat.run_work_review(wid, force=_opt_bool(p, "force", False))), MAX_BODY, True
             case ["api", "works", wid, "draw"]:
                 return (lambda p: app.pipeline.start_draw(wid, page_keys=_opt_str_list(p, "page_keys", None), request_id=_opt_str(p, "request_id", ""))), MAX_BODY, True
             case ["api", "works", wid, "pages", pk, "revise"]:

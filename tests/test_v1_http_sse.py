@@ -117,6 +117,9 @@ class FakeHTTPBackend(ExecutionBackend):
         self.interaction_answer: dict[str, Any] | None = None
         self.cancelled_tasks: set[str] = set()
         self.text_read_mismatch = False
+        self.block_review_event: threading.Event | None = None
+        self.review_started_event: threading.Event | None = None
+        self.last_work_review_images: tuple[Path, ...] = ()
 
     def probe(self) -> dict[str, Any]:
         return {
@@ -248,6 +251,51 @@ class FakeHTTPBackend(ExecutionBackend):
             return ExecutionResult(text=json.dumps(obs, ensure_ascii=False))
         if op == "review":
             props = (request.output_schema or {}).get("properties") or {}
+            if self.review_started_event is not None:
+                self.review_started_event.set()
+            if self.block_review_event is not None:
+                self.block_review_event.wait(timeout=5.0)
+            if "perceived_story" in props:
+                on_event({"type": "progress", "phase": "thinking", "message": "正在盲读整篇分镜…"})
+                payload = {
+                    "perceived_story": "工程师通过 HTTP 与 SSE 建立实时连接。",
+                    "opening_question": "HTTP 与 SSE 如何协作？",
+                    "question_answered": "yes",
+                    "answer_evidence": "page-1 展示了 200 OK 与请求响应流。",
+                    "confusing_jumps": [],
+                    "missing_links": [],
+                    "without_slogan_clear": "yes",
+                    "without_slogan_note": "画面终端清晰展示连接成功。",
+                    "reader_takeaway": "理解请求与推送配合。",
+                    "drop_off_pages": [],
+                }
+                return ExecutionResult(text=json.dumps(payload, ensure_ascii=False))
+            if "narrative_coherence_summary" in props:
+                on_event({"type": "progress", "phase": "thinking", "message": "正在对照创作意图审查…"})
+                payload = {
+                    "verdict": "pass",
+                    "narrative_coherence": "pass",
+                    "narrative_coherence_summary": "整篇叙事清晰连贯。",
+                    "intent_alignment": "pass",
+                    "intent_alignment_summary": "与已确认创作意图保持一致。",
+                    "summary": "叙事连贯且紧扣创作意图，可直接进入绘制。",
+                    "strengths": ["终端画面直观易懂。"],
+                    "issues": [],
+                }
+                return ExecutionResult(text=json.dumps(payload, ensure_ascii=False))
+            if "visual_consistency" in props:
+                self.last_work_review_images = request.images
+                on_event({"type": "progress", "phase": "thinking", "message": "正在核查已采用成稿图片…"})
+                payload = {
+                    "verdict": "pass",
+                    "narrative_coherence": "pass",
+                    "intent_alignment": "pass",
+                    "visual_consistency": "pass",
+                    "summary": "整篇成稿图片视觉连贯，核心意图完整落地。",
+                    "strengths": ["角色与画风稳定统一。"],
+                    "issues": [],
+                }
+                return ExecutionResult(text=json.dumps(payload, ensure_ascii=False))
             if "positive_instruction" in props:
                 payload = {
                     "diagnosis": "第1格设备视角需要调整。",
@@ -713,6 +761,10 @@ class TestHTTPAuthSecurityAndStatic(unittest.TestCase):
             ("POST", f"/api/works/{wid}/intent/restore", {"revision": True}),
             ("POST", f"/api/works/{wid}/intent/restore", {"revision": 0}),
             ("POST", f"/api/works/{wid}/storyboard/pages/page-1/rewrite", {"instruction": None}),
+            ("POST", f"/api/works/{wid}/narrative-review/run", {"force": "yes"}),
+            ("POST", f"/api/works/{wid}/narrative-review/run", {"force": None}),
+            ("POST", f"/api/works/{wid}/work-review/run", {"force": "yes"}),
+            ("POST", f"/api/works/{wid}/work-review/run", {"force": 1}),
             ("POST", f"/api/works/{wid}/draw", {"request_id": 123}),
             ("POST", f"/api/works/{wid}/draw", {"request_id": None}),
             ("POST", f"/api/works/{wid}/draw", {"page_keys": "page-1"}),
@@ -1614,6 +1666,145 @@ class TestFullRESTFlowAndSSE(unittest.TestCase):
             self.assertEqual([e["source"] for e in intent_evs], ["manual", "manual", "restore"])
             progress_evs = [pl for name, pl in events if name == "chat.progress" and pl.get("kind") == "intent"]
             self.assertGreaterEqual(len(progress_evs), 1)
+        finally:
+            sse_sock.close()
+
+    def test_narrative_and_work_review_rest_sse_cache_staleness_and_conflict(self) -> None:
+        st, work = self.h.json_req("POST", "/api/works", {"title": "HTTP 整篇审查测试"})
+        self.assertEqual(st, 200)
+        wid = work["id"]
+
+        # GET /api/works/:wid initially exposes null narrative_review & work_review
+        st, detail0 = self.h.json_req("GET", f"/api/works/{wid}")
+        self.assertEqual(st, 200)
+        self.assertIsNone(detail0["narrative_review"])
+        self.assertIsNone(detail0["work_review"])
+
+        # Running reviews before storyboard / adopted pages returns 422
+        st, err_nr = self.h.json_req("POST", f"/api/works/{wid}/narrative-review/run", body=None)
+        self.assertEqual(st, 422)
+        self.assertIn("分镜", err_nr["error"])
+        st, err_wr = self.h.json_req("POST", f"/api/works/{wid}/work-review/run", body=None)
+        self.assertEqual(st, 422)
+        self.assertIn("error", err_wr)
+
+        # Save storyboard & confirmed intent; still reject work-review with 0 adopted pages
+        st, _ = self.h.json_req("PUT", f"/api/works/{wid}/storyboard", {"spec": sample_storyboard()})
+        self.assertEqual(st, 200)
+        st, _ = self.h.json_req(
+            "PUT",
+            f"/api/works/{wid}/intent",
+            {"intent": {"core_question": "HTTP 与 SSE 如何协作？"}, "expected_revision": 0},
+        )
+        self.assertEqual(st, 200)
+        st, err_wr0 = self.h.json_req("POST", f"/api/works/{wid}/work-review/run", {})
+        self.assertEqual(st, 422)
+        self.assertIn("成稿", err_wr0["error"])
+
+        sse_sock, sse_init = self._open_sse()
+        try:
+            # 1. Run narrative review (empty body allowed) -> 200, fresh
+            st, nr1 = self.h.json_req("POST", f"/api/works/{wid}/narrative-review/run", body=None)
+            self.assertEqual(st, 200)
+            self.assertEqual(nr1["kind"], "narrative")
+            self.assertFalse(nr1["reused"])
+            self.assertFalse(nr1["stale"])
+            self.assertEqual(nr1["editorial"]["verdict"], "pass")
+            self.assertIn("perceived_story", nr1["blind_read"])
+
+            # 2. Second run without changes -> cache hit (reused=True)
+            st, nr2 = self.h.json_req("POST", f"/api/works/{wid}/narrative-review/run", {})
+            self.assertEqual(st, 200)
+            self.assertTrue(nr2["reused"])
+            self.assertEqual(nr2["id"], nr1["id"])
+
+            # 3. Force rerun -> fresh
+            st, nr3 = self.h.json_req("POST", f"/api/works/{wid}/narrative-review/run", {"force": True})
+            self.assertEqual(st, 200)
+            self.assertFalse(nr3["reused"])
+            self.assertNotEqual(nr3["id"], nr1["id"])
+
+            # 4. Concurrent POST returns 409 Conflict
+            started, release = threading.Event(), threading.Event()
+            self.backend.review_started_event = started
+            self.backend.block_review_event = release
+            holder: dict[str, Any] = {}
+
+            def run_first() -> None:
+                holder["resp"] = self.h.json_req(
+                    "POST", f"/api/works/{wid}/narrative-review/run", {"force": True},
+                )
+
+            t = threading.Thread(target=run_first)
+            t.start()
+            self.assertTrue(started.wait(timeout=3.0))
+            st_409, body_409 = self.h.json_req("POST", f"/api/works/{wid}/narrative-review/run", {})
+            self.assertEqual(st_409, 409)
+            self.assertIn("error", body_409)
+            release.set()
+            t.join(timeout=5.0)
+            self.backend.review_started_event = None
+            self.backend.block_review_event = None
+            self.assertEqual(holder["resp"][0], 200)
+
+            # 5. Draw and adopt page-1, then run finished work review
+            st, draw_res = self.h.json_req("POST", f"/api/works/{wid}/draw", {"page_keys": ["page-1"]})
+            self.assertEqual(st, 200)
+            self.assertIn("id", draw_res)
+            self.assertTrue(self.h.app.pipeline.wait_active(timeout=5.0))
+            st, det = self.h.json_req("GET", f"/api/works/{wid}")
+            self.assertEqual(st, 200)
+            cands = det["pages"][0]["candidates"]
+            self.assertEqual(len(cands), 1)
+            cand_id = cands[0]["id"]
+            st, _ = self.h.json_req("POST", f"/api/works/{wid}/pages/page-1/adopt", {"candidate_id": cand_id})
+            self.assertEqual(st, 200)
+
+            st, wr1 = self.h.json_req("POST", f"/api/works/{wid}/work-review/run", body=None)
+            self.assertEqual(st, 200)
+            self.assertEqual(wr1["kind"], "finished")
+            self.assertFalse(wr1["reused"])
+            self.assertFalse(wr1["stale"])
+            self.assertEqual(wr1["editorial"]["visual_consistency"], "pass")
+            self.assertEqual(len(self.backend.last_work_review_images), 1)
+            self.assertTrue(self.backend.last_work_review_images[0].is_file())
+
+            # 6. GET /api/works/:wid aggregates both fresh reviews
+            st, detail_fresh = self.h.json_req("GET", f"/api/works/{wid}")
+            self.assertEqual(st, 200)
+            self.assertFalse(detail_fresh["narrative_review"]["stale"])
+            self.assertFalse(detail_fresh["work_review"]["stale"])
+
+            # 7. Updating intent marks BOTH narrative_review and work_review stale
+            st, _ = self.h.json_req(
+                "PUT",
+                f"/api/works/{wid}/intent",
+                {"intent": {"core_question": "更新后的核心问题"}, "expected_revision": 1},
+            )
+            self.assertEqual(st, 200)
+            st, detail_stale = self.h.json_req("GET", f"/api/works/{wid}")
+            self.assertEqual(st, 200)
+            self.assertTrue(detail_stale["narrative_review"]["stale"])
+            self.assertIn("创作意图已更新", detail_stale["narrative_review"]["stale_reasons"])
+            self.assertTrue(detail_stale["work_review"]["stale"])
+            self.assertIn("创作意图已更新", detail_stale["work_review"]["stale_reasons"])
+
+            # 8. Verify live SSE events for both reviews (chat.progress + review.updated)
+            events, _ = read_sse_events(
+                sse_sock,
+                initial=sse_init,
+                stop_after=lambda evs, _c: (
+                    any(n == "review.updated" and pl.get("kind") == "narrative" for n, pl in evs)
+                    and any(n == "review.updated" and pl.get("kind") == "finished" for n, pl in evs)
+                ),
+                timeout=3.0,
+            )
+            rev_kinds = [pl["kind"] for n, pl in events if n == "review.updated" and pl.get("work_id") == wid]
+            self.assertIn("narrative", rev_kinds)
+            self.assertIn("finished", rev_kinds)
+            prog_kinds = {pl["kind"] for n, pl in events if n == "chat.progress" and pl.get("work_id") == wid}
+            self.assertIn("narrative_review", prog_kinds)
+            self.assertIn("work_review", prog_kinds)
         finally:
             sse_sock.close()
 

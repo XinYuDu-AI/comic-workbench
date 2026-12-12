@@ -11,6 +11,7 @@ from .models import (
     MAX_STORYBOARD_PAGES,
     SUBTITLE_DISPLAY_MODES,
     TITLE_DISPLAY_MODES,
+    build_reader_facing_storyboard,
     effective_page_header,
     is_empty_creative_intent,
     page_display_marks,
@@ -130,6 +131,88 @@ _CREATIVE_INTENT_SCHEMA: dict[str, Any] = _obj({
 INTENT_EXTRACT_SCHEMA: dict[str, Any] = _obj({
     'intent': _CREATIVE_INTENT_SCHEMA,
     'note': _s(600),
+})
+BLIND_READER_INSTRUCTIONS = (
+    '你是一位第一次看到这篇漫画的普通好奇读者，对作者的创作意图、背景讨论和内部设定一无所知。'
+    '请只根据眼前实际能看到的每一页画面描述、标题、对白、屏幕文字与示意图如实作答，不要脑补画外未交代的信息。'
+    '请保持客观平实：如果故事读起来清楚顺畅，就如实肯定；不要为了显得专业而强行挑错或吹毛求疵。'
+    '不要调用任何工具、不要绘图、不要运行命令，只输出符合给定 Schema 的严格 JSON。'
+)
+BLIND_READER_SCHEMA: dict[str, Any] = _obj({
+    'perceived_story': _s(1000, True),
+    'opening_question': _s(400),
+    'question_answered': {'type': 'string', 'enum': ['yes', 'partial', 'no']},
+    'answer_evidence': _s(600),
+    'confusing_jumps': _arr(_obj({
+        'page_key': _s(24, True),
+        'description': _s(400, True),
+        'evidence': _s(400, True),
+    }), hi=10),
+    'missing_links': _arr(_obj({
+        'page_keys': _arr(_s(24, True), lo=1, hi=6),
+        'description': _s(400, True),
+        'evidence': _s(400, True),
+    }), hi=10),
+    'without_slogan_clear': {'type': 'string', 'enum': ['yes', 'partial', 'no']},
+    'without_slogan_note': _s(600),
+    'reader_takeaway': _s(600, True),
+    'drop_off_pages': _arr(_obj({
+        'page_key': _s(24, True),
+        'reason': _s(400, True),
+    }), hi=10),
+})
+_NARRATIVE_ISSUE_CATEGORIES = [
+    'narrative_gap',
+    'intent_drift',
+    'unanswered_question',
+    'slogan_leap',
+    'pacing_drop',
+    'title_mismatch',
+    'other',
+]
+_FINISHED_ISSUE_CATEGORIES = [
+    'intent_lost_in_drawing',
+    'character_drift',
+    'style_drift',
+    'missing_contrast',
+    'narrative_gap',
+    'title_mismatch',
+    'readability',
+    'other',
+]
+
+
+def _review_issue_schema(categories: list[str]) -> dict[str, Any]:
+    return _obj({
+        'id': _s(40, True),
+        'category': {'type': 'string', 'enum': categories},
+        'where': _s(120, True),
+        'affected_pages': _arr(_s(24, True), hi=MAX_STORYBOARD_PAGES),
+        'problem': _s(500, True),
+        'evidence': _s(500, True),
+        'reader_impact': _s(500, True),
+        'minimal_fix': _s(600, True),
+    })
+
+
+NARRATIVE_EDITORIAL_SCHEMA: dict[str, Any] = _obj({
+    'verdict': {'type': 'string', 'enum': ['pass', 'suggest_changes']},
+    'narrative_coherence': {'type': 'string', 'enum': ['pass', 'needs_attention']},
+    'narrative_coherence_summary': _s(500, True),
+    'intent_alignment': {'type': 'string', 'enum': ['pass', 'drifted', 'no_intent']},
+    'intent_alignment_summary': _s(500, True),
+    'summary': _s(800, True),
+    'strengths': _arr(_s(300, True), hi=4),
+    'issues': _arr(_review_issue_schema(_NARRATIVE_ISSUE_CATEGORIES), hi=3),
+})
+WORK_FINISHED_REVIEW_SCHEMA: dict[str, Any] = _obj({
+    'verdict': {'type': 'string', 'enum': ['pass', 'suggest_changes']},
+    'narrative_coherence': {'type': 'string', 'enum': ['pass', 'needs_attention']},
+    'intent_alignment': {'type': 'string', 'enum': ['pass', 'drifted', 'no_intent']},
+    'visual_consistency': {'type': 'string', 'enum': ['pass', 'needs_attention']},
+    'summary': _s(800, True),
+    'strengths': _arr(_s(300, True), hi=4),
+    'issues': _arr(_review_issue_schema(_FINISHED_ISSUE_CATEGORIES), hi=3),
 })
 
 
@@ -1022,4 +1105,108 @@ def publication_prompt(
         f'【作者附加发布要求】\n{r}' if (r := (requirements or '').strip()) else '',
         focus_block,
         f'【本轮整理要求（最高优先级，请严格落实）】\n{inst}' if (inst := (instruction or '').strip()) else '',
+    ])
+
+
+def blind_reader_prompt(storyboard: dict[str, Any]) -> str:
+    """Build strictly reader-facing blind-read prompt without creative intent, history, or page purpose."""
+    reader_view = build_reader_facing_storyboard(storyboard)
+    return _join([
+        ('请完全以“第一次读到这篇漫画的普通好奇读者”视角，从第一页按顺序读到最后一页，'
+         '只依据下方读者实际能看到的标题、副标题、画面场景、对白、屏幕文字与示意图作答，'
+         '只返回符合 Schema 的严格 JSON。不要调用任何工具、不要绘图、不要运行命令。'),
+        ('【请按以下 8 个问题如实反馈】\n'
+         '1. perceived_story：你读完后，觉得这篇漫画整体在讲什么故事或观点？\n'
+         '2. opening_question：开头有没有抛出让你好奇的问题？如果有，是什么？（没有可留空字符串）\n'
+         '3. question_answered 与 answer_evidence：后面的页面有没有真正回答这个开头问题（yes / partial / no）？请给出具体页面依据。\n'
+         '4. confusing_jumps：翻页或转场时，有没有让你觉得突兀、跳跃、不明白为什么突然换话题的地方？每条写出 page_key、description 与 evidence；若顺畅无跳跃请留空数组 []。\n'
+         '5. missing_links：页面之间、案例之间或因果推理里，有没有缺少关键过渡与逻辑衔接的地方？每条写出 page_keys、description 与 evidence；若衔接清楚请留空数组 []。\n'
+         '6. without_slogan_clear 与 without_slogan_note：如果遮掉结尾的口号、金句或总结句，只看前面展示的情节与例子，观点本身是否仍然清楚站得住（yes / partial / no）？请说明理由。\n'
+         '7. reader_takeaway：合上漫画后，你真正记住并带走的收获是什么？\n'
+         '8. drop_off_pages：哪几页最容易让你失去兴趣、觉得重复或想划走？没有可留空数组 []。\n'
+         '重要原则：如实作答，不要为了显得专业而强行挑错；读起来清楚顺畅就正常肯定，相关问题数组留空即可。'),
+        '【读者实际看到的漫画内容（按翻页顺序）】\n' + stable_json(reader_view),
+    ])
+
+
+def narrative_editorial_prompt(
+    storyboard: dict[str, Any],
+    blind_read: dict[str, Any],
+    creative_intent: dict[str, Any] | None = None,
+) -> str:
+    """Build step-2 editorial review prompt comparing blind-read observations against storyboard and confirmed intent."""
+    intent_text = _format_creative_intent(creative_intent)
+    intent_block = (
+        '【作者已确认的创作意图】\n' + intent_text
+        if intent_text else
+        '【作者已确认的创作意图】\n（作者当前尚未填写或确认创作意图；本轮 intent_alignment 必须填 "no_intent"，严禁自行编造创作意图。）'
+    )
+    return _join([
+        ('你是一位专业、克制的知识漫画编辑。请对照下方的「第一步：陌生读者盲读反馈」、「当前分镜」与「作者已确认的创作意图（如有）」，'
+         '给出清晰可执行的整篇叙事审查结论，只返回符合 Schema 的严格 JSON。不要调用任何工具、不要绘图、不要运行命令。'),
+        ('【核心审查原则】\n'
+         '- 叙事连贯性（narrative_coherence）与意图一致性（intent_alignment）必须分别独立评价，不可混为一谈：\n'
+         '  * 如果故事本身读起来顺畅连贯、因果清楚，但读者理解到的主题、核心观点或收束已经偏离作者已确认的创作意图（或漏掉必须保留的关键对照、触碰了排除方向），'
+         '必须标出 narrative_coherence="pass"、intent_alignment="drifted"、verdict="suggest_changes"，并在 issues 中明确指出偏离处与最小改法。\n'
+         '  * 如果主题方向吻合但跨页跳跃、因果断层、开头问题没接住或全靠结尾金句硬拔，必须标出 narrative_coherence="needs_attention"、verdict="suggest_changes"。\n'
+         '- 无已确认创作意图时：intent_alignment 必须填 "no_intent"，在 intent_alignment_summary 中如实说明未设创作意图，严禁替作者编造意图。\n'
+         '- 允许直接通过：如果叙事连贯且未偏离已确认意图，可以直接给 verdict="pass" 且 issues=[]；严禁使用百分制评分或机械打分。\n'
+         '- 聚焦高价值问题：issues 仅提炼 0 到 3 条最值得作者优先解决的实质问题（不堆砌细枝末节），每条必须给出基于盲读反馈或分镜的具体 evidence、对读者的实际影响（reader_impact）与可落地的最小改动建议（minimal_fix）；'
+         'affected_pages 只能填写当前分镜中实际存在的 page_key。strengths 最多列出 4 条真正成立的优点。'),
+        intent_block,
+        '【第一步：陌生读者盲读反馈】\n' + stable_json(blind_read),
+        '【当前分镜】\n' + stable_json(storyboard),
+    ])
+
+
+def work_finished_review_prompt(
+    storyboard: dict[str, Any],
+    inspected_pages: list[dict[str, Any]],
+    missing_pages: list[dict[str, Any]],
+    stale_pages: list[dict[str, Any]],
+    creative_intent: dict[str, Any] | None = None,
+) -> str:
+    """Build whole-work finished-image review prompt with explicit attachment mapping and coverage boundaries."""
+    intent_text = _format_creative_intent(creative_intent)
+    intent_block = (
+        '【作者已确认的创作意图】\n' + intent_text
+        if intent_text else
+        '【作者已确认的创作意图】\n（作者当前尚未填写或确认创作意图；本轮 intent_alignment 必须填 "no_intent"，严禁自行编造创作意图。）'
+    )
+    attached_lines = [
+        f'- 第 {idx} 张附图：页面 {item.get("page_key", "")}（页码：{item.get("page_mark", "")}，'
+        f'类型：{"附页" if item.get("role") == "appendix" else "正文页"}，'
+        f'{"已落后于当前分镜" if item.get("stale") else "与当前分镜一致"}）'
+        for idx, item in enumerate(inspected_pages, 1)
+    ]
+    missing_lines = [
+        f'- 页面 {item.get("page_key", "")}（页码：{item.get("page_mark", "")}）：尚未采用成稿图片（本轮未附图）'
+        for item in missing_pages
+    ]
+    stale_lines = [
+        f'- 页面 {item.get("page_key", "")}（页码：{item.get("page_mark", "")}）：当前采用画稿绘制自旧版分镜，可能与最新分镜文案或画面不完全一致'
+        for item in stale_pages
+    ]
+    return _join([
+        ('你是一位专业、克制的知识漫画主编。本轮已按阅读顺序直接附上该作品当前已采用的成稿图片，'
+         '请务必基于实际看到的每一张附图，对照分镜与已确认创作意图完成整篇成稿图片复核，只返回符合 Schema 的严格 JSON。不要调用任何工具、不要绘图、不要运行命令。'),
+        ('【成稿图片复核硬性准则】\n'
+         '- 诚实看图边界：只对你实际看到的附图做画面判断；对于下方列出的未采用/缺页页面，本轮未附其画稿，严禁假装已经看过或核查过这些页面的画面。\n'
+         '- 重点核查四个整篇维度：\n'
+         '  1. 分镜核心意图与关键对照是否在实际绘制中落地，有没有把关键机制、情绪反差或对照画丢、画弱或画偏（intent_lost_in_drawing / missing_contrast）；\n'
+         '  2. 跨页角色长相、年龄段、服饰与整体画风配色是否连贯统一（character_drift / style_drift）；\n'
+         '  3. 封面/首屏标题、副标题与整篇实际画出来的故事是否一致（title_mismatch）；\n'
+         '  4. 跨页叙事衔接与画面整体可读性（narrative_gap / readability）。\n'
+         '- 叙事连贯性（narrative_coherence）、意图一致性（intent_alignment）与视觉一致性（visual_consistency）分别独立评价；'
+         '无已确认创作意图时 intent_alignment 必须填 "no_intent"，严禁编造意图。\n'
+         '- 允许直接通过（verdict="pass" 且 issues=[]），严禁百分制评分；仅提炼 0 到 3 条最值得优先返工的实质问题（忽略不影响理解的极微细节），'
+         '每条须给出对应附图/页面的具体视觉证据（evidence）、读者影响（reader_impact）与最小返工建议（minimal_fix），affected_pages 仅填写当前分镜存在的 page_key。'),
+        intent_block,
+        '【已附上的成稿图片清单（按阅读顺序）】\n' + ('\n'.join(attached_lines) if attached_lines else '（无）'),
+        '【未采用/缺失成稿的页面】\n' + (
+            '\n'.join(missing_lines) + '\n（注意：上述页面未附图，严禁假装已核查其画稿。）'
+            if missing_lines else '全部页面均已采用成稿并随本轮附上。'
+        ),
+        '【已落后于当前分镜的采用页】\n' + ('\n'.join(stale_lines) if stale_lines else '无过期已采用页。'),
+        '【当前分镜原稿】\n' + stable_json(storyboard),
     ])

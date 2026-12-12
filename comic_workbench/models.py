@@ -439,3 +439,57 @@ def publication_digest(
     if intent_sha256:
         payload["intent_sha256"] = intent_sha256
     return sha256_text(stable_json(payload))
+
+
+def build_reader_facing_storyboard(spec: dict[str, Any]) -> dict[str, Any]:
+    """Return strictly reader-visible storyboard pages without hidden intent, core_question, or purpose."""
+    norm = validate_storyboard(spec)
+    marks = page_display_marks(norm)
+    pages: list[dict[str, Any]] = []
+    for page in norm["pages"]:
+        pk = page["page_key"]
+        hdr = effective_page_header(norm, pk)
+        panels: list[dict[str, Any]] = []
+        for idx, panel in enumerate(page["panels"], 1):
+            diag_rows = panel["diagram"].get("rows", []) if panel["diagram"] else []
+            panels.append({
+                "panel": idx,
+                "scene": panel["scene"],
+                "shot_focus": panel["shot_focus"],
+                "dialogue": [
+                    {"speaker": d["speaker"], "text": d["text"]}
+                    for d in panel["dialogue"]
+                ],
+                "interface_label": panel["interface_label"],
+                "screen_text": panel["screen_text"],
+                "diagram": (
+                    {"rows": [{"items": list(r["items"])} for r in diag_rows]}
+                    if diag_rows
+                    else {}
+                ),
+            })
+        pages.append({
+            "page_key": pk,
+            "role": page["role"],
+            "page_mark": marks[pk],
+            "visible_title": hdr["title"],
+            "visible_subtitles": list(hdr["subtitles"]),
+            "footer": norm["footer"],
+            "panels": panels,
+        })
+    return {"pages": pages}
+
+
+def adopted_pages_fingerprint(adopted_items: list[dict[str, Any]]) -> str:
+    """Compute a stable SHA-256 fingerprint over ordered [page_key, candidate_id, image_sha256] triples."""
+    if not adopted_items:
+        return ""
+    rows = [
+        [
+            str(item.get("page_key") or ""),
+            str(item.get("candidate_id") or ""),
+            str(item.get("image_sha256") or ""),
+        ]
+        for item in adopted_items
+    ]
+    return sha256_text(stable_json(rows))

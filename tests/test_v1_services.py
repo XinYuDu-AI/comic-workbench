@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import ast
+import inspect
 import io
 import json
 import sys
 import tempfile
+import threading
 import unittest
 import zipfile
 from collections.abc import Callable
@@ -1906,6 +1908,583 @@ class TestChatAndExportServices(BaseServiceTest):
         zip3, _ = self.export.export_zip(wid_a)
         with zipfile.ZipFile(io.BytesIO(zip3)) as zf:
             self.assertNotIn("creative_intent", json.loads(zf.read("report.json").decode("utf-8")))
+
+    def test_narrative_review_case1_fragmented_blind_read_isolation_and_editorial(self) -> None:
+        # Signature check: blind_reader_prompt accepts ONLY storyboard
+        sig = inspect.signature(prompts.blind_reader_prompt)
+        self.assertEqual(list(sig.parameters.keys()), ["storyboard"])
+        # No 100-point score fields in review schemas
+        for schema in (prompts.NARRATIVE_EDITORIAL_SCHEMA, prompts.WORK_FINISHED_REVIEW_SCHEMA):
+            for forbidden_key in ("score", "rating", "points"):
+                self.assertNotIn(forbidden_key, schema["properties"])
+
+        # Configure personal_prompt & project settings to verify Step 1 NEVER receives them
+        st0 = self.library.get_settings()
+        self.library.update_settings(
+            {"personal_prompt": "个人偏好_绝不可泄漏给盲读"}, expected_revision=st0["revision"],
+        )
+        proj = self.library.create_project(
+            "独立测试项目", settings={"characters": "项目设定_绝不可泄漏给盲读"},
+        )
+        work = self.library.create_work("书法与咖啡割裂样本", project_id=proj["id"])
+        wid = work["id"]
+        self.library.update_work(wid, materials="参考资料_绝不可泄漏给盲读")
+
+        # Seed chat history to verify Step 1 NEVER receives discussion history
+        with self.db.transaction():
+            self.db.execute(
+                "INSERT INTO messages(work_id, role, content, created_at) VALUES(?, 'user', ?, ?)",
+                (wid, "作者历史讨论_绝不可泄漏给盲读", now_iso()),
+            )
+            self.db.execute(
+                "INSERT INTO messages(work_id, role, content, created_at) VALUES(?, 'assistant', ?, ?)",
+                (wid, "助手历史建议_绝不可泄漏给盲读", now_iso()),
+            )
+
+        fragmented_spec = {
+            "title": "专注的力量",
+            "subtitle": "从笔尖到杯沿",
+            "title_display": "first_page",
+            "subtitle_display": "page_override",
+            "footer": "@独立案例",
+            "core_question": "分镜核心问题_绝不可泄漏给盲读",
+            "art_direction": "分镜画风设定_绝不可泄漏给盲读",
+            "characters": [{"name": "阿墨", "appearance": "角色内部外观设定_绝不可泄漏给盲读"}],
+            "pages": [
+                {
+                    "page_key": "p1",
+                    "role": "main",
+                    "subtitle": "起笔悬腕",
+                    "purpose": "第一页隐藏目的_绝不可泄漏给盲读",
+                    "panels": [{
+                        "scene": "阿墨在书桌前铺开宣纸练习毛笔楷书",
+                        "dialogue": [{"speaker": "阿墨", "text": "写好横画要稳住手腕呼吸。"}],
+                    }],
+                },
+                {
+                    "page_key": "p2",
+                    "role": "main",
+                    "subtitle": "九十二度注水",
+                    "purpose": "第二页隐藏目的_绝不可泄漏给盲读",
+                    "panels": [{
+                        "scene": "画面突然切到吧台，阿墨举着手冲壶给滤杯画圈注水",
+                        "dialogue": [{"speaker": "阿墨", "text": "闷蒸三十秒再绕圈，萃取才均匀。"}],
+                        "screen_text": "92°C · 1:15",
+                    }],
+                },
+                {
+                    "page_key": "p3",
+                    "role": "main",
+                    "subtitle": "匠心相通",
+                    "purpose": "第三页隐藏目的_绝不可泄漏给盲读",
+                    "panels": [{
+                        "scene": "阿墨端着咖啡站在毛笔字旁微笑",
+                        "dialogue": [{"speaker": "阿墨", "text": "万物皆专注，慢下来就是最好的匠心！"}],
+                    }],
+                },
+            ],
+        }
+
+        blind_reply = {
+            "perceived_story": "第1页讲练毛笔字稳住手腕，第2页突然讲手冲咖啡闷蒸注水，第3页用一句匠心口号把两件事硬绑在一起。",
+            "opening_question": "",
+            "question_answered": "no",
+            "answer_evidence": "开头没有抛出明确问题，后两页也未解释书法与咖啡的因果关联。",
+            "confusing_jumps": [{
+                "page_key": "p2",
+                "description": "从书桌练字毫无铺垫地跳到吧台冲咖啡。",
+                "evidence": "第1页还在讲横画悬腕，第2页直接写92°C闷蒸三十秒。",
+            }],
+            "missing_links": [{
+                "page_keys": ["p1", "p2"],
+                "description": "缺少两个场景之间共通机制或节奏过渡的说明。",
+                "evidence": "两页分别展示不同技艺细节，没有任何衔接句或视觉对应。",
+            }],
+            "without_slogan_clear": "no",
+            "without_slogan_note": "遮掉第3页“万物皆专注”金句后，前两页像两篇互不相干的科普碎片。",
+            "reader_takeaway": "练字要稳、手冲要控温，但不清楚这篇漫画真正想说明什么机制。",
+            "drop_off_pages": [{"page_key": "p2", "reason": "突然换话题让人以为翻错了漫画。"}],
+        }
+        editorial_reply = {
+            "verdict": "suggest_changes",
+            "narrative_coherence": "needs_attention",
+            "narrative_coherence_summary": "跨页场景跳跃且依赖结尾金句硬拔，缺少共同机制的叙事桥梁。",
+            "intent_alignment": "drifted",
+            "intent_alignment_summary": "作者想讲手部微动作反馈闭环，但读者只看到两段孤立技艺和一句空泛口号。",
+            "summary": "整篇存在明显叙事割裂，建议先补齐核心机制桥梁，再删去结尾说教口号。",
+            "strengths": ["单格场景具体，人物动作清楚。"],
+            "issues": [{
+                "id": "nr-1",
+                "category": "narrative_gap",
+                "where": "p1 到 p2 转场",
+                "affected_pages": ["p1", "p2", "ghost-p99"],
+                "problem": "从书法练字直接切到手冲咖啡缺少机制过渡，读者无法理解二者为何并置。",
+                "evidence": "盲读反馈第2页突然换话题，遮掉第3页口号后完全看不出共同主线。",
+                "reader_impact": "陌生读者在翻到第2页时会困惑出戏。",
+                "minimal_fix": "在 p1 末格与 p2 首格加入相同的“即时手感微调”视觉对照，用同一核心问题串起两页。",
+            }],
+        }
+
+        def handle(req: ExecutionRequest, on_event: Callable[[dict], None]) -> ExecutionResult:
+            props = (req.output_schema or {}).get("properties") or {}
+            if "perceived_story" in props:
+                on_event({"type": "progress", "phase": "thinking", "message": "盲读思考中"})
+                return ExecutionResult(text=json.dumps(blind_reply, ensure_ascii=False))
+            if "narrative_coherence_summary" in props:
+                on_event({"type": "progress", "phase": "thinking", "message": "编辑对照中"})
+                return ExecutionResult(text=json.dumps(editorial_reply, ensure_ascii=False))
+            raise AssertionError(f"Unexpected schema: {props.keys()}")
+
+        backend = FakeBackend(handle)
+        chat = ChatService(self.db, backend, emit=self.emit)
+        sb = chat.save_storyboard(wid, fragmented_spec)
+        intent = chat.save_intent(
+            wid,
+            {
+                "target_reader": "对技能习得感兴趣的普通读者",
+                "core_question": "创作意图核心问题_绝不可泄漏给盲读",
+                "thesis": "创作意图观点_绝不可泄漏给盲读",
+                "must_keep": ["用同一反馈闭环拆解微动作控制"],
+                "exclusions": ["不用鸡汤金句强行收尾"],
+            },
+            expected_revision=0,
+        )
+        self.events.clear()
+
+        res = chat.run_narrative_review(wid, task_id="nr-case1")
+        self.assertEqual(len(backend.requests), 2)
+        req1, req2 = backend.requests
+
+        # Step 1: strict physical isolation verification
+        self.assertEqual(req1.operation, "review")
+        assert req1.stage_policy is not None
+        self.assertFalse(req1.stage_policy.allow_image)
+        self.assertFalse(req1.stage_policy.allow_commands)
+        self.assertEqual(req1.instructions, prompts.BLIND_READER_INSTRUCTIONS)
+        self.assertNotIn("个人偏好_绝不可泄漏给盲读", req1.instructions)
+        self.assertNotIn("项目设定_绝不可泄漏给盲读", req1.instructions)
+        self.assertEqual(req1.output_schema, prompts.BLIND_READER_SCHEMA)
+        for secret in (
+            "参考资料_绝不可泄漏给盲读",
+            "作者历史讨论_绝不可泄漏给盲读",
+            "助手历史建议_绝不可泄漏给盲读",
+            "创作意图核心问题_绝不可泄漏给盲读",
+            "创作意图观点_绝不可泄漏给盲读",
+            "分镜核心问题_绝不可泄漏给盲读",
+            "分镜画风设定_绝不可泄漏给盲读",
+            "角色内部外观设定_绝不可泄漏给盲读",
+            "第一页隐藏目的_绝不可泄漏给盲读",
+            "第二页隐藏目的_绝不可泄漏给盲读",
+            "第三页隐藏目的_绝不可泄漏给盲读",
+            '"core_question"',
+            '"purpose"',
+        ):
+            self.assertNotIn(secret, req1.prompt)
+        # Step 1 DOES include visible story content
+        self.assertIn("写好横画要稳住手腕呼吸。", req1.prompt)
+        self.assertIn("92°C · 1:15", req1.prompt)
+        self.assertIn("万物皆专注，慢下来就是最好的匠心！", req1.prompt)
+
+        # Step 2: receives blind_read + creative_intent + storyboard
+        self.assertEqual(req2.operation, "review")
+        self.assertEqual(req2.output_schema, prompts.NARRATIVE_EDITORIAL_SCHEMA)
+        self.assertIn("创作意图核心问题_绝不可泄漏给盲读", req2.prompt)
+        self.assertIn("从书桌练字毫无铺垫地跳到吧台冲咖啡。", req2.prompt)
+
+        # Result structure, bogus affected_pages filtered out, storyboard & intent untouched
+        self.assertEqual(res["kind"], "narrative")
+        self.assertFalse(res["stale"])
+        self.assertEqual(res["stale_reasons"], [])
+        self.assertFalse(res["reused"])
+        self.assertEqual(res["blind_read"]["without_slogan_clear"], "no")
+        self.assertEqual(res["editorial"]["verdict"], "suggest_changes")
+        self.assertEqual(res["editorial"]["narrative_coherence"], "needs_attention")
+        self.assertEqual(len(res["editorial"]["issues"]), 1)
+        self.assertEqual(res["editorial"]["issues"][0]["affected_pages"], ["p1", "p2"])
+        self.assertEqual(chat.get_storyboard(wid)["revision"], sb["revision"])
+        self.assertEqual(chat.get_intent(wid)["revision"], intent["revision"])
+
+        # Progress & review.updated SSE events emitted
+        progress_kinds = [pl["kind"] for ev, pl in self.events if ev == "chat.progress"]
+        self.assertTrue(progress_kinds and all(k == "narrative_review" for k in progress_kinds))
+        self.assertIn(("review.updated", {"work_id": wid, "kind": "narrative"}), self.events)
+
+    def test_narrative_review_case2_topic_drift_and_no_intent_pass(self) -> None:
+        # Independent 5-page fluent comic that drifts from confirmed intent (knee injury pacing vs shoe buying guide)
+        work_drift = self.library.create_work("流畅但主题漂移样本")
+        wid_d = work_drift["id"]
+        five_page_spec = {
+            "title": "第一次挑跑鞋怎么不踩坑",
+            "subtitle": "五步选对缓震与支撑",
+            "title_display": "first_page",
+            "subtitle_display": "page_override",
+            "core_question": "如何按足弓挑一双舒服的跑鞋？",
+            "pages": [
+                {
+                    "page_key": f"p{i}",
+                    "role": "main",
+                    "subtitle": f"选鞋第 {i} 步",
+                    "purpose": f"说明选鞋第 {i} 步",
+                    "panels": [{
+                        "scene": f"小周在跑鞋店试穿第 {i} 双不同中底结构的跑鞋",
+                        "dialogue": [{"speaker": "小周", "text": f"第 {i} 步看中底回弹和足弓贴合度，走起来真稳。"}],
+                    }],
+                }
+                for i in range(1, 6)
+            ],
+        }
+        blind_fluent = {
+            "perceived_story": "一位新手按足弓、缓震、前掌弯折等五个步骤流畅挑到合适跑鞋。",
+            "opening_question": "新手如何按足型挑对跑鞋？",
+            "question_answered": "yes",
+            "answer_evidence": "p1 到 p5 循序渐进给出了完整判断步骤。",
+            "confusing_jumps": [],
+            "missing_links": [],
+            "without_slogan_clear": "yes",
+            "without_slogan_note": "每页试穿对照清晰，不靠口号就能读懂。",
+            "reader_takeaway": "学会按足弓和缓震结构挑选入门跑鞋。",
+            "drop_off_pages": [],
+        }
+        editorial_drifted = {
+            "verdict": "suggest_changes",
+            "narrative_coherence": "pass",
+            "narrative_coherence_summary": "5 页推进顺畅自然，开篇问题得到完整回答。",
+            "intent_alignment": "drifted",
+            "intent_alignment_summary": "故事本身很流畅，但整体跑偏成了跑鞋导购，未回答“新手长跑膝盖受伤与配速循序渐进机制”，触碰了排除方向。",
+            "summary": "叙事连贯但主题明显漂移，建议把重心拉回配速与负荷递增机制。",
+            "strengths": ["五页节奏连贯，读起来轻松顺畅。"],
+            "issues": [{
+                "id": "drift-1",
+                "category": "intent_drift",
+                "where": "整篇主线（p1–p5）",
+                "affected_pages": ["p1", "p2", "p3", "p4", "p5"],
+                "problem": "整篇围绕挑跑鞋展开，与已确认的“配速循序渐进防膝伤”意图偏离，且触碰排除项。",
+                "evidence": "陌生读者读完带走的是“挑入门跑鞋”，完全未接收到配速与关节负荷适应机制。",
+                "reader_impact": "读者以为这是一篇装备导购，错失核心健康科普价值。",
+                "minimal_fix": "保留小周跑步主线，把 5 页改为“配速过快引发负荷超限 -> 10% 递增量原则”的对照演进。",
+            }],
+        }
+        editorial_no_intent = {
+            "verdict": "pass",
+            "narrative_coherence": "pass",
+            "narrative_coherence_summary": "叙事完整清晰，前后衔接顺畅。",
+            "intent_alignment": "pass",  # Deliberately wrong from mock -> service must force "no_intent"
+            "intent_alignment_summary": "当前未设置创作意图，仅做叙事连贯性评价。",
+            "summary": "整篇叙事连贯，可直接推进绘制。",
+            "strengths": ["节奏自然，案例易懂。"],
+            "issues": [],
+        }
+
+        mode = {"current": "drift"}
+
+        def handle(req: ExecutionRequest, _ev: Callable[[dict], None]) -> ExecutionResult:
+            props = (req.output_schema or {}).get("properties") or {}
+            if "perceived_story" in props:
+                return ExecutionResult(text=json.dumps(blind_fluent, ensure_ascii=False))
+            return ExecutionResult(
+                text=json.dumps(
+                    editorial_drifted if mode["current"] == "drift" else editorial_no_intent,
+                    ensure_ascii=False,
+                )
+            )
+
+        backend = FakeBackend(handle)
+        chat = ChatService(self.db, backend, emit=self.emit)
+        chat.save_storyboard(wid_d, five_page_spec)
+        chat.save_intent(
+            wid_d,
+            {
+                "core_question": "为什么新手长跑容易膝盖受伤？",
+                "thesis": "决定膝盖承受力的是配速与周跑量的循序渐进，而不是盲目换贵装备。",
+                "exclusions": ["不写成跑鞋选购导购"],
+            },
+            expected_revision=0,
+        )
+        res_drift = chat.run_narrative_review(wid_d)
+        self.assertEqual(res_drift["editorial"]["narrative_coherence"], "pass")
+        self.assertEqual(res_drift["editorial"]["intent_alignment"], "drifted")
+        self.assertEqual(res_drift["editorial"]["verdict"], "suggest_changes")
+        self.assertEqual(res_drift["editorial"]["issues"][0]["category"], "intent_drift")
+
+        # Work without confirmed creative intent -> no_intent enforced, direct pass allowed
+        mode["current"] = "no_intent"
+        work_plain = self.library.create_work("无意图直接通过样本")
+        chat.save_storyboard(work_plain["id"], five_page_spec)
+        res_plain = chat.run_narrative_review(work_plain["id"])
+        self.assertIn('必须填 "no_intent"', backend.requests[-1].prompt)
+        self.assertEqual(res_plain["editorial"]["verdict"], "pass")
+        self.assertEqual(res_plain["editorial"]["intent_alignment"], "no_intent")
+        self.assertEqual(res_plain["editorial"]["issues"], [])
+
+    def test_narrative_review_cache_staleness_midflight_edit_concurrency_fail_closed_and_isolation(self) -> None:
+        work_a = self.library.create_work("审查状态与并发作品 A")
+        work_b = self.library.create_work("审查隔离作品 B")
+        wid_a, wid_b = work_a["id"], work_b["id"]
+
+        blind_ok = {
+            "perceived_story": "两页清晰解释了 TCP 三次握手。",
+            "opening_question": "为什么不是两次握手？",
+            "question_answered": "yes",
+            "answer_evidence": "p1 发出 SYN，p2 返回 SYN-ACK。",
+            "confusing_jumps": [],
+            "missing_links": [],
+            "without_slogan_clear": "yes",
+            "without_slogan_note": "靠抓包画面即可理解。",
+            "reader_takeaway": "理解握手的双向确认。",
+            "drop_off_pages": [],
+        }
+        editorial_ok = {
+            "verdict": "pass",
+            "narrative_coherence": "pass",
+            "narrative_coherence_summary": "连贯清晰。",
+            "intent_alignment": "pass",
+            "intent_alignment_summary": "与创作意图一致。",
+            "summary": "叙事连贯，可直接进入绘制。",
+            "strengths": ["机制清晰"],
+            "issues": [],
+        }
+
+        state: dict[str, Any] = {
+            "mode": "ok",
+            "midflight_edit": False,
+            "started": None,
+            "release": None,
+        }
+
+        def handle(req: ExecutionRequest, _ev: Callable[[dict], None]) -> ExecutionResult:
+            props = (req.output_schema or {}).get("properties") or {}
+            if state["started"] is not None:
+                state["started"].set()
+            if state["release"] is not None:
+                state["release"].wait(timeout=5.0)
+            if state["mode"] == "bad_json":
+                return ExecutionResult(text="{not-valid-json")
+            if state["mode"] == "too_many_issues" and "narrative_coherence_summary" in props:
+                four = [{
+                    "id": f"i{k}", "category": "other", "where": "p1", "affected_pages": ["p1"],
+                    "problem": "p", "evidence": "e", "reader_impact": "r", "minimal_fix": "m",
+                } for k in range(4)]
+                return ExecutionResult(text=json.dumps({**editorial_ok, "issues": four}, ensure_ascii=False))
+            if "perceived_story" in props:
+                if state["midflight_edit"]:
+                    state["midflight_edit"] = False
+                    chat.save_storyboard(wid_a, _sample_spec(p1_text="审查中途用户改过的新台词！"))
+                return ExecutionResult(text=json.dumps(blind_ok, ensure_ascii=False))
+            return ExecutionResult(text=json.dumps(editorial_ok, ensure_ascii=False))
+
+        backend = FakeBackend(handle)
+        chat = ChatService(self.db, backend, emit=self.emit)
+
+        # Missing storyboard rejected
+        with self.assertRaisesRegex(ValueError, "先生成或保存分镜"):
+            chat.run_narrative_review(wid_a)
+        with self.assertRaisesRegex(ValueError, "布尔值"):
+            chat.run_narrative_review(wid_a, force="yes")  # type: ignore[arg-type]
+
+        chat.save_storyboard(wid_a, _sample_spec())
+        chat.save_intent(wid_a, {"core_question": "为什么需要三次握手？"}, expected_revision=0)
+
+        # 1. First run -> 2 backend calls, reused=False, stale=False
+        r1 = chat.run_narrative_review(wid_a)
+        self.assertEqual(len(backend.requests), 2)
+        self.assertFalse(r1["reused"])
+        self.assertFalse(r1["stale"])
+
+        # 2. Second run without changes -> cache hit (reused=True, 0 new calls)
+        r2 = chat.run_narrative_review(wid_a)
+        self.assertEqual(len(backend.requests), 2)
+        self.assertTrue(r2["reused"])
+        self.assertEqual(r2["id"], r1["id"])
+
+        # 3. force=True -> re-runs 2 calls, new record, reused=False
+        r3 = chat.run_narrative_review(wid_a, force=True)
+        self.assertEqual(len(backend.requests), 4)
+        self.assertFalse(r3["reused"])
+        self.assertNotEqual(r3["id"], r1["id"])
+
+        # 4. Cross-work isolation: work_b has None
+        self.assertIsNone(chat.get_narrative_review(wid_b))
+        self.assertIsNone(chat.get_work_review(wid_b))
+
+        # 5. Editing intent marks review stale with "创作意图已更新"
+        chat.save_intent(wid_a, {"core_question": "修改后的意图问题"}, expected_revision=1)
+        g_int = chat.get_narrative_review(wid_a)
+        assert g_int is not None
+        self.assertTrue(g_int["stale"])
+        self.assertEqual(g_int["stale_reasons"], ["创作意图已更新"])
+
+        # 6. Editing storyboard adds "分镜已更新"
+        chat.save_storyboard(wid_a, _sample_spec(p1_text="第二版分镜台词"))
+        g_both = chat.get_narrative_review(wid_a)
+        assert g_both is not None
+        self.assertTrue(g_both["stale"])
+        self.assertEqual(g_both["stale_reasons"], ["分镜已更新", "创作意图已更新"])
+
+        # 7. Mid-flight storyboard edit: frozen snapshot saved, newer storyboard NOT overwritten, result immediately stale!
+        rev_before_mid = chat.get_storyboard(wid_a)["revision"]
+        state["midflight_edit"] = True
+        r_mid = chat.run_narrative_review(wid_a)
+        sb_after_mid = chat.get_storyboard(wid_a)
+        assert sb_after_mid is not None
+        self.assertEqual(sb_after_mid["revision"], rev_before_mid + 1)
+        self.assertEqual(sb_after_mid["spec"]["pages"][0]["panels"][0]["dialogue"][0]["text"], "审查中途用户改过的新台词！")
+        self.assertEqual(r_mid["storyboard_rev"], rev_before_mid)
+        self.assertTrue(r_mid["stale"])
+        self.assertIn("分镜已更新", r_mid["stale_reasons"])
+        g_mid = chat.get_narrative_review(wid_a)
+        assert g_mid is not None
+        self.assertTrue(g_mid["stale"])
+
+        # 8. Invalid JSON & schema overflow (>3 issues) fail closed without corrupting previous review
+        prev_id = g_mid["id"]
+        for bad_mode in ("bad_json", "too_many_issues"):
+            state["mode"] = bad_mode
+            with self.assertRaises(ExecutionError):
+                chat.run_narrative_review(wid_a, force=True)
+            self.assertEqual(chat.get_narrative_review(wid_a)["id"], prev_id)
+        state["mode"] = "ok"
+
+        # 9. Concurrent double-click raises ConflictError and releases slot cleanly afterwards
+        started, release = threading.Event(), threading.Event()
+        state["started"], state["release"] = started, release
+        holder: dict[str, Any] = {}
+
+        def worker() -> None:
+            holder["result"] = chat.run_narrative_review(wid_a, force=True)
+
+        t = threading.Thread(target=worker)
+        t.start()
+        self.assertTrue(started.wait(timeout=3.0))
+        calls_during = len(backend.requests)
+        with self.assertRaises(ConflictError):
+            chat.run_narrative_review(wid_a)
+        self.assertEqual(len(backend.requests), calls_during)
+        release.set()
+        t.join(timeout=5.0)
+        state["started"], state["release"] = None, None
+        self.assertFalse(holder["result"]["stale"])
+        # Slot released: subsequent cache hit works
+        self.assertTrue(chat.run_narrative_review(wid_a)["reused"])
+
+    def test_work_finished_review_images_adoption_switch_and_guards(self) -> None:
+        work = self.library.create_work("整篇成稿图片复核作品")
+        wid = work["id"]
+        spec = _sample_spec(with_appendix=True)
+
+        finished_reply = {
+            "verdict": "suggest_changes",
+            "narrative_coherence": "pass",
+            "intent_alignment": "drifted",
+            "visual_consistency": "needs_attention",
+            "summary": "第2页画面丢失了确认箭头对照且主角帽衫颜色漂移。",
+            "strengths": ["第1页终端界面清晰易读。"],
+            "issues": [{
+                "id": "wr-1",
+                "category": "character_drift",
+                "where": "第2页第1格",
+                "affected_pages": ["p2", "nonexistent-page"],
+                "problem": "小图在第2页换成了绿色外套，与第1页蓝色连帽衫不一致。",
+                "evidence": "对比第1张附图与第2张附图，主角服饰颜色明显变化。",
+                "reader_impact": "读者容易误以为换了新角色。",
+                "minimal_fix": "保持第2页小图蓝色连帽衫外观并重画第2页。",
+            }],
+        }
+
+        state: dict[str, Any] = {"started": None, "release": None}
+
+        def handle(req: ExecutionRequest, on_event: Callable[[dict], None]) -> ExecutionResult:
+            if state["started"] is not None:
+                state["started"].set()
+            if state["release"] is not None:
+                state["release"].wait(timeout=5.0)
+            on_event({"type": "progress", "phase": "thinking", "message": "正在逐图核查成稿…"})
+            return ExecutionResult(text=json.dumps(finished_reply, ensure_ascii=False))
+
+        backend = FakeBackend(handle)
+        chat = ChatService(self.db, backend, emit=self.emit)
+
+        # Reject before storyboard and before any adopted page
+        with self.assertRaisesRegex(ValueError, "先生成或保存分镜"):
+            chat.run_work_review(wid)
+        chat.save_storyboard(wid, spec)
+        with self.assertRaisesRegex(ValueError, "还没有已采用的成稿页面"):
+            chat.run_work_review(wid)
+
+        chat.save_intent(wid, {"core_question": "三次握手核心机制", "must_keep": ["双向确认箭头对照"]}, expected_revision=0)
+        p1_sha = page_manuscript_sha256(spec, "p1")
+        png1 = _make_img("PNG", (20, 100, 200))
+        png2 = _make_img("PNG", (60, 140, 220))
+        c_p1_v1 = _insert_candidate(self.db, wid, "p1", png1, p1_sha, adopt=True)
+        # p2 adopted from stale manuscript hash; a1 left missing (unadopted)
+        c_p2 = _insert_candidate(self.db, wid, "p2", png2, "stale-manuscript-sha", adopt=True)
+
+        self.events.clear()
+        res = chat.run_work_review(wid, task_id="wr-task-1")
+        self.assertEqual(len(backend.requests), 1)
+        req = backend.requests[0]
+        self.assertEqual(req.operation, "review")
+        self.assertEqual(req.output_schema, prompts.WORK_FINISHED_REVIEW_SCHEMA)
+        assert req.stage_policy is not None
+        self.assertFalse(req.stage_policy.allow_image)
+        self.assertFalse(req.stage_policy.allow_commands)
+        # Real PNG paths passed in reading order [p1, p2]
+        self.assertEqual(len(req.images), 2)
+        self.assertTrue(all(p.is_file() for p in req.images))
+        self.assertIn(c_p1_v1, req.images[0].name)
+        self.assertIn(c_p2, req.images[1].name)
+        # Prompt explicitly maps attachments, missing page a1, and stale page p2
+        self.assertIn("第 1 张附图：页面 p1", req.prompt)
+        self.assertIn("第 2 张附图：页面 p2", req.prompt)
+        self.assertIn("页面 a1", req.prompt)
+        self.assertIn("严禁假装已核查其画稿", req.prompt)
+        self.assertIn("已落后于当前分镜", req.prompt)
+
+        self.assertEqual(res["kind"], "finished")
+        self.assertFalse(res["stale"])
+        self.assertFalse(res["reused"])
+        self.assertEqual(res["coverage"]["inspected_count"], 2)
+        self.assertEqual(res["coverage"]["total_pages"], 3)
+        self.assertEqual([p["page_key"] for p in res["coverage"]["missing_pages"]], ["a1"])
+        self.assertEqual([p["page_key"] for p in res["coverage"]["stale_pages"]], ["p2"])
+        self.assertEqual(res["editorial"]["issues"][0]["affected_pages"], ["p2"])
+        self.assertIn(("review.updated", {"work_id": wid, "kind": "finished"}), self.events)
+        self.assertTrue(any(ev == "chat.progress" and pl["kind"] == "work_review" for ev, pl in self.events))
+
+        # Cache hit without changes
+        r_cached = chat.run_work_review(wid)
+        self.assertTrue(r_cached["reused"])
+        self.assertEqual(len(backend.requests), 1)
+
+        # Switching adopted candidate on p1 marks work_review stale!
+        c_p1_v2 = _insert_candidate(self.db, wid, "p1", _make_img("PNG", (90, 180, 120)), p1_sha, adopt=True)
+        self.assertNotEqual(c_p1_v1, c_p1_v2)
+        g_switched = chat.get_work_review(wid)
+        assert g_switched is not None
+        self.assertTrue(g_switched["stale"])
+        self.assertEqual(g_switched["stale_reasons"], ["已采用画稿版本已变更"])
+
+        # Concurrent guard on run_work_review
+        started, release = threading.Event(), threading.Event()
+        state["started"], state["release"] = started, release
+        t = threading.Thread(target=lambda: chat.run_work_review(wid, force=True))
+        t.start()
+        self.assertTrue(started.wait(timeout=3.0))
+        with self.assertRaises(ConflictError):
+            chat.run_work_review(wid)
+        release.set()
+        t.join(timeout=5.0)
+        state["started"], state["release"] = None, None
+
+        # Tampered or missing PNG file fails closed
+        p1_row = self.db.query_one("SELECT image_path FROM candidates WHERE id = ?", (c_p1_v2,))
+        assert p1_row is not None
+        p1_file = self.db.safe_path(p1_row["image_path"])
+        p1_file.write_bytes(b"corrupted-bytes")
+        with self.assertRaisesRegex(ValueError, "校验失败"):
+            chat.run_work_review(wid)
+        p1_file.unlink()
+        with self.assertRaises(NotFoundError):
+            chat.run_work_review(wid)
 
 
 class TestImportDAG(unittest.TestCase):
