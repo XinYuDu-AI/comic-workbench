@@ -2132,6 +2132,206 @@ test('desktop & narrow chat supports sending images via picker and paste, lightb
   }
 });
 
+test('desktop creative intent extract/confirm/reload persistence and 2-step storyboard narrative review with locate & discuss', async ({ page }) => {
+  test.skip(!writable, 'Only mutate isolated fixture library');
+  const createdRes = await page.request.post(`${session.base}/api/works`, { headers, data: { title: '创作意图与叙事试读回归', project_id: null } });
+  expect(createdRes.ok()).toBeTruthy();
+  const workId = (await createdRes.json()).id;
+
+  try {
+    const spec = {
+      title: '创作意图与叙事试读回归',
+      subtitle: '从索引卡片到数据库',
+      footer: '知识漫画工坊',
+      core_question: '为什么索引能让查找变快？',
+      art_direction: '暖白纸面手绘线稿，人物动作和书架环境清晰',
+      characters: [{ name: '馆长', appearance: '蓝色围巾的图书管理员' }],
+      pages: [
+        {
+          page_key: 'p1', role: 'main', subtitle: '', page_label: '', purpose: '用书架与索引卡片对比查找成本',
+          panels: [{ scene: '读者面对十排高大书架发愁，馆长指着目录柜', shot_focus: '中景双人', dialogue: [{ speaker: '馆长', text: '目录卡片帮你快速定位书架' }], interface_label: '索引目录柜', screen_text: "SELECT shelf FROM catalog WHERE key = 'B-12'", diagram: {} }],
+        },
+        {
+          page_key: 'app1', role: 'appendix', subtitle: '一页总结', page_label: '总结附页', purpose: '回顾索引核心要点',
+          panels: [{ scene: '馆长在白板前总结两步查书流程', shot_focus: '全景白板', dialogue: [{ speaker: '馆长', text: '先查索引再取书' }], interface_label: '要点回顾', screen_text: 'O(log N)', diagram: {} }],
+        },
+      ],
+    };
+    expect((await page.request.put(`${session.base}/api/works/${encodeURIComponent(workId)}/storyboard`, { headers, data: { spec } })).ok()).toBeTruthy();
+
+    const errors = await openWorkbench(page);
+    await page.locator(`#libraryNav button[data-work-id="${workId}"]`).click();
+    await expect(page.locator('#workTitle')).toHaveText('创作意图与叙事试读回归');
+
+    // 1. Open #intentDrawer and extract candidate -> does not overwrite confirmed intent automatically
+    await page.locator('#intentSummary').click();
+    await page.locator('#intentBody button[data-intent-extract="1"]').click();
+    const candBox = page.locator('#intentBody [data-intent-candidate="1"]');
+    await expect(candBox).toBeVisible({ timeout: 15000 });
+    await expect(candBox).toContainText('尚未覆盖已确认意图');
+    await expect(page.locator('#intentSummary')).toContainText('有待确认建议');
+    await expect(page.locator('#intentSummary')).not.toContainText('已确认第 1 版');
+
+    // 2. Apply candidate into form, refine thesis, confirm save -> persists across reload
+    await candBox.locator('button[data-intent-apply-cand="1"]').click();
+    const thesisInput = page.locator('#intentBody [data-intent-field="thesis"]');
+    await expect(thesisInput).toHaveValue('索引把逐排线性翻找变成按目录卡片直达书架。');
+    await thesisInput.fill('索引把逐排线性翻找变成按目录卡片定位（作者修订）。');
+    await page.locator('#intentBody button[data-intent-save="1"]').click();
+    await expect(page.locator('#intentSummary')).toContainText('已确认第 1 版');
+
+    await page.reload();
+    await expect(page.locator('#connectionStatus')).toContainText('Codex 已连接');
+    await page.locator(`#libraryNav button[data-work-id="${workId}"]`).click();
+    await expect(page.locator('#intentSummary')).toContainText('已确认第 1 版');
+    await page.locator('#intentSummary').click();
+    await expect(page.locator('#intentBody [data-intent-field="thesis"]')).toHaveValue('索引把逐排线性翻找变成按目录卡片定位（作者修订）。');
+
+    // 3. Run 2-step storyboard narrative review -> verify blind read drawer, locate page, and send to chat
+    await page.getByRole('tab', { name: '分镜与文案' }).click();
+    await page.locator('#paneStoryboard button[data-narrative-review-btn="1"]').click();
+    const narCard = page.locator('#paneStoryboard [data-narrative-review-card="1"]');
+    await expect(narCard).toBeVisible({ timeout: 15000 });
+    await expect(narCard.locator('[data-review-coherence="needs_attention"]')).toHaveText('叙事需关注');
+    await expect(narCard.locator('[data-review-intent="pass"]')).toHaveText('贴合创作意图');
+    await expect(narCard).toContainText('建议在总结附页补充一句白话衔接 O(log N)');
+
+    const blindDrawer = narCard.locator('details[data-blind-read-drawer="1"]');
+    await blindDrawer.locator('summary').click();
+    await expect(blindDrawer).toContainText('馆长用图书馆目录柜帮发愁的读者快速定位书架');
+
+    await narCard.locator('button[data-locate-page="app1"]').click();
+    await expect(page.locator('#paneStoryboard details[data-panels-drawer="app1"]')).toHaveAttribute('open', '');
+
+    await narCard.locator('button[data-discuss-issue="nar-iss-1"]').click();
+    await expect(page.locator('#composerInput')).toHaveValue(/【整篇叙事试读 · 叙事断层】/);
+    await expect(page.locator('#composerInput')).toHaveValue(/每次把范围折半/);
+    expect(errors).toEqual([]);
+  } finally {
+    await page.request.delete(`${session.base}/api/works/${encodeURIComponent(workId)}`, { headers });
+    await page.request.post(`${session.base}/api/trash/empty`, { headers, data: { kind: 'work', id: workId } });
+  }
+});
+
+test('desktop and narrow 390x844 gallery reader preview, page jump, and finished-work review with zero horizontal overflow', async ({ page }) => {
+  test.skip(!writable, 'Only mutate isolated fixture library');
+  const createdRes = await page.request.post(`${session.base}/api/works`, { headers, data: { title: '连贯预览与成稿复核回归', project_id: null } });
+  expect(createdRes.ok()).toBeTruthy();
+  const workId = (await createdRes.json()).id;
+
+  const waitWorkIdle = async (predicate) => {
+    let detail = null;
+    await expect.poll(async () => {
+      detail = await apiGet(page.request, `/api/works/${encodeURIComponent(workId)}`);
+      return !detail.active_job && predicate(detail);
+    }, { timeout: 20000 }).toBeTruthy();
+    return detail;
+  };
+
+  try {
+    const spec = {
+      title: '连贯预览与成稿复核回归',
+      subtitle: '连贯阅读与实图核查',
+      footer: '知识漫画工坊',
+      core_question: '连贯阅读下画风和叙事是否统一？',
+      art_direction: '暖白纸面手绘线稿',
+      characters: [{ name: '馆长', appearance: '蓝色围巾的图书管理员' }],
+      pages: [
+        {
+          page_key: 'p1', role: 'main', subtitle: '', page_label: '', purpose: '展示目录柜对比',
+          panels: [{ scene: '读者面对十排高大书架，馆长指着目录柜', shot_focus: '中景', dialogue: [{ speaker: '馆长', text: '目录卡片帮你快速定位书架' }], interface_label: '索引目录柜', screen_text: "SELECT shelf FROM catalog WHERE key = 'B-12'", diagram: {} }],
+        },
+        {
+          page_key: 'p2', role: 'main', subtitle: '待绘制页面', page_label: '', purpose: '故意留白验证缺页提示',
+          panels: [{ scene: '馆长展开索引抽屉说明字母顺序', shot_focus: '特写', dialogue: [{ speaker: '馆长', text: '按字母折半缩小范围' }], interface_label: '字母索引', screen_text: 'A-M / N-Z', diagram: {} }],
+        },
+        {
+          page_key: 'app1', role: 'appendix', subtitle: '一页总结', page_label: '总结附页', purpose: '回顾索引要点',
+          panels: [{ scene: '馆长在白板前总结两步查书流程', shot_focus: '全景', dialogue: [{ speaker: '馆长', text: '先查索引再取书' }], interface_label: '要点回顾', screen_text: 'O(log N)', diagram: {} }],
+        },
+      ],
+    };
+    expect((await page.request.put(`${session.base}/api/works/${encodeURIComponent(workId)}/storyboard`, { headers, data: { spec } })).ok()).toBeTruthy();
+    // Draw only p1 and app1, leaving p2 missing to verify honest real-image coverage & reader placeholder
+    expect((await page.request.post(`${session.base}/api/works/${encodeURIComponent(workId)}/draw`, { headers, data: { page_keys: ['p1', 'app1'], request_id: `reader-draw-${workId}` } })).ok()).toBeTruthy();
+    const detail = await waitWorkIdle((d) => ['p1', 'app1'].every((pk) => (d.pages.find((p) => p.page_key === pk)?.candidates?.length || 0) >= 1));
+    for (const pk of ['p1', 'app1']) {
+      const pg = detail.pages.find((p) => p.page_key === pk);
+      if (!pg.adopted_candidate_id && pg.candidates.length) {
+        expect((await page.request.post(`${session.base}/api/works/${encodeURIComponent(workId)}/pages/${encodeURIComponent(pk)}/adopt`, { headers, data: { candidate_id: pg.candidates[0].id } })).ok()).toBeTruthy();
+      }
+    }
+
+    const errors = await openWorkbench(page);
+    await page.locator(`#libraryNav button[data-work-id="${workId}"]`).click();
+    await page.getByRole('tab', { name: '画稿与审阅' }).click();
+
+    const pane = page.locator('#paneGallery');
+    await expect(pane.locator('button[data-gallery-mode="cards"]')).toHaveAttribute('aria-pressed', 'true');
+
+    // 1. Switch to reader mode -> verify summary nav, images, missing placeholder, and page jump
+    await pane.locator('button[data-gallery-mode="reader"]').click();
+    const readerView = pane.locator('[data-reader-view="1"]');
+    await expect(readerView).toBeVisible();
+    const nav = readerView.locator('[data-reader-nav="1"]');
+    await expect(nav).toContainText('共 3 页');
+    await expect(nav).toContainText('已采用 2 页');
+    await expect(nav).toContainText('缺页 1 页');
+    await expect(readerView.locator('[data-reader-missing="p2"]')).toContainText('尚未绘制画稿');
+    const readerImgs = readerView.locator('img.reader-img');
+    await expect(readerImgs).toHaveCount(2);
+    await expect.poll(() => readerImgs.evaluateAll((arr) => arr.every((i) => i.complete && i.naturalWidth > 0 && i.src.startsWith('blob:')))).toBeTruthy();
+
+    await nav.locator('button[data-reader-jump="app1"]').click();
+    await expect(readerView.locator('article[data-reader-page="app1"]')).toBeVisible();
+
+    // 2. Run whole-work finished review -> verify pills, honest 2/3 real-image coverage, missing p2 disclosure, and navigation
+    await pane.locator('button[data-work-review-btn="1"]').click();
+    const reviewCard = pane.locator('[data-work-review-card="1"]');
+    await expect(reviewCard).toBeVisible({ timeout: 15000 });
+    await expect(reviewCard.locator('[data-work-review-visual="pass"]')).toHaveText('视觉一致');
+    await expect(reviewCard.locator('[data-work-review-coherence="pass"]')).toHaveText('叙事连贯');
+    await expect(reviewCard.locator('[data-work-review-coverage="1"]')).toContainText('已看真实成稿图 2 / 3 页');
+    await expect(reviewCard.locator('[data-work-review-missing="1"]')).toContainText('p2');
+    await expect(reviewCard).toContainText('已核查 2 张已采用成稿图');
+
+    // "去改分镜" switches to storyboard tab and opens p1 panels drawer
+    await reviewCard.locator('button[data-open-storyboard-page="p1"]').click();
+    await expect(page.getByRole('tab', { name: '分镜与文案' })).toHaveAttribute('aria-selected', 'true');
+    await expect(page.locator('#paneStoryboard details[data-panels-drawer="p1"]')).toHaveAttribute('open', '');
+
+    // Return to gallery -> reader card still visible -> "去逐页审阅" switches back to cards mode
+    await page.getByRole('tab', { name: '画稿与审阅' }).click();
+    await expect(reviewCard).toBeVisible();
+    await readerView.locator('button[data-open-cards-page="p1"]').click();
+    await expect(pane.locator('button[data-gallery-mode="cards"]')).toHaveAttribute('aria-pressed', 'true');
+    await expect(pane.locator('article[data-page-key="p1"]')).toBeVisible();
+
+    // 3. Switch back to reader mode and verify desktop & narrow 390x844 zero horizontal overflow
+    await pane.locator('button[data-gallery-mode="reader"]').click();
+    const checkOverflow = async () => {
+      const dims = await page.evaluate(() => ({ sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth }));
+      expect(dims.sw).toBeLessThanOrEqual(dims.cw);
+    };
+    await checkOverflow();
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.locator('#paneStudio').click();
+    await expect(pane.locator('[data-reader-view="1"]')).toBeVisible();
+    await expect(pane.locator('[data-work-review-card="1"]')).toBeVisible();
+    await checkOverflow();
+
+    await page.locator('#paneChat').click();
+    await page.locator('#intentSummary').click();
+    await expect(page.locator('#intentBody')).toBeVisible();
+    await checkOverflow();
+    expect(errors).toEqual([]);
+  } finally {
+    await page.request.delete(`${session.base}/api/works/${encodeURIComponent(workId)}`, { headers });
+    await page.request.post(`${session.base}/api/trash/empty`, { headers, data: { kind: 'work', id: workId } });
+  }
+});
+
 test('exit button cleanly shuts down isolated server', async ({ page }) => {
   test.skip(!writable, 'Only shut down isolated fixture server');
   const errors = await openWorkbench(page);

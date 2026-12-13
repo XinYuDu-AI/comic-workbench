@@ -345,6 +345,28 @@ legend { font-weight: 600; padding: 0 6px; font-size: 13px; }
   display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
 }
 .gallery-toolbar { margin-bottom: 4px; }
+.view-switch {
+  display: inline-flex; align-items: center; gap: 2px; padding: 2px;
+  border-radius: 9px; background: var(--shelf); border: 1px solid var(--line);
+}
+.view-switch button { border-color: transparent; background: transparent; padding: 3px 9px; }
+.view-switch button[aria-pressed="true"] { background: var(--paper); border-color: var(--accent); color: var(--accent); font-weight: 600; }
+.review-coverage {
+  display: flex; flex-direction: column; gap: 5px; margin: 0 0 10px;
+  padding: 8px 11px; border-radius: 8px; background: var(--surface); border: 1px solid var(--line);
+}
+.review-coverage p { margin: 0; }
+.reader-view { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+.reader-nav { display: flex; flex-direction: column; gap: 10px; margin-bottom: 0; }
+.reader-jump-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.reader-jump-btn { font-size: 12px; padding: 3px 9px; border-radius: 999px; }
+.reader-jump-btn.good { background: var(--good-bg); border-color: #c8dfc9; color: var(--good); }
+.reader-jump-btn.warn, .reader-jump-btn.stale { background: var(--warn-bg); border-color: #ebd3b0; color: var(--warn); }
+.reader-stream { width: 100%; max-width: 720px; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+.reader-page { margin-bottom: 0; }
+.reader-stage { margin: 10px 0 0; }
+.reader-img { width: 100%; height: auto; display: block; }
+.reader-placeholder { margin-top: 10px; }
 .pub-req-hint { margin: 6px 0 0; }
 
 .gallery-img-wrap { position: relative; margin: 10px 0; background: var(--shelf); border-radius: 8px; overflow: hidden; border: 1px solid var(--line); }
@@ -493,5 +515,6 @@ dialog.lightbox:not([open]) { display: none; }
   .counts-row { grid-template-columns: minmax(0, 1fr); }
   .compose-controls select { max-width: min(170px, 100%); }
   .msg-img-thumb { width: 104px; height: 84px; }
+  .reader-stream { max-width: 100%; gap: 12px; }
   .more-btn { opacity: 1; }
 }

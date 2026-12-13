@@ -16,16 +16,16 @@ const SERVER_PY = path.join(ROOT, 'comic_workbench', 'server.py');
 const EXPECTED_JS = ['api.js', 'markdown.js', 'sidebar.js', 'chat.js', 'storyboard.js', 'gallery.js', 'publication.js', 'settings.js', 'app.js'];
 const LINE_CAPS = {
   'index.html': 245,
-  'style.css': 520,
+  'style.css': 575,
   'js/api.js': 240,
   'js/markdown.js': 240,
   'js/sidebar.js': 280,
   'js/chat.js': 860,
   'js/storyboard.js': 760,
-  'js/gallery.js': 750,
+  'js/gallery.js': 950,
   'js/publication.js': 360,
   'js/settings.js': 280,
-  'js/app.js': 435,
+  'js/app.js': 440,
 };
 
 async function loadJsModule(filename) {
@@ -7611,8 +7611,368 @@ test('storyboard.js narrative review auto-saves dirty spec, streams 2-step progr
 test('app.js wires storyboard onDiscussSuggestion to chat.prefillSuggestion and index.html defines minimal intentDrawer container', () => {
   const appSrc = fs.readFileSync(path.join(JS_DIR, 'app.js'), 'utf8');
   assert.match(appSrc, /onDiscussSuggestion:\s*\(text\)\s*=>\s*\{\s*if \(narrowMq\.matches\) setPane\('chat'\);\s*chat\.prefillSuggestion\(text\);\s*\}/);
-  assert.match(appSrc, /chat\.updateChatProgress\(p\);[\s\S]*storyboard\.updateChatProgress\(p\);/);
+  assert.match(appSrc, /onOpenStoryboardPage:\s*\(pk\)\s*=>\s*\{\s*switchTab\('storyboard',\s*true\);\s*storyboard\.focusPage\?\.\(pk\);\s*\}/);
+  assert.match(appSrc, /chat\.updateChatProgress\(p\);[\s\S]*storyboard\.updateChatProgress\(p\);[\s\S]*gallery\.updateChatProgress\(p\);/);
 
   const html = fs.readFileSync(path.join(ASSETS, 'index.html'), 'utf8');
   assert.match(html, /<details id="intentDrawer" class="materials-drawer">[\s\S]*<summary id="intentSummary">创作意图（可选 · 点击提炼或编辑）<\/summary>[\s\S]*<div id="intentBody" class="materials-body"><\/div>[\s\S]*<\/details>/);
+});
+
+test('gallery.js reader mode summarizes missing/unadopted/stale pages, supports version compare, jumps back to cards & storyboard, and resets on work switch', async () => {
+  class GalEl {
+    constructor(nodeType, tagOrText) {
+      this.nodeType = nodeType;
+      this.tag = nodeType === 1 ? tagOrText.toLowerCase() : null;
+      this.data = nodeType === 3 ? String(tagOrText) : null;
+      this.className = '';
+      this.dataset = {};
+      this.attrs = {};
+      this.childNodes = [];
+      this.parentNode = null;
+      this.listeners = {};
+      this.value = '';
+      this.checked = false;
+      this.disabled = false;
+      this.hidden = false;
+      this.open = false;
+      this.scrollTop = 0;
+      this.scrolledIntoView = 0;
+    }
+    get children() { return this.childNodes.filter((c) => c.nodeType === 1); }
+    get firstChild() { return this.childNodes[0] || null; }
+    append(...nodes) { for (const n of nodes) this.appendChild(typeof n === 'string' ? new GalEl(3, n) : n); }
+    appendChild(child) { child.parentNode = this; this.childNodes.push(child); return child; }
+    removeChild(child) { const i = this.childNodes.indexOf(child); if (i !== -1) { this.childNodes.splice(i, 1); child.parentNode = null; } return child; }
+    replaceWith(node) { const i = this.parentNode?.childNodes.indexOf(this) ?? -1; if (i !== -1) { node.parentNode = this.parentNode; this.parentNode.childNodes[i] = node; this.parentNode = null; } }
+    setAttribute(k, v) { this.attrs[k] = String(v); }
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+    addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
+    async trigger(type, ev = {}) { for (const fn of this.listeners[type] || []) await fn({ target: this, ...ev }); }
+    scrollIntoView() { this.scrolledIntoView += 1; }
+    get textContent() { return this.nodeType === 3 ? this.data : this.childNodes.map((c) => c.textContent).join(''); }
+    set textContent(v) { this.childNodes = v === '' ? [] : [new GalEl(3, String(v))]; }
+  }
+
+  const paneGallery = new GalEl(1, 'div');
+  const prevDoc = globalThis.document;
+  const prevFetch = globalThis.fetch;
+  const openedStoryboard = [];
+  const lightboxCalls = [];
+  globalThis.document = {
+    getElementById: (id) => (id === 'paneGallery' ? paneGallery : null),
+    createElement: (tag) => new GalEl(1, tag),
+    createTextNode: (text) => new GalEl(3, text),
+  };
+  globalThis.fetch = async () => ({ ok: false, status: 404, headers: { get: () => '' }, blob: async () => ({}) });
+
+  try {
+    const { createGallery } = await loadGalleryModule();
+    const gallery = createGallery({
+      onNotify: () => {},
+      onRefreshWork: async () => {},
+      onOpenLightbox: (url, title) => lightboxCalls.push({ url, title }),
+      onOpenStoryboardPage: (pk) => openedStoryboard.push(pk),
+    });
+
+    gallery.render({
+      work: { id: 'w-reader', project_id: null },
+      references: [{ id: 'r1' }],
+      pages: [
+        {
+          page_key: 'p1', display_mark: '1/3', role: 'main', adopted_candidate_id: 'c1-v1', stale: false,
+          candidates: [
+            { id: 'c1-v2', text_check: { decision: 'pass', summary: '一致', issues: [] } },
+            { id: 'c1-v1', text_check: { decision: 'pass', summary: '一致', issues: [] } },
+          ],
+        },
+        {
+          page_key: 'p2', display_mark: '2/3', role: 'main', adopted_candidate_id: null, stale: false,
+          candidates: [{ id: 'c2-v1', text_check: { decision: 'pass', summary: '一致', issues: [] } }],
+        },
+        { page_key: 'p3', display_mark: '3/3', role: 'main', adopted_candidate_id: null, stale: false, candidates: [] },
+        {
+          page_key: 'app1', display_mark: '附页', role: 'appendix', adopted_candidate_id: 'ca-v1', stale: true,
+          candidates: [{ id: 'ca-v1', text_check: { decision: 'pass', summary: '一致', issues: [] } }],
+        },
+      ],
+    });
+
+    // Default mode is cards ('逐页审阅')
+    assert.equal(findElements(paneGallery, 'button').find((b) => b.dataset.galleryMode === 'cards').getAttribute('aria-pressed'), 'true');
+    assert.equal(findElements(paneGallery).find((n) => n.dataset.readerView === '1'), undefined);
+
+    // Switch to reader mode ('连贯预览')
+    await findElements(paneGallery, 'button').find((b) => b.dataset.galleryMode === 'reader').trigger('click');
+    const readerView = findElements(paneGallery).find((n) => n.dataset.readerView === '1');
+    assert.ok(readerView, 'must render data-reader-view="1" in reader mode');
+    assert.equal(findElements(paneGallery, 'button').find((b) => b.dataset.galleryMode === 'reader').getAttribute('aria-pressed'), 'true');
+
+    // Summary nav shows total, adopted, missing, unadopted, stale counts + jump buttons for all 4 pages
+    const nav = findElements(readerView).find((n) => n.dataset.readerNav === '1');
+    for (const txt of ['共 4 页', '已采用 2 页', '缺页 1 页', '未采用 1 页', '过期 1 页']) {
+      assert.ok(nav.textContent.includes(txt), `reader nav missing ${txt}`);
+    }
+    const jumpBtns = findElements(nav, 'button').filter((b) => b.dataset.readerJump);
+    assert.deepEqual(jumpBtns.map((b) => b.dataset.readerJump), ['p1', 'p2', 'p3', 'app1']);
+
+    // Jump scrolls target reader page into view
+    const app1Reader = findElements(readerView, 'article').find((a) => a.dataset.readerPage === 'app1');
+    await jumpBtns[3].trigger('click');
+    assert.equal(app1Reader.scrolledIntoView, 1);
+
+    // p1 prioritizes adopted candidate (版本 1) and supports switching to 版本 2 for side-by-side comparison
+    const p1Reader = findElements(readerView, 'article').find((a) => a.dataset.readerPage === 'p1');
+    assert.equal(findElements(p1Reader).find((n) => n.dataset.readerVerLabel === 'p1').textContent, '已采用 · 版本 1');
+    const p1Img = findElements(p1Reader, 'img')[0];
+    await p1Img.trigger('click');
+    assert.ok(lightboxCalls.at(-1).url.includes('/candidates/c1-v1/image'));
+
+    await findElements(p1Reader, 'button').find((b) => b.dataset.readerVerBtn === 'p1:c1-v2').trigger('click');
+    const p1AfterSwitch = findElements(paneGallery, 'article').find((a) => a.dataset.readerPage === 'p1');
+    assert.equal(findElements(p1AfterSwitch).find((n) => n.dataset.readerVerLabel === 'p1').textContent, '对比预览 · 版本 2');
+
+    // p2 unadopted banner, p3 missing placeholder, app1 stale banner
+    assert.ok(findElements(paneGallery).find((n) => n.dataset.readerUnadopted === 'p2'));
+    assert.ok(findElements(paneGallery).find((n) => n.dataset.readerMissing === 'p3'));
+    assert.ok(findElements(paneGallery).find((n) => n.dataset.readerStale === 'app1'));
+
+    // "去改分镜" invokes onOpenStoryboardPage(pk)
+    await findElements(paneGallery, 'button').find((b) => b.dataset.openStoryboardPage === 'p3').trigger('click');
+    assert.deepEqual(openedStoryboard, ['p3']);
+
+    // Zero inline style in reader mode
+    for (const node of findElements(paneGallery)) {
+      assert.equal(node.getAttribute('style'), null, `reader node <${node.tag}> must not carry inline style`);
+    }
+
+    // "去逐页审阅" switches back to cards mode and scrolls target page card into view
+    await findElements(paneGallery, 'button').find((b) => b.dataset.openCardsPage === 'p2').trigger('click');
+    assert.equal(findElements(paneGallery).find((n) => n.dataset.readerView === '1'), undefined);
+    const p2Card = paneGallery.children.find((c) => c.dataset.pageKey === 'p2');
+    assert.ok(p2Card);
+    assert.equal(p2Card.scrolledIntoView, 1);
+
+    // Switch back to reader, then switch work -> resets viewMode to cards
+    await findElements(paneGallery, 'button').find((b) => b.dataset.galleryMode === 'reader').trigger('click');
+    assert.ok(findElements(paneGallery).find((n) => n.dataset.readerView === '1'));
+    gallery.render({
+      work: { id: 'w-other', project_id: null },
+      references: [{ id: 'r1' }],
+      pages: [{ page_key: 'p1', display_mark: '1/1', role: 'main', adopted_candidate_id: null, candidates: [] }],
+    });
+    assert.equal(findElements(paneGallery).find((n) => n.dataset.readerView === '1'), undefined);
+    assert.equal(findElements(paneGallery, 'button').find((b) => b.dataset.galleryMode === 'cards').getAttribute('aria-pressed'), 'true');
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test('gallery.js whole-work finished review handles gating, live progress, real image coverage, actions, reuse, force rerun, stale banner, and work-switch reset', async () => {
+  class RevEl {
+    constructor(nodeType, tagOrText) {
+      this.nodeType = nodeType;
+      this.tag = nodeType === 1 ? tagOrText.toLowerCase() : null;
+      this.data = nodeType === 3 ? String(tagOrText) : null;
+      this.className = '';
+      this.dataset = {};
+      this.attrs = {};
+      this.childNodes = [];
+      this.parentNode = null;
+      this.listeners = {};
+      this.value = '';
+      this.checked = false;
+      this.disabled = false;
+      this.hidden = false;
+      this.open = false;
+      this.scrollTop = 0;
+      this.scrolledIntoView = 0;
+    }
+    get children() { return this.childNodes.filter((c) => c.nodeType === 1); }
+    get firstChild() { return this.childNodes[0] || null; }
+    append(...nodes) { for (const n of nodes) this.appendChild(typeof n === 'string' ? new RevEl(3, n) : n); }
+    appendChild(child) { child.parentNode = this; this.childNodes.push(child); return child; }
+    removeChild(child) { const i = this.childNodes.indexOf(child); if (i !== -1) { this.childNodes.splice(i, 1); child.parentNode = null; } return child; }
+    replaceWith(node) { const i = this.parentNode?.childNodes.indexOf(this) ?? -1; if (i !== -1) { node.parentNode = this.parentNode; this.parentNode.childNodes[i] = node; this.parentNode = null; } }
+    setAttribute(k, v) { this.attrs[k] = String(v); }
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+    addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
+    async trigger(type, ev = {}) { for (const fn of this.listeners[type] || []) await fn({ target: this, ...ev }); }
+    scrollIntoView() { this.scrolledIntoView += 1; }
+    get textContent() { return this.nodeType === 3 ? this.data : this.childNodes.map((c) => c.textContent).join(''); }
+    set textContent(v) { this.childNodes = v === '' ? [] : [new RevEl(3, String(v))]; }
+  }
+
+  const paneGallery = new RevEl(1, 'div');
+  const prevDoc = globalThis.document;
+  const prevFetch = globalThis.fetch;
+  const fetchCalls = [];
+  const notices = [];
+  const openedStoryboard = [];
+  const discussed = [];
+  let resolveRun = null;
+  let nextResp = null;
+
+  const partialReview = {
+    id: 'wrev-1', work_id: 'w-fin', kind: 'finished', status: 'ready',
+    storyboard_rev: 2, storyboard_sha256: 'sb2', intent_rev: 1, intent_sha256: 'in1', adopted_fingerprint: 'fp1',
+    stale: false, stale_reasons: [], reused: false, created_at: '2026-04-02T10:00:00Z',
+    coverage: {
+      inspected_pages: [{ page_key: 'p1', page_mark: '1/2', role: 'main', candidate_id: 'c1', image_sha256: 'sha1', stale: true }],
+      missing_pages: [{ page_key: 'p2', page_mark: '2/2', role: 'main' }],
+      stale_pages: [{ page_key: 'p1', page_mark: '1/2', role: 'main', candidate_id: 'c1' }],
+      inspected_count: 1, total_pages: 2,
+    },
+    editorial: {
+      verdict: 'suggest_changes',
+      narrative_coherence: 'pass',
+      intent_alignment: 'drifted',
+      visual_consistency: 'needs_attention',
+      summary: '已核查第 1 页成稿图，第 2 页尚未采用未核查；首图主视觉弱化了核心对照。',
+      strengths: ['线条清晰，标题辨识度好'],
+      issues: [{
+        id: 'fin-iss-1', category: 'intent_lost_in_drawing', where: '第 1 页（p1）第 1 格',
+        affected_pages: ['p1'],
+        problem: '画面只画了单侧界面，把原本要强调的左右对照画丢了。',
+        evidence: '第 1 张已采用成稿图右下区域仅展示单卡。',
+        reader_impact: '读者难以一眼看出前后方案差异。',
+        minimal_fix: '回到 p1 补齐左右分屏对照并重绘。',
+      }],
+    },
+  };
+
+  const passReview = {
+    ...partialReview, id: 'wrev-2', reused: false,
+    coverage: { inspected_pages: [{ page_key: 'p1', page_mark: '1/2' }, { page_key: 'p2', page_mark: '2/2' }], missing_pages: [], stale_pages: [], inspected_count: 2, total_pages: 2 },
+    editorial: { verdict: 'pass', narrative_coherence: 'pass', intent_alignment: 'pass', visual_consistency: 'pass', summary: '整篇 2 页成稿画风统一、紧扣意图。', strengths: ['跨页角色一致'], issues: [] },
+  };
+
+  globalThis.document = {
+    getElementById: (id) => (id === 'paneGallery' ? paneGallery : null),
+    createElement: (tag) => new RevEl(1, tag),
+    createTextNode: (text) => new RevEl(3, text),
+  };
+  globalThis.fetch = async (url, opts = {}) => {
+    const method = opts.method || 'GET';
+    const body = opts.body ? JSON.parse(opts.body) : null;
+    if (method === 'POST') {
+      fetchCalls.push({ method, url, body });
+      if (url.endsWith('/work-review/run')) {
+        if (nextResp) { const r = nextResp; nextResp = null; return jsonResp(r); }
+        return new Promise((resolve) => { resolveRun = (data) => resolve(jsonResp(data)); });
+      }
+      return jsonResp({ ok: true });
+    }
+    return { ok: false, status: 404, headers: { get: () => '' }, blob: async () => ({}) };
+  };
+
+  try {
+    const { createGallery } = await loadGalleryModule();
+    const gallery = createGallery({
+      onNotify: (msg, kind) => notices.push({ msg, kind }),
+      onRefreshWork: async () => {},
+      onOpenLightbox: () => {},
+      onOpenStoryboardPage: (pk) => openedStoryboard.push(pk),
+      onDiscussSuggestion: (text) => discussed.push(text),
+    });
+
+    // 1. No adopted pages -> work review button disabled
+    gallery.render({
+      work: { id: 'w-fin', project_id: null }, references: [{ id: 'r1' }], work_review: null,
+      pages: [{ page_key: 'p1', display_mark: '1/2', role: 'main', adopted_candidate_id: null, candidates: [] }],
+    });
+    assert.equal(findElements(paneGallery, 'button').find((b) => b.dataset.workReviewBtn === '1').disabled, true);
+
+    // 2. With 1 adopted page + 1 missing page -> button enabled, runs { force: false } with live progress bar
+    gallery.render({
+      work: { id: 'w-fin', project_id: null }, references: [{ id: 'r1' }], work_review: null,
+      pages: [
+        { page_key: 'p1', display_mark: '1/2', role: 'main', adopted_candidate_id: 'c1', stale: true, candidates: [{ id: 'c1', text_check: { decision: 'pass', summary: '一致', issues: [] } }] },
+        { page_key: 'p2', display_mark: '2/2', role: 'main', adopted_candidate_id: null, stale: false, candidates: [] },
+      ],
+    });
+    const runBtn = findElements(paneGallery, 'button').find((b) => b.dataset.workReviewBtn === '1');
+    assert.equal(runBtn.disabled, false);
+    const pRun = runBtn.trigger('click');
+    await new Promise((r) => setTimeout(r, 0));
+
+    assert.equal(fetchCalls[0].url, '/api/works/w-fin/work-review/run');
+    assert.deepEqual(fetchCalls[0].body, { force: false });
+    const liveBar = findElements(paneGallery).find((n) => n.dataset.workReviewLive === '1');
+    assert.ok(liveBar, 'must show .page-live-bar while work review runs');
+    gallery.updateChatProgress({ work_id: 'w-fin', kind: 'work_review', phase: 'reviewing', message: '正在核查 1 张真实成稿图' });
+    assert.ok(liveBar.textContent.includes('整篇成稿复核：正在核查 1 张真实成稿图'));
+
+    resolveRun(partialReview);
+    await pRun;
+
+    // 3. Result card renders verdict, coherence, intent, visual pills + honest real-image coverage & missing/stale disclosures
+    const card = findElements(paneGallery).find((n) => n.dataset.workReviewCard === '1');
+    assert.ok(card, 'must render data-work-review-card="1"');
+    assert.equal(findElements(card).find((n) => n.dataset.workReviewVerdict === 'suggest_changes').textContent, '建议关注以下问题');
+    assert.equal(findElements(card).find((n) => n.dataset.workReviewCoherence === 'pass').textContent, '叙事连贯');
+    assert.equal(findElements(card).find((n) => n.dataset.workReviewIntent === 'drifted').textContent, '疑似偏离意图');
+    assert.equal(findElements(card).find((n) => n.dataset.workReviewVisual === 'needs_attention').textContent, '视觉需关注');
+    assert.ok(!/\/100|得分|评分/.test(card.textContent), 'must not display numeric scores');
+
+    const covBox = findElements(card).find((n) => n.dataset.workReviewCoverage === '1');
+    assert.ok(covBox.textContent.includes('已看真实成稿图 1 / 2 页'));
+    assert.ok(findElements(covBox).find((n) => n.dataset.workReviewMissing === '1').textContent.includes('p2'));
+    assert.ok(findElements(covBox).find((n) => n.dataset.workReviewStalePages === '1').textContent.includes('p1'));
+
+    // Card stays visible in reader mode too, and actions work: locateGalleryPage, openStoryboardPage, discussWorkIssue
+    await findElements(paneGallery, 'button').find((b) => b.dataset.galleryMode === 'reader').trigger('click');
+    const readerCard = findElements(paneGallery).find((n) => n.dataset.workReviewCard === '1');
+    assert.ok(readerCard, 'work review card must stay visible in reader mode');
+    const p1Reader = findElements(paneGallery, 'article').find((a) => a.dataset.readerPage === 'p1');
+    await findElements(readerCard, 'button').find((b) => b.dataset.locateGalleryPage === 'p1').trigger('click');
+    assert.equal(p1Reader.scrolledIntoView, 1);
+    await findElements(readerCard, 'button').find((b) => b.dataset.openStoryboardPage === 'p1').trigger('click');
+    assert.deepEqual(openedStoryboard, ['p1']);
+    await findElements(readerCard, 'button').find((b) => b.dataset.discussWorkIssue === 'fin-iss-1').trigger('click');
+    assert.equal(discussed.length, 1);
+    assert.ok(discussed[0].includes('整篇成稿复核') && discussed[0].includes('意图画丢'));
+
+    // 4. Dismiss hides card; clicking top button again reuses valid review and reopens card
+    await findElements(readerCard, 'button').find((b) => b.dataset.workReviewDismiss === '1').trigger('click');
+    assert.equal(findElements(paneGallery).find((n) => n.dataset.workReviewCard === '1'), undefined);
+
+    nextResp = { ...partialReview, reused: true };
+    await findElements(paneGallery, 'button').find((b) => b.dataset.workReviewBtn === '1').trigger('click');
+    assert.ok(findElements(paneGallery).find((n) => n.dataset.workReviewCard === '1'));
+    assert.ok(notices.at(-1).msg.includes('已复用'));
+
+    // 5. Rerun sends { force: true } and renders pass green box
+    nextResp = passReview;
+    await findElements(paneGallery, 'button').find((b) => b.dataset.workReviewRerun === '1').trigger('click');
+    assert.deepEqual(fetchCalls.at(-1).body, { force: true });
+    assert.ok(findElements(paneGallery).find((n) => n.dataset.workReviewPass === '1'));
+
+    // 6. Stale banner renders stale_reasons clearly
+    gallery.render({
+      work: { id: 'w-fin', project_id: null }, references: [{ id: 'r1' }],
+      work_review: { ...passReview, stale: true, stale_reasons: ['已采用画稿版本已变更', '分镜已更新'] },
+      pages: [
+        { page_key: 'p1', display_mark: '1/2', role: 'main', adopted_candidate_id: 'c1', candidates: [{ id: 'c1' }] },
+        { page_key: 'p2', display_mark: '2/2', role: 'main', adopted_candidate_id: 'c2', candidates: [{ id: 'c2' }] },
+      ],
+    });
+    const staleBanner = findElements(paneGallery).find((n) => n.dataset.workReviewStale === '1');
+    assert.ok(staleBanner && staleBanner.textContent.includes('已采用画稿版本已变更、分镜已更新'));
+
+    // Zero inline style
+    for (const node of findElements(paneGallery)) {
+      assert.equal(node.getAttribute('style'), null, `work-review node <${node.tag}> must not carry inline style`);
+    }
+
+    // 7. Switching work resets review card and dismiss state
+    gallery.render({
+      work: { id: 'w-other', project_id: null }, references: [{ id: 'r1' }], work_review: null,
+      pages: [{ page_key: 'p1', display_mark: '1/1', role: 'main', adopted_candidate_id: null, candidates: [] }],
+    });
+    assert.equal(findElements(paneGallery).find((n) => n.dataset.workReviewCard === '1'), undefined);
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.fetch = prevFetch;
+  }
 });

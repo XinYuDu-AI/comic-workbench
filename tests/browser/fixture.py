@@ -195,6 +195,22 @@ class FixtureBackend(ExecutionBackend):
                 on_event({"type": "progress", "phase": "thinking", "message": "正在规划分镜格数与对白…"})
                 time.sleep(0.8)
             props = (request.output_schema or {}).get("properties") or {}
+            if "intent" in props and "note" in props:
+                on_event({"type": "progress", "phase": "thinking", "message": "正在从讨论与分镜提炼候选创作意图…"})
+                payload = {
+                    "intent": {
+                        "target_reader": "对检索原理好奇的普通读者",
+                        "core_question": "为什么加了索引目录查找会变快？",
+                        "thesis": "索引把逐排线性翻找变成按目录卡片直达书架。",
+                        "reader_takeaway": "记住先查目录再直达书架的两步定位直觉。",
+                        "opening_question": "十排高大书架里怎么一眼找到想要的那本书？",
+                        "must_keep": ["十排书架逐排翻找与目录卡片定位的对比"],
+                        "confirmed_decisions": ["用图书馆目录柜类比数据库索引"],
+                        "exclusions": ["不堆砌底层 B+ 树指针公式"],
+                    },
+                    "note": "已根据讨论与分镜整理候选创作意图，请核对后再决定是否保存。",
+                }
+                return ExecutionResult(text=json.dumps(payload, ensure_ascii=False), capabilities={"text"})
             if "summary" in props and "page" in props:
                 if "慢速单页改写测试" in request.prompt:
                     on_event({"type": "progress", "phase": "thinking", "message": "正在重构本页镜头与对白…"})
@@ -307,6 +323,80 @@ class FixtureBackend(ExecutionBackend):
             return ExecutionResult(text=json.dumps({"blocks": blocks}, ensure_ascii=False), capabilities={"text"})
         if op == "review":
             props = (request.output_schema or {}).get("properties") or {}
+            if "perceived_story" in props:
+                on_event({"type": "progress", "phase": "blind_read", "message": "正在模拟陌生读者通读整篇分镜…"})
+                payload = {
+                    "perceived_story": "馆长用图书馆目录柜帮发愁的读者快速定位书架，并在附页回顾了两步查书流程。",
+                    "opening_question": "十排高大书架里怎么快速找到想要的那本书？",
+                    "question_answered": "yes",
+                    "answer_evidence": "p1 展示了目录卡片定位书架，app1 总结了先查索引再取书。",
+                    "confusing_jumps": [],
+                    "missing_links": [
+                        {
+                            "page_keys": ["p1", "app1"],
+                            "description": "从目录卡片到 O(log N) 复杂度之间略显跳跃",
+                            "evidence": "app1 直接出现 O(log N) 屏幕文字",
+                        }
+                    ],
+                    "without_slogan_clear": "yes",
+                    "without_slogan_note": "书架与目录柜的对照画面本身已经说清核心原理。",
+                    "reader_takeaway": "查目录卡片比逐排翻找快得多。",
+                    "drop_off_pages": [],
+                }
+                return ExecutionResult(text=json.dumps(payload, ensure_ascii=False), capabilities={"text"})
+            if "narrative_coherence_summary" in props:
+                on_event({"type": "progress", "phase": "editorial", "message": "正在对照创作意图完成编辑审查…"})
+                has_intent = "作者当前尚未填写或确认创作意图" not in request.prompt
+                payload = {
+                    "verdict": "suggest_changes",
+                    "narrative_coherence": "needs_attention",
+                    "narrative_coherence_summary": "整体起承自然，但第 1 页到总结附页的复杂度过渡可以更平滑。",
+                    "intent_alignment": "pass" if has_intent else "no_intent",
+                    "intent_alignment_summary": (
+                        "紧扣图书馆目录对比主线，未偏离已确认创作意图。"
+                        if has_intent
+                        else "当前尚未设置创作意图，仅做独立叙事连贯性审查。"
+                    ),
+                    "summary": "陌生读者能看懂目录加速原理，建议在总结附页补充一句白话衔接 O(log N)。",
+                    "strengths": ["第 1 页书架与目录柜对比直观易懂"],
+                    "issues": [
+                        {
+                            "id": "nar-iss-1",
+                            "category": "narrative_gap",
+                            "where": "总结附页（app1）第 1 格",
+                            "affected_pages": ["app1"],
+                            "problem": "从目录卡片直接跳到 O(log N) 符号，非技术读者可能短暂卡顿。",
+                            "evidence": "盲读反馈指出 p1 到 app1 之间缺少对符号的白话过渡。",
+                            "reader_impact": "普通读者在结尾回顾时容易被术语分散注意力。",
+                            "minimal_fix": "在 app1 对白中补一句「不用一本本翻，每次把范围折半」，再对应 O(log N)。",
+                        }
+                    ],
+                }
+                return ExecutionResult(text=json.dumps(payload, ensure_ascii=False), capabilities={"text"})
+            if "visual_consistency" in props:
+                on_event({"type": "progress", "phase": "reviewing", "message": f"正在核查 {len(request.images)} 张真实成稿图…"})
+                has_intent = "作者当前尚未填写或确认创作意图" not in request.prompt
+                payload = {
+                    "verdict": "suggest_changes",
+                    "narrative_coherence": "pass",
+                    "intent_alignment": "pass" if has_intent else "no_intent",
+                    "visual_consistency": "pass",
+                    "summary": f"已核查 {len(request.images)} 张已采用成稿图，整体画风与角色外观保持统一。",
+                    "strengths": ["馆长蓝色围巾与暖白纸面画风跨页一致"],
+                    "issues": [
+                        {
+                            "id": "fin-iss-1",
+                            "category": "readability",
+                            "where": "第 1 页（p1）屏幕代码区",
+                            "affected_pages": ["p1"],
+                            "problem": "索引目录柜旁的 SQL 字号略紧凑，手机竖屏浏览时建议略微放大留白。",
+                            "evidence": "基于第 1 张已采用成稿图观察，右下角屏幕框内文字密度偏高。",
+                            "reader_impact": "移动端连贯滑屏阅读时需要停顿放大才能看清。",
+                            "minimal_fix": "保持台词不变，适度放大屏幕区域或分行排版 SQL 语句。",
+                        }
+                    ],
+                }
+                return ExecutionResult(text=json.dumps(payload, ensure_ascii=False), capabilities={"text"})
             if "positive_instruction" in props:
                 payload = {
                     "diagnosis": "第1格设备机位存在反面屏幕与接口错位问题。",

@@ -163,6 +163,8 @@ const gallery = createGallery({
   onOpenLightbox: openLightbox,
   onConfirm: confirmModal,
   onDiscussCandidate: (info) => { chat.attachCandidate(info); if (narrowMq.matches) setPane('chat'); chat.focusComposer(); },
+  onOpenStoryboardPage: (pk) => { switchTab('storyboard', true); storyboard.focusPage?.(pk); },
+  onDiscussSuggestion: (text) => { if (narrowMq.matches) setPane('chat'); chat.prefillSuggestion(text); },
   formatModel: formatModelName,
 });
 
@@ -318,6 +320,7 @@ function handleSseEvent({ event, data }) {
     const p = data || {};
     chat.updateChatProgress(p);
     storyboard.updateChatProgress(p);
+    gallery.updateChatProgress(p);
     publication.updateChatProgress(p);
     return;
   }

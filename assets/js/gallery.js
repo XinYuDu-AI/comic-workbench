@@ -12,6 +12,15 @@ const LIVE_PREFIX = { draw: '正在绘制本页', revise: '正在修订本页', 
 const STAGE_PREFIX = { text_read: '正在盲读核字', review: '正在 5 维复核', repair: '正在自动修复' };
 const STAGE_BUSY_LABEL = { text_read: '核字中…', review: '复核中…', repair: '修复中…' };
 const RISK_TC_REASON = { differ: '文字核验有差异', uncertain: '文字建议目视确认', invalid: '文字需重新核对' };
+const WORK_ISSUE_CATS = {
+  intent_lost_in_drawing: '意图画丢', character_drift: '人物漂移', style_drift: '画风漂移',
+  missing_contrast: '缺少对照', narrative_gap: '叙事断层', title_mismatch: '标题偏差', readability: '画面可读', other: '其他建议',
+};
+const formatWorkIssueDiscuss = (iss) => {
+  const cat = WORK_ISSUE_CATS[iss.category] || '成稿建议';
+  const pks = (iss.affected_pages || []).length ? `（涉及：${iss.affected_pages.join('、')}）` : '';
+  return `【整篇成稿复核 · ${cat}】${iss.where || ''}${pks}\n问题：${iss.problem || ''}\n建议改法：${iss.minimal_fix || ''}\n想和你一起讨论怎么调整或返工这部分。`;
+};
 const busyLabelOf = (bp) => (bp.status === 'queued' ? '排队中…' : (STAGE_BUSY_LABEL[bp.stage] || BUSY_LABEL[bp.kind] || '处理中…'));
 const EFFORTS = new Set(['low', 'medium', 'high', 'xhigh']);
 const normEffort = (v) => (EFFORTS.has(v) ? v : 'high');
@@ -81,10 +90,12 @@ export function formatIssue(iss) {
 export function createGallery(cb) {
   const root = document.getElementById('paneGallery');
   let workId = null, projectId = null, pages = [], allPagesBusy = false, hasRefs = true, addingRefGuide = false, adoptingAll = false;
+  let viewMode = 'cards', workReview = null, lastWorkReviewId = '', workReviewDismissed = false, workReviewState = null, workReviewTimer = null;
   const busyPages = new Map(), jobsById = new Map(), progressByPage = new Map(), submittingPages = new Set(), submittingActionByPage = new Map(), downloadingPages = new Set(), pendingByPage = new Map(), dismissedRefGuide = new Set();
-  const viewingByPage = new Map(), checkedIssues = new Map(), noteByPage = new Map();
+  const viewingByPage = new Map(), readerViewingByPage = new Map(), checkedIssues = new Map(), noteByPage = new Map(), reviewingWorks = new Set();
   const deepByPage = new Map(), refineByPage = new Map(), minorOpen = new Set(), drawerOpen = new Set(), pageErrors = new Map();
   const isPageBusy = (pk) => allPagesBusy || submittingPages.has(pk) || busyPages.has(pk);
+  const isWorkReviewing = () => Boolean(workId && reviewingWorks.has(workId));
   const formatModel = (id) => (typeof cb.formatModel === 'function' ? cb.formatModel(id) : (String(id || '').trim() || '默认模型'));
   const liveBarText = (pk, bp) => `${bp?.status === 'queued' ? '本页排队中' : (STAGE_PREFIX[bp?.stage] || LIVE_PREFIX[bp?.kind] || '正在处理本页')}：${progressByPage.get(pk) || (bp?.status === 'queued' ? '等待并行空位…' : '正在准备与规划步骤…')}`;
   function renderPageLiveBar(pk, bp) {
@@ -106,7 +117,10 @@ export function createGallery(cb) {
 
   const pageCards = () => [...(root.children || root.childNodes || [])].filter((n) => n?.dataset?.pageKey);
   const findGalleryBar = () => [...(root.children || root.childNodes || [])].find((n) => n?.dataset?.galleryBar) || null;
+  const findWorkReviewLive = () => [...(root.children || root.childNodes || [])].find((n) => n?.dataset?.workReviewLive) || null;
+  const findWorkReviewCard = () => [...(root.children || root.childNodes || [])].find((n) => n?.dataset?.workReviewCard) || null;
   const findRefBanner = () => [...(root.children || root.childNodes || [])].find((n) => n?.dataset?.refGuide) || null;
+  const firstContentNode = () => [...(root.children || root.childNodes || [])].find((n) => n?.dataset?.pageKey || n?.dataset?.readerView) || null;
   const postReference = (wid, pid, pk) => api(
     'POST',
     pid ? `/api/projects/${encodeURIComponent(pid)}/references` : `/api/works/${encodeURIComponent(wid)}/references`,
@@ -601,41 +615,232 @@ export function createGallery(cb) {
     }
   }
 
+  const stopWorkReview = () => { if (workReviewTimer) { clearInterval(workReviewTimer); workReviewTimer = null; } workReviewState = null; };
+  function syncWorkReviewBar() {
+    if (!workReviewState) return;
+    const bar = findWorkReviewLive();
+    if (!bar) return;
+    const msgEl = findDesc(bar, (n) => hasCls(n, 'page-live-msg')), secEl = findDesc(bar, (n) => hasCls(n, 'chat-activity-elapsed'));
+    if (msgEl) msgEl.textContent = `整篇成稿复核：${workReviewState.message}`;
+    if (secEl) secEl.textContent = `已用 ${Math.max(0, Math.floor((Date.now() - workReviewState.startedAt) / 1000))}s`;
+  }
+  function updateChatProgress(payload) {
+    if (!payload || payload.kind !== 'work_review' || !workReviewState) return;
+    if (payload.work_id && payload.work_id !== (workReviewState.workId || workId)) return;
+    const msg = [payload.message, payload.detail].filter(Boolean).join(' · ');
+    if (msg) { workReviewState.message = msg; syncWorkReviewBar(); }
+  }
+  function focusGalleryPage(pk) {
+    if (!pk) return false;
+    const target = viewMode === 'reader' ? findDesc(root, (n) => n.dataset?.readerPage === pk) : pageCards().find((c) => c.dataset.pageKey === pk);
+    if (!target) return false;
+    target.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+    return true;
+  }
+  const openInCards = (pk) => { if (viewMode !== 'cards') { viewMode = 'cards'; drawUI(true); } focusGalleryPage(pk); };
+
+  async function runWorkReview(force = false) {
+    if (!workId || reviewingWorks.has(workId) || !pages.some((p) => p.adopted_candidate_id)) return;
+    const boundWorkId = workId, adoptedCount = pages.filter((p) => p.adopted_candidate_id).length;
+    workReviewDismissed = false; reviewingWorks.add(boundWorkId); stopWorkReview();
+    workReviewState = { workId: boundWorkId, message: `正在审阅 ${adoptedCount} 张已采用成稿并核对整篇一致性…`, startedAt: Date.now() };
+    workReviewTimer = setInterval(syncWorkReviewBar, 1000);
+    workReviewTimer?.unref?.();
+    drawUI();
+    try {
+      const res = await api('POST', `/api/works/${encodeURIComponent(boundWorkId)}/work-review/run`, { force: Boolean(force) });
+      if (workId !== boundWorkId) return;
+      workReview = res; lastWorkReviewId = res?.id || ''; workReviewDismissed = false; stopWorkReview();
+      if (res?.reused) cb.onNotify('已复用当前分镜、意图与采用版本对应的有效成稿复核结论（如需重新核查可点「重新复核」）。', 'info');
+      else { cb.onNotify('整篇成稿复核已完成。', 'good'); await cb.onRefreshWork(); }
+    } catch (err) {
+      if (workId === boundWorkId) { stopWorkReview(); cb.onNotify(err.message, 'error'); }
+    } finally {
+      if (workReviewState?.workId === boundWorkId) stopWorkReview();
+      reviewingWorks.delete(boundWorkId);
+      if (workId === boundWorkId) drawUI();
+    }
+  }
+
+  function renderWorkReviewLiveBar() {
+    if (!workReviewState || workReviewState.workId !== workId) return null;
+    return el('div', { className: 'page-live-bar', role: 'status', dataset: { workReviewLive: '1' } },
+      el('div', { className: 'page-live-info' }, el('span', { className: 'pulse-dot', 'aria-hidden': 'true' }), el('span', { className: 'page-live-msg', text: `整篇成稿复核：${workReviewState.message}` })),
+      el('span', { className: 'chat-activity-elapsed', text: `已用 ${Math.max(0, Math.floor((Date.now() - workReviewState.startedAt) / 1000))}s` }),
+    );
+  }
+
+  function renderWorkReviewCard() {
+    if (!workReview || workReviewDismissed) return null;
+    const ed = workReview.editorial || {}, cov = workReview.coverage || {};
+    const inspected = Array.isArray(cov.inspected_pages) ? cov.inspected_pages : [], missing = Array.isArray(cov.missing_pages) ? cov.missing_pages : [], stalePages = Array.isArray(cov.stale_pages) ? cov.stale_pages : [];
+    const inspectedCount = Number.isFinite(cov.inspected_count) ? cov.inspected_count : inspected.length;
+    const totalPages = Number.isFinite(cov.total_pages) ? cov.total_pages : (inspectedCount + missing.length || pages.length);
+    const marks = Object.fromEntries(pages.map((p) => [p.page_key, p.display_mark || p.page_key])), validKeys = new Set(pages.map((p) => p.page_key));
+    const fmtList = (arr) => arr.map((x) => (x.page_mark && x.page_mark !== x.page_key ? `${x.page_key}（${x.page_mark}）` : x.page_key)).join('、');
+    const passVerdict = ed.verdict === 'pass', cohPass = ed.narrative_coherence === 'pass', visPass = ed.visual_consistency === 'pass';
+    const intentPill = ed.intent_alignment === 'pass' ? ['good', '贴合创作意图'] : (ed.intent_alignment === 'drifted' ? ['danger', '疑似偏离意图'] : ['', '未设创作意图']);
+    const issues = Array.isArray(ed.issues) ? ed.issues : [], strengths = Array.isArray(ed.strengths) ? ed.strengths : [], hasAdopted = pages.some((p) => p.adopted_candidate_id);
+    return el('section', { className: 'card review-card', dataset: { workReviewCard: '1' } },
+      el('div', { className: 'card-header' },
+        el('div', { className: 'row-wrap' },
+          el('strong', { text: '整篇成稿复核' }),
+          el('span', { className: `pill ${passVerdict ? 'good' : 'warn'}`, text: passVerdict ? '成稿通过' : '建议关注以下问题', dataset: { workReviewVerdict: ed.verdict || '' } }),
+          el('span', { className: `pill ${cohPass ? 'good' : 'warn'}`, text: cohPass ? '叙事连贯' : '叙事需关注', dataset: { workReviewCoherence: ed.narrative_coherence || '' } }),
+          el('span', { className: `pill${intentPill[0] ? ` ${intentPill[0]}` : ''}`, text: intentPill[1], dataset: { workReviewIntent: ed.intent_alignment || 'no_intent' } }),
+          el('span', { className: `pill ${visPass ? 'good' : 'warn'}`, text: visPass ? '视觉一致' : '视觉需关注', dataset: { workReviewVisual: ed.visual_consistency || '' } }),
+          workReview.reused ? el('span', { className: 'pill', text: '已复用有效结论' }) : null,
+        ),
+        el('div', { className: 'row-wrap' },
+          el('button', { type: 'button', className: 'sm', text: isWorkReviewing() ? '复核中…' : '重新复核', disabled: isWorkReviewing() || !hasAdopted, dataset: { workReviewRerun: '1' }, onClick: () => runWorkReview(true) }),
+          el('button', { type: 'button', className: 'sm quiet', text: '收起', dataset: { workReviewDismiss: '1' }, onClick: () => { workReviewDismissed = true; drawUI(); } }),
+        ),
+      ),
+      el('div', { className: 'review-coverage', dataset: { workReviewCoverage: '1' } },
+        el('div', { className: 'row-wrap' },
+          el('span', { className: `pill ${missing.length ? 'warn' : 'good'}`, text: `已核查真实成稿 ${inspectedCount} / ${totalPages} 页` }),
+          inspected.length ? el('span', { className: 'hint', text: `真实成稿核查范围：已看真实成稿图 ${inspectedCount} / ${totalPages} 页（${fmtList(inspected)}）` }) : null,
+        ),
+        missing.length ? el('p', { className: 'hint', dataset: { workReviewMissing: '1' }, text: `未采用/缺页（未核查图片）：${fmtList(missing)}` }) : null,
+        stalePages.length ? el('p', { className: 'hint', dataset: { workReviewStalePages: '1' }, text: `已落后分镜的采用页：${fmtList(stalePages)}` }) : null,
+      ),
+      workReview.stale ? el('div', { className: 'alert-banner', dataset: { workReviewStale: '1' }, text: `复核结论已过期（${(workReview.stale_reasons || []).join('、') || '内容或采用版本已更新'}），建议点击「重新复核」重新核查最新成稿。` }) : null,
+      ed.summary ? el('p', { className: 'review-summary', text: ed.summary }) : null,
+      strengths.length ? el('div', { className: 'review-strengths' }, el('strong', { text: '已成立的亮点' }), el('ul', null, ...strengths.map((s) => el('li', { text: s })))) : null,
+      issues.length ? el('div', { className: 'review-issues' }, ...issues.map((iss) => {
+        const affected = Array.isArray(iss.affected_pages) ? iss.affected_pages : [], firstPk = affected.find((pk) => validKeys.has(pk)) || '';
+        return el('div', { className: 'review-issue', dataset: { workIssueId: iss.id || '' } },
+          el('div', { className: 'row-wrap' },
+            el('span', { className: `pill ${iss.category === 'intent_lost_in_drawing' ? 'danger' : 'warn'}`, text: WORK_ISSUE_CATS[iss.category] || '成稿建议' }),
+            el('strong', { text: iss.where || '整篇成稿' }),
+            ...affected.map((pk) => el('span', { className: 'pill accent', text: marks[pk] && marks[pk] !== pk ? `${pk}（${marks[pk]}）` : pk })),
+          ),
+          el('p', { text: iss.problem || '' }),
+          iss.evidence ? el('p', { className: 'hint', text: `画面依据：${iss.evidence}` }) : null,
+          iss.reader_impact ? el('p', { className: 'hint', text: `读者影响：${iss.reader_impact}` }) : null,
+          iss.minimal_fix ? el('p', { text: `建议改法：${iss.minimal_fix}` }) : null,
+          el('div', { className: 'row-wrap' },
+            firstPk ? el('button', { type: 'button', className: 'sm', text: '定位画稿', dataset: { locateGalleryPage: firstPk }, onClick: () => focusGalleryPage(firstPk) }) : null,
+            firstPk ? el('button', { type: 'button', className: 'sm', text: '去改分镜', dataset: { openStoryboardPage: firstPk }, onClick: () => cb.onOpenStoryboardPage?.(firstPk) }) : null,
+            el('button', { type: 'button', className: 'sm', text: '发到讨论区', dataset: { discussWorkIssue: iss.id || '' }, onClick: () => cb.onDiscussSuggestion?.(formatWorkIssueDiscuss(iss)) }),
+          ),
+        );
+      })) : (passVerdict ? el('div', { className: 'review-pass-box', dataset: { workReviewPass: '1' }, text: '已核查的成稿页面整体连贯统一，可直接导出交付或按需微调单页。' }) : null),
+    );
+  }
+
+  const readerCand = (page) => {
+    const cands = page.candidates || [], wanted = readerViewingByPage.get(page.page_key);
+    return (wanted && cands.find((c) => c.id === wanted)) || (page.adopted_candidate_id && cands.find((c) => c.id === page.adopted_candidate_id)) || cands[0] || null;
+  };
+
+  function renderReaderPage(page, idx) {
+    const pk = page.page_key, cands = page.candidates || [], cand = readerCand(page);
+    const candIdx = cand ? cands.findIndex((c) => c.id === cand.id) : -1, verNum = candIdx >= 0 ? cands.length - candIdx : 0;
+    const isAdopted = Boolean(cand && cand.id === page.adopted_candidate_id);
+    const verLabel = !cand ? '尚未绘制' : (isAdopted ? `已采用 · 版本 ${verNum}` : (page.adopted_candidate_id ? `对比预览 · 版本 ${verNum}` : `未采用 · 对比预览 · 版本 ${verNum}`));
+    const card = el('article', { className: 'card reader-page', dataset: { readerPage: pk } },
+      el('div', { className: 'card-header' },
+        el('div', { className: 'row-wrap' },
+          el('strong', { text: `第 ${idx + 1} 页 · ${page.display_mark || pk}（${pk}）` }),
+          el('span', { className: 'pill', text: page.role === 'appendix' ? '总结附页' : '正文' }),
+          el('span', { className: `pill ${isAdopted ? 'good' : 'warn'}`, text: verLabel, dataset: { readerVerLabel: pk } }),
+          page.stale ? el('span', { className: 'pill warn', text: '分镜已改，画稿过期' }) : null,
+        ),
+        el('div', { className: 'row-wrap' },
+          el('button', { type: 'button', className: 'sm', text: '去逐页审阅', dataset: { openCardsPage: pk }, onClick: () => openInCards(pk) }),
+          el('button', { type: 'button', className: 'sm', text: '去改分镜', dataset: { openStoryboardPage: pk }, onClick: () => cb.onOpenStoryboardPage?.(pk) }),
+        ),
+      ),
+    );
+    if (page.stale) card.append(el('div', { className: 'alert-banner', dataset: { readerStale: pk }, text: '本页分镜已更新，当前画稿可能落后于最新文案或画面，建议前往逐页审阅或重新绘制。' }));
+    if (cand && !page.adopted_candidate_id) card.append(el('div', { className: 'alert-banner', dataset: { readerUnadopted: pk }, text: '本页已有候选画稿但尚未设为采用，当前预览最新候选版本；确认后请前往逐页审阅设为采用。' }));
+    if (cands.length > 1) {
+      card.append(el('div', { className: 'cand-strip', dataset: { readerCompare: pk } }, el('span', { className: 'hint', text: '版本对比：' }),
+        ...cands.map((c, cIdx) => {
+          const vn = cands.length - cIdx;
+          return el('button', {
+            type: 'button', className: `cand-chip${c.id === cand.id ? ' selected' : ''}`, text: c.id === page.adopted_candidate_id ? `版本 ${vn}（已采用）` : `版本 ${vn}`,
+            dataset: { readerVerBtn: `${pk}:${c.id}` }, onClick: () => { if (readerViewingByPage.get(pk) !== c.id) { readerViewingByPage.set(pk, c.id); drawUI(); } },
+          });
+        })));
+    }
+    if (!cand) { card.append(el('div', { className: 'card-empty reader-placeholder', dataset: { readerMissing: pk }, text: '本页尚未绘制画稿（缺页），可点击上方「去逐页审阅」绘制此页或「去改分镜」调整内容。' })); return card; }
+    const imgPath = `/api/works/${encodeURIComponent(workId)}/candidates/${encodeURIComponent(cand.id)}/image`;
+    const img = el('img', { className: 'gallery-img reader-img', alt: `${pk} 连贯预览`, onClick: () => cb.onOpenLightbox(imgPath, `${page.display_mark || pk}（${pk} · ${verLabel}）`) });
+    loadAuthImage(img, imgPath);
+    card.append(el('div', { className: 'gallery-img-wrap reader-stage' }, img));
+    return card;
+  }
+
+  function renderReaderView() {
+    const total = pages.length, adoptedCount = pages.filter((p) => Boolean(p.adopted_candidate_id)).length;
+    const missingCount = pages.filter((p) => !(p.candidates?.length)).length, unadoptedCount = pages.filter((p) => (p.candidates?.length > 0) && !p.adopted_candidate_id).length;
+    const staleCount = pages.filter((p) => Boolean(p.stale)).length;
+    return el('section', { className: 'reader-view', dataset: { readerView: '1' } },
+      el('div', { className: 'card reader-nav', dataset: { readerNav: '1' } },
+        el('div', { className: 'row-wrap' },
+          el('strong', { text: '连贯阅读预览' }), el('span', { className: 'pill', text: `共 ${total} 页` }),
+          el('span', { className: `pill${adoptedCount === total ? ' good' : ''}`, text: `已采用 ${adoptedCount} 页` }),
+          missingCount ? el('span', { className: 'pill warn', text: `缺页 ${missingCount} 页` }) : null,
+          unadoptedCount ? el('span', { className: 'pill warn', text: `未采用 ${unadoptedCount} 页` }) : null,
+          staleCount ? el('span', { className: 'pill warn', text: `过期 ${staleCount} 页` }) : null,
+        ),
+        el('div', { className: 'reader-jump-row' }, ...pages.map((p) => {
+          const stCls = !(p.candidates?.length) || !p.adopted_candidate_id ? ' warn' : (p.stale ? ' stale' : ' good');
+          const label = p.display_mark && p.display_mark !== p.page_key ? `${p.display_mark} · ${p.page_key}` : p.page_key;
+          return el('button', { type: 'button', className: `sm reader-jump-btn${stCls}`, text: label, dataset: { readerJump: p.page_key }, onClick: () => focusGalleryPage(p.page_key) });
+        })),
+      ),
+      el('div', { className: 'reader-stream' }, ...pages.map((p, i) => renderReaderPage(p, i))),
+    );
+  }
+
   function renderGalleryToolbar() {
-    const { adoptedCount, targets, pendingCount } = galleryAdoptStats();
-    const allAdopted = pages.length > 0 && adoptedCount === pages.length;
+    const { adoptedCount, targets, pendingCount } = galleryAdoptStats(), allAdopted = pages.length > 0 && adoptedCount === pages.length;
     let btnText = '一键采用全部', btnCls = 'sm', btnDisabled = true;
     if (adoptingAll) { btnText = '批量采用中…'; btnCls = 'sm primary'; }
     else if (targets.length > 0) { btnText = `一键采用全部（${targets.length}）`; btnCls = 'sm primary'; btnDisabled = false; }
-    else if (pendingCount > 0) { btnText = '一键采用全部（待空闲）'; }
-    else if (allAdopted) { btnText = '已全部采用'; }
+    else if (pendingCount > 0) btnText = '一键采用全部（待空闲）';
+    else if (allAdopted) btnText = '已全部采用';
+    const modeBtn = (mode, label) => el('button', {
+      type: 'button', className: 'sm', text: label, 'aria-pressed': String(viewMode === mode), dataset: { galleryMode: mode },
+      onClick: () => { if (viewMode !== mode) { viewMode = mode; drawUI(true); } },
+    });
     return el('div', { className: 'sticky-bar gallery-toolbar', dataset: { galleryBar: '1' } },
       el('div', { className: 'row-wrap' },
+        el('div', { className: 'view-switch', role: 'group', 'aria-label': '画稿视图模式' }, modeBtn('cards', '逐页审阅'), modeBtn('reader', '连贯预览')),
         el('span', { className: `pill${allAdopted ? ' good' : ''}`, text: `已采用 ${adoptedCount} / ${pages.length} 页` }),
       ),
       el('div', { className: 'row-wrap' },
         el('button', {
-          type: 'button', className: btnCls, text: btnText, disabled: btnDisabled,
-          dataset: { adoptAllBtn: '1' }, onClick: handleAdoptAll,
+          type: 'button', className: 'sm', text: isWorkReviewing() ? '复核中…' : '整篇成稿复核', disabled: isWorkReviewing() || adoptedCount === 0,
+          dataset: { workReviewBtn: '1' }, title: adoptedCount === 0 ? '请先至少采用 1 页画稿后再发起整篇成稿复核' : '按阅读顺序核查已采用成稿图的叙事、意图与视觉一致性',
+          onClick: () => runWorkReview(false),
         }),
+        el('button', { type: 'button', className: btnCls, text: btnText, disabled: btnDisabled, dataset: { adoptAllBtn: '1' }, onClick: handleAdoptAll }),
       ),
     );
   }
 
+  function syncSlot(existing, next, beforeNode) {
+    if (!next) { if (existing) removeNode(existing); return; }
+    if (existing) { if (!replaceCard(existing, next)) { removeNode(existing); insertBeforeNode(beforeNode, next); } }
+    else insertBeforeNode(beforeNode, next);
+  }
   function syncGalleryBar() {
     if (!workId || !pages.length) return;
     const existing = findGalleryBar(), next = renderGalleryToolbar();
     if (existing) { if (!replaceCard(existing, next)) { removeNode(existing); insertFirst(next); } }
     else insertFirst(next);
   }
-
+  function syncWorkReviewSlots() {
+    syncSlot(findWorkReviewLive(), renderWorkReviewLiveBar(), findWorkReviewCard() || findRefBanner() || firstContentNode() || null);
+    syncSlot(findWorkReviewCard(), renderWorkReviewCard(), findRefBanner() || firstContentNode() || null);
+  }
   function syncRefGuideBanner() {
-    const existing = findRefBanner();
     const adoptedPage = (workId && !hasRefs && !dismissedRefGuide.has(workId)) ? (pages.find((p) => p.adopted_candidate_id) || null) : null;
-    if (!adoptedPage) { if (existing) removeNode(existing); return; }
-    const next = renderRefGuideBanner(adoptedPage);
-    if (existing) { if (!replaceCard(existing, next)) { removeNode(existing); insertBeforeNode(pageCards()[0] || null, next); } }
-    else insertBeforeNode(pageCards()[0] || null, next);
+    syncSlot(findRefBanner(), adoptedPage ? renderRefGuideBanner(adoptedPage) : null, firstContentNode() || null);
   }
 
   function drawUI(resetScroll = false) {
@@ -644,15 +849,21 @@ export function createGallery(cb) {
       root.append(el('div', { className: 'card-empty', text: !workId ? '请先选择一篇作品。' : '还没有画稿页面。请先在「分镜与文案」保存分镜并点击「开始绘制」。' }));
       return;
     }
-    if (resetScroll) { clear(root); syncGalleryBar(); syncRefGuideBanner(); for (const p of pages) root.append(renderPageCard(p)); root.scrollTop = 0; return; }
-    const anchor = captureAnchor(), existing = pageCards(), existingBar = findGalleryBar(), existingBanner = findRefBanner();
+    if (viewMode === 'reader') {
+      const savedTop = !resetScroll && typeof root.scrollTop === 'number' ? root.scrollTop : 0;
+      clear(root); syncGalleryBar(); syncWorkReviewSlots(); syncRefGuideBanner(); root.append(renderReaderView());
+      root.scrollTop = resetScroll ? 0 : savedTop;
+      return;
+    }
+    if (resetScroll) { clear(root); syncGalleryBar(); syncWorkReviewSlots(); syncRefGuideBanner(); for (const p of pages) root.append(renderPageCard(p)); root.scrollTop = 0; return; }
+    const anchor = captureAnchor(), existing = pageCards();
+    const headerSlots = [findGalleryBar(), findWorkReviewLive(), findWorkReviewCard(), findRefBanner()].filter(Boolean).length;
     const prevImgs = new Map(existing.map((c) => [c.dataset.pageKey, cardImgInfo(c)]));
-    const rebuild = () => { clear(root); syncGalleryBar(); syncRefGuideBanner(); for (const p of pages) root.append(renderPageCard(p, prevImgs.get(p.page_key))); };
-    const nonBannerCount = (root.children || root.childNodes || []).length - (existingBar ? 1 : 0) - (existingBanner ? 1 : 0);
-    const sameKeys = existing.length === pages.length && existing.length === nonBannerCount
-      && existing.every((c, i) => c.dataset.pageKey === pages[i].page_key);
+    const rebuild = () => { clear(root); syncGalleryBar(); syncWorkReviewSlots(); syncRefGuideBanner(); for (const p of pages) root.append(renderPageCard(p, prevImgs.get(p.page_key))); };
+    const nonBannerCount = (root.children || root.childNodes || []).length - headerSlots;
+    const sameKeys = existing.length === pages.length && existing.length === nonBannerCount && existing.every((c, i) => c.dataset.pageKey === pages[i].page_key);
     if (!sameKeys || existing.some((old, i) => !replaceCard(old, renderPageCard(pages[i], prevImgs.get(pages[i].page_key))))) rebuild();
-    else { syncGalleryBar(); syncRefGuideBanner(); }
+    else { syncGalleryBar(); syncWorkReviewSlots(); syncRefGuideBanner(); }
     restoreAnchor(anchor);
   }
 
@@ -695,12 +906,19 @@ export function createGallery(cb) {
     const nextId = detail?.work?.id || null;
     const switched = nextId !== workId;
     if (switched) {
-      viewingByPage.clear(); checkedIssues.clear(); noteByPage.clear(); deepByPage.clear(); refineByPage.clear();
+      viewingByPage.clear(); readerViewingByPage.clear(); checkedIssues.clear(); noteByPage.clear(); deepByPage.clear(); refineByPage.clear();
       minorOpen.clear(); drawerOpen.clear(); pageErrors.clear(); pendingByPage.clear(); submittingPages.clear();
       submittingActionByPage.clear(); downloadingPages.clear();
       jobsById.clear(); progressByPage.clear(); addingRefGuide = false; adoptingAll = false;
+      stopWorkReview(); viewMode = 'cards'; workReview = null; lastWorkReviewId = ''; workReviewDismissed = false;
     }
     workId = nextId; projectId = detail?.work?.project_id || null;
+    if (detail && 'work_review' in detail) {
+      const nextRev = detail.work_review || null;
+      if (nextRev?.id && nextRev.id !== lastWorkReviewId) workReviewDismissed = false;
+      workReview = nextRev;
+      lastWorkReviewId = nextRev?.id || '';
+    }
     pages = detail?.pages || [];
     hasRefs = !Array.isArray(detail?.references) || detail.references.length > 0 || Boolean(detail?.project?.references?.length);
     const jobs = Array.isArray(detail?.active_jobs) ? detail.active_jobs : (detail?.active_job ? [detail.active_job] : []);
@@ -723,5 +941,5 @@ export function createGallery(cb) {
     drawUI(switched);
   }
 
-  return { render, onJobFinished, updateProgress, retryRevise, retryRedraw };
+  return { render, onJobFinished, updateProgress, updateChatProgress, retryRevise, retryRedraw };
 }
