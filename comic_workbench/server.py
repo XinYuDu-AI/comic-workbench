@@ -116,6 +116,10 @@ def _save_intent(app: WorkbenchApp, wid: str, p: dict[str, Any]) -> dict[str, An
     return app.chat.save_intent(wid, raw or {}, expected_revision=p.get("expected_revision"), source=_opt_str(p, "source", "manual"))
 
 
+def _parse_msg_id(raw: str) -> int:
+    return int(raw) if raw.isdigit() and int(raw) > 0 else _bad("消息编号必须是正整数。")
+
+
 class WorkbenchHandler(BaseHTTPRequestHandler):
     """Thin authenticated REST + SSE handler delegating solely to WorkbenchApp."""
 
@@ -279,7 +283,13 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
             case ["api", "works"]:
                 return (lambda p: app.library.create_work(title=_opt_str(p, "title", "未命名主题"), project_id=_opt_str(p, "project_id", None))), MAX_BODY, True
             case ["api", "works", wid, "messages"]:
-                return (lambda p: app.chat.send_message(wid, _opt_str(p, "text", ""), candidate_id=_opt_str(p, "candidate_id", ""), page_key=_opt_str(p, "page_key", ""), publication_context=_opt_dict(p, "publication_context"), images=_parse_chat_images(p))), CHAT_BODY_MAX, False
+                return (lambda p: app.chat.send_message(wid, _opt_str(p, "text", ""), candidate_id=_opt_str(p, "candidate_id", ""), page_key=_opt_str(p, "page_key", ""), publication_context=_opt_dict(p, "publication_context"), images=_parse_chat_images(p), discussion_focus=_opt_str(p, "discussion_focus", ""))), CHAT_BODY_MAX, False
+            case ["api", "works", wid, "messages", mid, "retry"]:
+                return (lambda p: app.chat.retry_message(wid, _parse_msg_id(mid), discussion_focus=_opt_str(p, "discussion_focus", ""))), MAX_BODY, True
+            case ["api", "works", wid, "messages", mid, "edit"]:
+                return (lambda p: app.chat.edit_message(wid, _parse_msg_id(mid), _req_str(p, "text"), discussion_focus=_opt_str(p, "discussion_focus", ""))), MAX_BODY, False
+            case ["api", "works", wid, "discussion", "cancel"]:
+                return (lambda _p: app.chat.cancel_discussion(wid)), MAX_BODY, True
             case ["api", "works", wid, "intent", "extract"]:
                 return (lambda p: app.chat.extract_intent(wid, _opt_str(p, "instruction", ""))), MAX_BODY, True
             case ["api", "works", wid, "intent", "restore"]:

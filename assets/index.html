@@ -86,7 +86,8 @@
               <div id="composerAttachment" class="composer-attachment" hidden></div>
               <div id="composerImages" class="composer-images" hidden></div>
               <div id="composerPubHint" class="composer-pub-hint" hidden></div>
-              <textarea id="composerInput" rows="3" aria-label="给创作助手的消息" placeholder="输入想画的知识主题、修改意见或分镜想法…"></textarea>
+              <div id="composerFocusBar" class="composer-focus-bar" role="group" aria-label="本轮讨论重点"></div>
+              <textarea id="composerInput" rows="3" aria-label="给创作助手的消息" placeholder="聊个模糊想法、确定选题，或贴上材料继续讨论…"></textarea>
               <div class="compose-actions">
                 <div class="compose-controls">
                   <select id="composerModelSelect" aria-label="当前模型"><option value="">跟随默认模型</option></select>
@@ -100,6 +101,7 @@
                 <span id="draftStatus" class="hint"></span>
                 <div class="submit-actions">
                   <button id="sendDiscussBtn" type="button" class="primary">发送讨论</button>
+                  <button id="stopDiscussBtn" type="button" class="danger" hidden>停止回复</button>
                   <button id="generateStoryboardBtn" type="button">生成分镜</button>
                   <button id="generatePublicationBtn" type="button" hidden>整理发布文案</button>
                 </div>

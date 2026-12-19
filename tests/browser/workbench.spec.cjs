@@ -2332,6 +2332,169 @@ test('desktop and narrow 390x844 gallery reader preview, page jump, and finished
   }
 });
 
+test('discussion focus switch paces topic -> research and appends research notes to materials without overflow', async ({ page }) => {
+  test.skip(!writable || process.env.COMIC_BROWSER_SYNTHETIC !== '1', 'Runs against isolated synthetic fixture');
+  const errors = await openWorkbench(page);
+  const created = await (await page.request.post(`${session.base}/api/works`, {
+    headers,
+    data: { title: '未命名主题' },
+  })).json();
+  const workId = created.id;
+
+  try {
+    await page.reload();
+    await page.locator(`#libraryNav .work-btn[data-work-id="${workId}"]`).click();
+
+    const focusBar = page.locator('#composerFocusBar');
+    await expect(focusBar).toBeVisible();
+    await expect(focusBar.locator('button[data-focus-mode="auto"]')).toHaveAttribute('aria-pressed', 'true');
+
+    // 1. Lock topic focus -> send exploratory prompt -> assistant returns short options without hijacking title
+    await focusBar.locator('button[data-focus-mode="topic"]').click();
+    await expect(focusBar.locator('button[data-focus-mode="topic"]')).toHaveAttribute('aria-pressed', 'true');
+    await page.locator('#composerInput').fill('最近想画一篇缓存相关的漫画，还没想好切入点');
+    await page.locator('#sendDiscussBtn').click();
+
+    await expect(page.locator('#messages .message.user .msg-attachment').last()).toHaveText('讨论重点：聊选题');
+    await expect(page.locator('#messages .message.assistant').last()).toContainText('方向 A');
+    await expect(page.locator('#workTitle')).toHaveText('未命名主题');
+
+    // 2. Switch to research focus -> verify searched badge, hidden raw marker, research card, and one-click append
+    await focusBar.locator('button[data-focus-mode="research"]').click();
+    await expect(focusBar.locator('button[data-focus-mode="research"]')).toHaveAttribute('aria-pressed', 'true');
+    await page.locator('#composerInput').fill('定了方向 A，帮我查一下缓存穿透的准确定义和解法');
+    await page.locator('#sendDiscussBtn').click();
+
+    const lastAssistant = page.locator('#messages .message.assistant').last();
+    await expect(lastAssistant).toContainText('已联网查证');
+    await expect(lastAssistant).not.toContainText('[[RESEARCH_NOTES:');
+    await expect(page.locator('#workTitle')).toHaveText('缓存为什么会骗人');
+
+    const card = lastAssistant.locator('[data-research-card="1"]');
+    await expect(card).toBeVisible();
+    await expect(card).toContainText('缓存失效关键事实');
+    const appendBtn = card.locator('button[data-append-materials="1"]');
+    await appendBtn.click();
+    await expect(appendBtn).toHaveText('已存入参考材料');
+    await expect(appendBtn).toBeDisabled();
+
+    await card.locator('button[data-open-materials="1"]').click();
+    await expect(page.locator('#materialsDrawer')).toHaveAttribute('open', '');
+    await expect(page.locator('#materialsInput')).toHaveValue(/【缓存失效关键事实】/);
+    await expect(page.locator('#materialsInput')).toHaveValue(/布隆过滤器/);
+
+    // 3. Reload keeps saved button state & narrow viewport 390x844 has zero horizontal overflow
+    await page.reload();
+    await page.locator(`#libraryNav .work-btn[data-work-id="${workId}"]`).click();
+    await expect(page.locator('#messages [data-research-card="1"] button[data-append-materials="1"]')).toHaveText('已存入参考材料');
+    await expect(page.locator('#messages [data-research-card="1"] button[data-append-materials="1"]')).toBeDisabled();
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.locator('#paneChat').click();
+    await expect(focusBar).toBeVisible();
+    const dims = await page.evaluate(() => ({ sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth }));
+    expect(dims.sw).toBeLessThanOrEqual(dims.cw);
+    expect(errors).toEqual([]);
+  } finally {
+    await page.request.delete(`${session.base}/api/works/${encodeURIComponent(workId)}`, { headers });
+    await page.request.post(`${session.base}/api/trash/empty`, { headers, data: { kind: 'work', id: workId } });
+  }
+});
+
+test('session controls support copy, inline edit with truncate confirmation, assistant regenerate, stop in-flight reply, and zero narrow overflow', async ({ page }) => {
+  test.skip(!writable || process.env.COMIC_BROWSER_SYNTHETIC !== '1', 'Runs against isolated synthetic fixture');
+  const errors = await openWorkbench(page);
+  const created = await (await page.request.post(`${session.base}/api/works`, {
+    headers,
+    data: { title: '未命名主题' },
+  })).json();
+  const workId = created.id;
+
+  try {
+    await page.reload();
+    await page.locator(`#libraryNav .work-btn[data-work-id="${workId}"]`).click();
+
+    // 1. Send 2 turns
+    await page.locator('#composerFocusBar button[data-focus-mode="topic"]').click();
+    await page.locator('#composerInput').fill('第一轮：缓存选题还不确定');
+    await page.locator('#sendDiscussBtn').click();
+    await expect(page.locator('#messages .message.assistant')).toHaveCount(1);
+
+    await page.locator('#composerInput').fill('第二轮：先随便追问一句');
+    await page.locator('#sendDiscussBtn').click();
+    await expect(page.locator('#messages .message.assistant')).toHaveCount(2);
+
+    // 2. Copy button switches transiently to 已复制 (stub clipboard so headless Chromium succeeds deterministically)
+    await page.evaluate(() => {
+      window.__copiedTexts = [];
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: { writeText: async (t) => { window.__copiedTexts.push(t); } },
+      });
+    });
+    const firstUser = page.locator('#messages .message.user').first();
+    const copyBtn = firstUser.locator('button[data-msg-copy]');
+    await copyBtn.click();
+    await expect(copyBtn).toHaveText('已复制');
+    expect(await page.evaluate(() => window.__copiedTexts)).toEqual(['第一轮：缓存选题还不确定']);
+
+    // 3. Inline edit on turn 1 -> change text + focus to research -> multi-turn confirm -> truncates turn 2 & runs research
+    await firstUser.locator('button[data-msg-edit]').click();
+    const editor = page.locator('#messages [data-msg-editor]');
+    await expect(editor).toBeVisible();
+    await editor.locator('textarea[data-msg-edit-input]').fill('修改第一轮：帮我查一下缓存穿透定义');
+    await editor.locator('select[data-msg-edit-focus]').selectOption('research');
+    await editor.locator('button[data-msg-edit-submit]').click();
+
+    await expect(page.locator('#confirmDialog')).toBeVisible();
+    await expect(page.locator('#confirmMessage')).toContainText('3 条后续对话');
+    await page.locator('#confirmOkBtn').click();
+
+    await expect(page.locator('#messages .message.user')).toHaveCount(1);
+    await expect(page.locator('#messages .message.assistant')).toHaveCount(1);
+    await expect(page.locator('#messages .message.user .body').first()).toHaveText('修改第一轮：帮我查一下缓存穿透定义');
+    await expect(page.locator('#messages .message.assistant').first()).toContainText('已联网查证');
+
+    // 4. Regenerate latest assistant reply directly (no confirm modal)
+    await page.locator('#messages .message.assistant').first().locator('button[data-msg-retry]').click();
+    await expect(page.locator('#confirmDialog')).not.toBeVisible();
+    await expect(page.locator('#messages .message.assistant')).toHaveCount(1);
+    await expect(page.locator('#messages .message.assistant').first()).toContainText('已联网查证');
+
+    // 5. Send slow streaming turn -> click #stopDiscussBtn -> preserves streamed prefix with 已停止 badge across reload
+    await page.locator('#composerFocusBar button[data-focus-mode="auto"]').click();
+    await page.locator('#composerInput').fill('可停止流式回复测试');
+    await page.locator('#sendDiscussBtn').click();
+
+    await expect(page.locator('#stopDiscussBtn')).toBeVisible();
+    await expect(page.locator('#messages .message.assistant.streaming')).toContainText('已流式输出的前半段思路。', { timeout: 5000 });
+    await page.locator('#stopDiscussBtn').click();
+
+    await expect(page.locator('#stopDiscussBtn')).toBeHidden({ timeout: 10000 });
+    await expect(page.locator('#notice')).toContainText('已停止本次回复');
+    const stoppedMsg = page.locator('#messages .message.assistant').last();
+    await expect(stoppedMsg).toContainText('已停止');
+    await expect(stoppedMsg).toContainText('已流式输出的前半段思路。');
+
+    await page.reload();
+    await page.locator(`#libraryNav .work-btn[data-work-id="${workId}"]`).click();
+    await expect(page.locator('#messages .message.assistant').last()).toContainText('已停止');
+    await expect(page.locator('#messages .message.assistant').last()).toContainText('已流式输出的前半段思路。');
+
+    // 6. Narrow viewport 390x844 inline edit & actions have zero horizontal overflow
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.locator('#paneChat').click();
+    await page.locator('#messages .message.user').last().locator('button[data-msg-edit]').click();
+    await expect(page.locator('#messages [data-msg-editor]')).toBeVisible();
+    const dims = await page.evaluate(() => ({ sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth }));
+    expect(dims.sw).toBeLessThanOrEqual(dims.cw);
+    expect(errors).toEqual([]);
+  } finally {
+    await page.request.delete(`${session.base}/api/works/${encodeURIComponent(workId)}`, { headers });
+    await page.request.post(`${session.base}/api/trash/empty`, { headers, data: { kind: 'work', id: workId } });
+  }
+});
+
 test('exit button cleanly shuts down isolated server', async ({ page }) => {
   test.skip(!writable, 'Only shut down isolated fixture server');
   const errors = await openWorkbench(page);

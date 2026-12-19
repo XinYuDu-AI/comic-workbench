@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable
 from typing import Any
 
 from .models import (
     DEFAULT_SYSTEM_PROMPT,
+    DISCUSSION_FOCUS_MODES,
     MAX_STORYBOARD_PAGES,
     SUBTITLE_DISPLAY_MODES,
     TITLE_DISPLAY_MODES,
@@ -24,7 +26,9 @@ _NONEMPTY: dict[str, Any] = {'type': 'string', 'minLength': 1}
 _TITLE_RE = re.compile(r'(?:\r?\n)*\[\[\s*TITLE\s*[:：]\s*([^\[\]\r\n]*?)\s*\]\]\s*\Z')
 _TITLE_ONLY_RE = re.compile(r'\s*\[\[\s*TITLE\s*[:：]\s*[^\[\]\r\n]*?\s*\]\]\s*\Z')
 _ACTION_HEAD_RE = re.compile(r'\[\[\s*ACTION\s*[:：]')
+_RESEARCH_NOTES_HEAD_RE = re.compile(r'\[\[\s*RESEARCH_NOTES\s*[:：]')
 _ACTION_MODES = frozenset({'revise', 'clean_redraw', 'rewrite_and_redraw'})
+_DISCUSSION_FOCUS_MODES = frozenset(DISCUSSION_FOCUS_MODES)
 _REF_USE_LABELS = {
     'appearance': ('人物外观', '只约束人物外观与服饰，不要照搬参考图里的姿势、分格与旧剧情'),
     'style': ('画风配色', '只约束线条与配色风格，不要照搬人物长相、姿势与场景'),
@@ -508,6 +512,63 @@ def _format_chat_images(chat_images: list[dict[str, Any]] | None, *, has_attache
     )
 
 
+def _discussion_focus_guidance(focus: str, *, has_storyboard: bool) -> tuple[str, str]:
+    if focus == 'topic':
+        return (
+            '请用自然、清晰的中文帮作者收敛这篇知识漫画的主选题与切入角度。不要输出 JSON，不要套用固定模板，也不要提前调用画图或命令工具。',
+            (
+                '【本轮讨论重点：聊选题（严格边界）】\n'
+                '- 本轮只聚焦把主选题聊透：这篇最想帮读者搞懂什么问题、面向哪类读者、最有意思的切入角度是什么。\n'
+                '- 遵循“一次只推进一小步”：给出 2～3 个简短具体的备选方向或切入角度，并只提 1～2 个最关键的取舍问题帮作者拍板；绝不替作者强行定题。\n'
+                '- 硬边界：本轮严禁提前展开完整机制拆解、角色设定、分页方案、逐格分镜，也不要询问画风或主副标题显示方式。\n'
+                '- 查资料节制：若觉得查证某个背景事实有助于定题，先简短问一句“要不要我帮你查一下 XX 方面的资料？”，等作者同意后再查（除非作者本轮明确要求先查再选）。'
+            ),
+        )
+    if focus == 'research':
+        return (
+            '请用自然、清晰的中文围绕当前选题帮作者查证事实、检索可靠案例与出处，并整理成精炼易读的参考要点。不要输出 JSON，不要套用固定模板，也不要提前调用画图或命令工具。',
+            (
+                '【本轮讨论重点：查资料与核实事实（严格边界）】\n'
+                '- 围绕当前主选题或作者提出的具体问题，优先使用联网检索查证准确事实、关键机制、真实案例、数据与原始来源；如果问题仍太宽泛无从查起，先简短反问 1～2 个聚焦问题再查。\n'
+                '- 输出克制精炼、层次清晰：分条整理核心结论、可用案例/数据与来源名称或链接，明确区分“已核实信息”和“仍不确定/有争议处”，避免照搬大段原文让作者看不过来。\n'
+                '- 硬边界：本轮聚焦资料核实与素材整理，严禁提前展开分页大纲、逐格分镜、角色设定、画风建议或主副标题显示方式。'
+            ),
+        )
+    if focus == 'structure':
+        return (
+            '请用自然、清晰的中文围绕已定选题与手头素材，与作者一起打磨这篇知识漫画的表达方式、核心例子与大概结构节奏。不要输出 JSON，不要套用固定模板，也不要提前调用画图或命令工具。',
+            (
+                '【本轮讨论重点：聊表达与结构】\n'
+                '- 基于已确定的主选题和素材，聚焦怎么把内容讲顺、讲活：包括最贴切的核心比喻/最小例子、读者最容易卡住的误解、叙事节奏与大概页数脉络。\n'
+                '- 遵循“一次只推进一小步”：本轮只聚焦当前最关键的表达或结构问题，回复精炼易读，不要在聊天气泡里一次吐出冗长的逐格分镜全文。'
+            ),
+        )
+    opening = (
+        '请用自然、清晰的中文作为知识漫画创作伙伴与作者平等讨论，遵循“一次只推进一小步”的克制节奏。不要输出 JSON，不要套用固定模板，也不要提前调用画图或命令工具。'
+    )
+    if has_storyboard:
+        return (
+            opening,
+            (
+                '【讨论节奏与克制原则（自动推进）】\n'
+                '- 当前已有分镜，请围绕作者本轮提出的修改方向、表达调整或补充核实聚焦讨论，单轮精炼克制、不倾倒冗长无关内容。\n'
+                '- 如需查证新的事实、数据或案例，先征求作者同意（若作者本轮已直接要求查证则直接联网检索）。'
+            ),
+        )
+    return (
+        opening,
+        (
+            '【讨论节奏与克制原则（自动推进）】\n'
+            '- 先判断作者当前进度，绝不一股脑把选题、资料和分镜全包完：\n'
+            '  1. 若作者本轮想法较模糊、开放，或在聊方向、犹豫选题：本轮只聚焦收敛主选题与切入角度——给出 2～3 个简短具体的候选方向，并只提 1～2 个关键问题帮作者拍板；严禁提前展开完整机制拆解、角色设定、分页方案、逐格分镜，也不要提前问画风或主副标题显示方式。\n'
+            '  2. 若作者一开始就自带明确主选题、已确认创作意图或较完整的参考材料：简短复述确认主选题后，顺着作者当前诉求直接往下聊（按需查证资料或讨论表达与结构），不要机械回头硬走定题步骤。\n'
+            '- 查资料时机：选题未明确前不要未经询问就检索并塞给作者一大堆资料；如判断需要外部事实、案例或数据支撑，先简短问一句“要不要我帮你查一下 XX 方面的资料？”，等作者同意或明确要求时再联网检索并精炼汇总。\n'
+            '- 表达与结构时机：仅当主选题与所需素材已有共识（或作者明确要求开始聊怎么讲/怎么分页）时，再推进到核心例子、叙事节奏与大概分页思路。\n'
+            '- 篇幅克制：每次回复紧扣当下这一小步、层次清晰，避免一次输出过多内容让作者看不过来。'
+        ),
+    )
+
+
 def discussion_prompt(
     materials: str, history: list[dict[str, Any]], user_message: str,
     storyboard: dict[str, Any] | None = None, need_title: bool = False,
@@ -515,11 +576,15 @@ def discussion_prompt(
     publication_context: dict[str, Any] | None = None,
     chat_images: list[dict[str, Any]] | None = None,
     creative_intent: dict[str, Any] | None = None,
+    discussion_focus: str = 'auto',
 ) -> str:
     """Build natural streaming Chinese discussion prompt (never JSON)."""
     attached_block = _format_attached_page(attached_page)
     pub_ctx_block = '' if attached_block else _format_publication_context(publication_context)
     chat_images_block = _format_chat_images(chat_images, has_attached_page=bool(attached_block))
+    raw_focus = discussion_focus.strip() if isinstance(discussion_focus, str) else ''
+    focus = raw_focus if raw_focus in _DISCUSSION_FOCUS_MODES else 'auto'
+    plain_mode = not attached_block and not pub_ctx_block
     intent_text = _format_creative_intent(creative_intent)
     intent_block = (
         '【已确认的创作意图（最高约束，讨论时切勿偏离）】\n'
@@ -533,7 +598,7 @@ def discussion_prompt(
     )
     scoped_mode = bool(attached_block and attached_pk)
     title_hint = (
-        '如果本轮已能看出作品主题，请在回复最末尾另起一行单独附上 [[TITLE: 简洁作品短标题]]（不超过 20 字，不要加引号）；不确定时可不附。'
+        '仅当主选题已经基本明确（不再是发散待选阶段）时，请在回复最末尾另起一行单独附上 [[TITLE: 简洁作品短标题]]（不超过 20 字，不要加引号）；仍在发散选题或不确定时请不要附此标记。'
     ) if need_title else ''
     action_hint = (
         '请在自然中文诊断回复的最末尾另起一行附上机器可读动作标记（不要放进代码块，供工作台生成一键执行按钮，绝不要擅自调用绘图或命令工具）：\n'
@@ -547,18 +612,31 @@ def discussion_prompt(
         '- storyboard_rewrite_instruction 中严禁要求把主标题、整篇副标题、本页副标题或页码写入任何分格的 diagram、screen_text 或 interface_label。\n'
         '- positive_instruction 与 storyboard_rewrite_instruction 均遵循人体自然度优先（做减法），严禁堆砌反人体工学绕路微操或塞入 5 维复核中的吹毛求疵细枝末节。'
     ) if attached_block else ''
+    research_notes_hint = (
+        (
+            '参考资料沉淀：只要本轮整理出了可复用的查证事实、案例、数据或来源要点，请在回复最末尾另起一行附上机器可读标记'
+            '（不要放进代码块，供工作台生成「追加到本篇参考材料」按钮）：\n'
+            '[[RESEARCH_NOTES: {"title":"简短资料主题（不超过60字）","notes":"精炼分条的事实、案例、术语与来源要点（不超过4000字，直接可读，不写客套话）"}]]'
+            if focus == 'research' else
+            '参考资料沉淀：仅当你本轮实际联网查证了资料，或整理出了明确可复用的事实、案例、数据与来源要点时，请在回复最末尾另起一行附上机器可读标记'
+            '（不要放进代码块，供工作台生成「追加到本篇参考材料」按钮）：\n'
+            '[[RESEARCH_NOTES: {"title":"简短资料主题（不超过60字）","notes":"精炼分条的事实、案例、术语与来源要点（不超过4000字，直接可读，不写客套话）"}]]\n'
+            '如果本轮只是普通聊选题或讨论想法、没有产出值得沉淀的资料要点，切勿附此标记。'
+        )
+        if plain_mode else ''
+    )
     header_confirm_hint = (
-        '在新建主题敲定分页方案、准备生成分镜前，如作者尚未指定，可顺手简短确认两件事：'
+        '仅当主选题与大概讲法都已敲定、准备生成分镜前（前期聊选题或查资料时切勿提前问），如作者尚未指定，可顺手简短确认两件事：'
         '① 主标题/副标题显示方式（默认仅第 1 页印主标题、每页印本页副标题）；'
         '② 漫画画风（未指定时可提议清晰墨线的手绘叙事漫画）。\n'
         '流程约束：当作者已经拍板要求“开始做分镜”或“生成分镜”时，不要在聊天气泡里重复手打一整篇长文分镜，'
         '只需 2～4 句简短确认核心要点，并提醒作者直接点击下方「生成分镜」按钮生成可编辑的结构化分镜。'
-    ) if (not attached_block and not pub_ctx_block) else ''
+    ) if (plain_mode and focus in ('auto', 'structure')) else ''
     pub_discuss_hint = (
         '发布观点碰撞：当作者在讨论这篇漫画的发布思路、对作品的真实看法或想带给读者的思考角度时，'
         '请像平等聊天的朋友一样深入碰撞观点，不要输出 JSON，也不要写套路营销文案；'
         '聊顺后提醒作者可直接点击「整理为发布文案」或在右侧「发布文案」生成候选。'
-    ) if (not attached_block and not pub_ctx_block and storyboard) else ''
+    ) if (plain_mode and storyboard and focus in ('auto', 'structure')) else ''
     storyboard_block = ''
     if storyboard:
         if scoped_mode:
@@ -569,13 +647,21 @@ def discussion_prompt(
         else:
             storyboard_block = f'【当前分镜】\n{stable_json(storyboard)}'
     hist_text = _format_history(history, target_page_key=attached_pk if scoped_mode else '')
-    opening = (
-        '请用自然、清晰的中文直接与作者碰撞这篇知识漫画的发布方向、标题感觉与正文延伸视角。不要输出 JSON，不要套用固定模板，也不要提前调用画图或命令工具。'
-        if pub_ctx_block else
-        '请用自然、清晰的中文直接与作者讨论知识漫画的选题、核心机制、最小例子、叙事节奏与分页方案。不要输出 JSON，不要套用固定模板，也不要提前调用画图或命令工具。'
-    )
+    if pub_ctx_block:
+        opening, focus_block = (
+            '请用自然、清晰的中文直接与作者碰撞这篇知识漫画的发布方向、标题感觉与正文延伸视角。不要输出 JSON，不要套用固定模板，也不要提前调用画图或命令工具。',
+            '',
+        )
+    elif attached_block:
+        opening, focus_block = (
+            '请用自然、清晰的中文直接与作者诊断所附画稿并给出具体修改方案。不要输出 JSON（末尾动作标记除外），不要套用固定模板，也不要提前调用画图或命令工具。',
+            '',
+        )
+    else:
+        opening, focus_block = _discussion_focus_guidance(focus, has_storyboard=bool(storyboard))
     return _join([
         opening,
+        focus_block,
         intent_block,
         header_confirm_hint,
         pub_discuss_hint,
@@ -587,6 +673,7 @@ def discussion_prompt(
         f'【历史讨论】\n{hist_text}' if hist_text else '',
         f'【本轮作者发言】\n{(user_message or "").strip()}',
         title_hint,
+        research_notes_hint,
         action_hint,
     ])
 
@@ -621,8 +708,28 @@ def _validate_stream_action(parsed: Any) -> dict[str, Any] | None:
     }
 
 
-def _locate_trailing_action(raw: str) -> tuple[int, int, dict[str, Any] | None] | None:
-    matches = list(_ACTION_HEAD_RE.finditer(raw))
+def _validate_research_notes(parsed: Any) -> dict[str, str] | None:
+    if not isinstance(parsed, dict):
+        return None
+    notes = parsed.get('notes')
+    if not isinstance(notes, str) or not (clean_notes := notes.strip()):
+        return None
+    raw_title = parsed.get('title', '')
+    if raw_title is None:
+        clean_title = ''
+    elif isinstance(raw_title, str):
+        clean_title = raw_title.strip()[:80]
+    else:
+        return None
+    return {'title': clean_title, 'notes': clean_notes[:4000]}
+
+
+def _locate_trailing_json_marker(
+    raw: str,
+    head_re: re.Pattern[str],
+    validator: Callable[[Any], dict[str, Any] | None],
+) -> tuple[int, int, dict[str, Any] | None] | None:
+    matches = list(head_re.finditer(raw))
     if not matches:
         return None
     m = matches[-1]
@@ -641,7 +748,7 @@ def _locate_trailing_action(raw: str) -> tuple[int, int, dict[str, Any] | None] 
             marker_end = ws_end + 2
             tail = raw[marker_end:]
             if not tail.strip() or _TITLE_ONLY_RE.fullmatch(tail):
-                return m.start(), marker_end, _validate_stream_action(parsed)
+                return m.start(), marker_end, validator(parsed)
     close_idx = raw.find(']]', m.end())
     if close_idx != -1:
         marker_end = close_idx + 2
@@ -653,18 +760,36 @@ def _locate_trailing_action(raw: str) -> tuple[int, int, dict[str, Any] | None] 
     return None
 
 
-def extract_stream_action(text: str) -> tuple[str, dict[str, Any] | None]:
-    """Strip optional trailing [[ACTION: {...}]] marker and return (clean_text, action_or_none)."""
-    raw = text or ''
-    found = _locate_trailing_action(raw)
+def _locate_trailing_action(raw: str) -> tuple[int, int, dict[str, Any] | None] | None:
+    return _locate_trailing_json_marker(raw, _ACTION_HEAD_RE, _validate_stream_action)
+
+
+def _locate_trailing_research_notes(raw: str) -> tuple[int, int, dict[str, Any] | None] | None:
+    return _locate_trailing_json_marker(raw, _RESEARCH_NOTES_HEAD_RE, _validate_research_notes)
+
+
+def _strip_located(raw: str, found: tuple[int, int, dict[str, Any] | None] | None) -> tuple[str, dict[str, Any] | None]:
     if found is None:
         return raw, None
-    start, end, action = found
+    start, end, data = found
     prefix = raw[:start].rstrip()
     suffix = raw[end:].strip()
     if prefix and suffix:
-        return f'{prefix}\n{suffix}', action
-    return prefix or suffix, action
+        return f'{prefix}\n{suffix}', data
+    return prefix or suffix, data
+
+
+def extract_stream_action(text: str) -> tuple[str, dict[str, Any] | None]:
+    """Strip optional trailing [[ACTION: {...}]] marker and return (clean_text, action_or_none)."""
+    raw = text or ''
+    return _strip_located(raw, _locate_trailing_action(raw))
+
+
+def extract_stream_research_notes(text: str) -> tuple[str, dict[str, str] | None]:
+    """Strip optional trailing [[RESEARCH_NOTES: {...}]] marker and return (clean_text, notes_or_none)."""
+    raw = text or ''
+    clean, data = _strip_located(raw, _locate_trailing_research_notes(raw))
+    return clean, data
 
 
 def extract_stream_title(text: str) -> tuple[str, str]:
@@ -673,14 +798,15 @@ def extract_stream_title(text: str) -> tuple[str, str]:
     match = _TITLE_RE.search(raw)
     if match:
         return raw[:match.start()].rstrip(), _clean_title(match.group(1))
-    found = _locate_trailing_action(raw)
-    if found is not None and not raw[found[1]:].strip():
-        head = raw[:found[0]]
-        match = _TITLE_RE.search(head)
-        if match:
-            prefix = head[:match.start()].rstrip()
-            action_part = raw[found[0]:found[1]].strip()
-            return (f'{prefix}\n{action_part}' if prefix else action_part), _clean_title(match.group(1))
+    for locator in (_locate_trailing_action, _locate_trailing_research_notes):
+        found = locator(raw)
+        if found is not None and not raw[found[1]:].strip():
+            head = raw[:found[0]]
+            match = _TITLE_RE.search(head)
+            if match:
+                prefix = head[:match.start()].rstrip()
+                marker_part = raw[found[0]:found[1]].strip()
+                return (f'{prefix}\n{marker_part}' if prefix else marker_part), _clean_title(match.group(1))
     return raw, ''
 
 

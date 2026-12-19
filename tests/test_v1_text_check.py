@@ -1774,6 +1774,90 @@ class PromptsAndSchemaTests(unittest.TestCase):
             self.assertEqual(clean_bad, '诊断正文。', f'Broken marker must be stripped for: {raw}')
             self.assertNotIn('[[ACTION:', clean_bad)
 
+    def test_discussion_focus_pacing_and_extract_research_notes(self):
+        spec = _sample_storyboard()
+
+        # 1. Auto mode (no storyboard): incremental pacing, no upfront storyboard dump, ask before search, skip topic if clear
+        p_auto = prompts.discussion_prompt('', [], '最近想画一篇和 Agent 相关的漫画，但还没想好讲啥', need_title=True)
+        self.assertIn('一次只推进一小步', p_auto)
+        self.assertIn('2～3 个简短具体的候选方向', p_auto)
+        self.assertIn('严禁提前展开完整机制拆解、角色设定、分页方案、逐格分镜', p_auto)
+        self.assertIn('先简短问一句“要不要我帮你查一下 XX 方面的资料？”', p_auto)
+        self.assertIn('不要机械回头硬走定题步骤', p_auto)
+        self.assertIn('前期聊选题或查资料时切勿提前问', p_auto)
+        self.assertIn('[[RESEARCH_NOTES:', p_auto)
+        self.assertIn('仍在发散选题或不确定时请不要附此标记', p_auto)
+
+        # 2. Topic focus: strictly narrows topic, omits art-style/header confirmation and publication hints
+        p_topic = prompts.discussion_prompt('', [], '帮我理理选题角度', storyboard=spec, discussion_focus='topic')
+        self.assertIn('本轮讨论重点：聊选题', p_topic)
+        self.assertIn('绝不替作者强行定题', p_topic)
+        self.assertNotIn('漫画画风（未指定时可提议清晰墨线的手绘叙事漫画）', p_topic)
+        self.assertNotIn('发布观点碰撞', p_topic)
+
+        # 3. Research focus: prioritizes web search & concise facts, strong research-notes prompt, omits storyboard/header prompts
+        p_res = prompts.discussion_prompt('', [], '帮我核实 TCP 三次握手的 RFC 出处和真实案例', storyboard=spec, discussion_focus='research')
+        self.assertIn('本轮讨论重点：查资料与核实事实', p_res)
+        self.assertIn('优先使用联网检索查证准确事实', p_res)
+        self.assertIn('[[RESEARCH_NOTES:', p_res)
+        self.assertNotIn('漫画画风（未指定时可提议清晰墨线的手绘叙事漫画）', p_res)
+        self.assertNotIn('发布观点碰撞', p_res)
+
+        # 4. Structure focus: explores metaphor/examples/pacing and keeps pre-storyboard confirmation hint
+        p_struct = prompts.discussion_prompt('已有素材', [], '选题定了，聊聊怎么讲更顺', discussion_focus='structure')
+        self.assertIn('本轮讨论重点：聊表达与结构', p_struct)
+        self.assertIn('漫画画风（未指定时可提议清晰墨线的手绘叙事漫画）', p_struct)
+        self.assertIn('直接点击下方「生成分镜」按钮', p_struct)
+
+        # 5. Attached-page & publication modes never leak research-notes or topic-focus blocks
+        att = {'page_key': 'p1', 'display_mark': '1/4', 'page_spec': spec['pages'][0]}
+        p_att = prompts.discussion_prompt('素材', [], '看图', storyboard=spec, attached_page=att, discussion_focus='research')
+        self.assertNotIn('[[RESEARCH_NOTES:', p_att)
+        self.assertNotIn('本轮讨论重点：查资料', p_att)
+        p_pub = prompts.discussion_prompt('素材', [], '聊发布方向', storyboard=spec, publication_context={'mode': 'discuss'}, discussion_focus='topic')
+        self.assertNotIn('[[RESEARCH_NOTES:', p_pub)
+        self.assertNotIn('本轮讨论重点：聊选题', p_pub)
+
+        # 6. extract_stream_research_notes + extract_stream_title in BOTH orders and BOTH call orders
+        notes_json = '{"title":"TCP 握手出处","notes":"- RFC 9293 定义了三次握手\\n- 延迟 SYN 可能导致半开连接"}'
+        for combined in (
+            f'整理好了核心资料。\n[[TITLE: TCP 三次握手]]\n[[RESEARCH_NOTES: {notes_json}]]\n',
+            f'整理好了核心资料。\n[[RESEARCH_NOTES: {notes_json}]]\n[[TITLE: TCP 三次握手]]\n',
+        ):
+            t1, rn1 = prompts.extract_stream_research_notes(combined)
+            t2, title1 = prompts.extract_stream_title(t1)
+            self.assertEqual(t2, '整理好了核心资料。')
+            self.assertEqual(title1, 'TCP 三次握手')
+            self.assertEqual(rn1, {
+                'title': 'TCP 握手出处',
+                'notes': '- RFC 9293 定义了三次握手\n- 延迟 SYN 可能导致半开连接',
+            })
+
+            s1, title2 = prompts.extract_stream_title(combined)
+            s2, rn2 = prompts.extract_stream_research_notes(s1)
+            self.assertEqual(s2, '整理好了核心资料。')
+            self.assertEqual(title2, 'TCP 三次握手')
+            self.assertEqual(rn2, rn1)
+
+        # Optional title + middle-of-text mention untouched + fail-closed on broken markers
+        c_notitle, rn_notitle = prompts.extract_stream_research_notes('要点如下。\n[[RESEARCH_NOTES: {"notes":"- 事实 A"}]]')
+        self.assertEqual(c_notitle, '要点如下。')
+        self.assertEqual(rn_notitle, {'title': '', 'notes': '- 事实 A'})
+
+        mid_text = '示例格式 [[RESEARCH_NOTES: {"notes":"不会误删"}]]\n\n后面还有正常讨论段落。'
+        self.assertEqual(prompts.extract_stream_research_notes(mid_text), (mid_text, None))
+
+        for bad in (
+            '正文。\n[[RESEARCH_NOTES: {bad json}]]',
+            '正文。\n[[RESEARCH_NOTES: {"title":"只有标题","notes":"   "}]]',
+            '正文。\n[[RESEARCH_NOTES: {"title":123,"notes":"要点"}]]',
+            '正文。\n[[RESEARCH_NOTES: {"title":"截断","notes":"未闭合',
+        ):
+            clean_b, parsed_b = prompts.extract_stream_research_notes(bad)
+            self.assertIsNone(parsed_b, f'Expected None for: {bad}')
+            self.assertEqual(clean_b, '正文。')
+            self.assertNotIn('[[RESEARCH_NOTES:', clean_b)
+
     def test_module_import_boundaries_are_pure(self):
         forbidden = {'os', 'pathlib', 'sqlite3', 'subprocess', 'urllib', 'http', 'creative', 'assessment', 'production', 'execution', 'contracts', 'store'}
         for rel, allowed_local in (('text_check.py', {'backend', 'models'}), ('prompts.py', {'models'})):

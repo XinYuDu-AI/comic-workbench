@@ -13,6 +13,7 @@ _CODE_TOKENS = ("def ", "class ", "function ", "=>", "{", "};", "#!/")
 
 TITLE_DISPLAY_MODES = ("first_page", "every_page", "none")
 SUBTITLE_DISPLAY_MODES = ("page_override", "first_both", "global_only", "none")
+DISCUSSION_FOCUS_MODES: tuple[str, ...] = ("auto", "topic", "research", "structure")
 REASONING_EFFORTS: tuple[str, ...] = ("low", "medium", "high", "xhigh")
 LEGACY_TITLE_DISPLAY = "every_page"
 LEGACY_SUBTITLE_DISPLAY = "page_override"

@@ -122,6 +122,19 @@ class FixtureBackend(ExecutionBackend):
                 on_event({"type": "progress", "phase": "thinking", "message": "正在梳理知识脉络与案例…"})
                 time.sleep(0.8)
             current_turn = request.prompt.rsplit("【本轮作者发言】", 1)[-1]
+            if "可停止流式回复测试" in current_turn:
+                cancel_ev = threading.Event()
+                with self._lock:
+                    self._cancel_events[request.task_id] = cancel_ev
+                try:
+                    on_event({"type": "delta", "text": "已流式输出的前半段思路。"})
+                    if cancel_ev.wait(timeout=10.0):
+                        raise InterruptedError()
+                    on_event({"type": "delta", "text": "后半段完整收尾。"})
+                    return ExecutionResult(text="已流式输出的前半段思路。后半段完整收尾。", capabilities={"text"})
+                finally:
+                    with self._lock:
+                        self._cancel_events.pop(request.task_id, None)
             if "长回复流式滚动测试" in current_turn:
                 parts: list[str] = []
                 for idx in range(1, 27):
@@ -182,6 +195,23 @@ class FixtureBackend(ExecutionBackend):
                 on_event({"type": "delta", "text": chunk1})
                 on_event({"type": "delta", "text": chunk2})
                 return ExecutionResult(text=chunk1 + chunk2, capabilities={"text"})
+            if "【本轮讨论重点：聊选题" in request.prompt:
+                chunk1 = "先收敛主选题，有 2 个很适合漫画讲透的角度：\n- 方向 A：为什么大家总觉得缓存越加越快，结果却踩坑？\n- 方向 B：一张图分清缓存穿透与击穿的差别。\n\n"
+                chunk2 = "你更想先打哪个角度？确定后如果需要，我可以帮你查几个真实线上案例。"
+                on_event({"type": "delta", "text": chunk1})
+                on_event({"type": "delta", "text": chunk2})
+                return ExecutionResult(text=chunk1 + chunk2, capabilities={"text"})
+            if "【本轮讨论重点：查资料" in request.prompt:
+                notes = json.dumps({
+                    "title": "缓存失效关键事实",
+                    "notes": "- 缓存穿透：查不存在的 key 绕过缓存直达数据库\n- 常用解法：空值缓存或布隆过滤器（来源：Redis 官方文档）",
+                }, ensure_ascii=False)
+                on_event({"type": "progress", "phase": "search", "message": "正在联网检索资料…", "detail": "Redis cache penetration"})
+                chunk1 = "已为你联网核实缓存穿透的核心定义与经典解法，要点已整理在下方卡片中。\n"
+                chunk2 = f"确认要保留的话，可以直接一键追加进「本篇参考材料」。\n[[RESEARCH_NOTES: {notes}]]\n[[TITLE: 缓存为什么会骗人]]"
+                on_event({"type": "delta", "text": chunk1})
+                on_event({"type": "delta", "text": chunk2})
+                return ExecutionResult(text=chunk1 + chunk2, capabilities={"text", "search"})
             chunk1 = "好主意！建议定成 **《图书馆目录的原理》**，先用图书馆目录柜作最小例子：\n\n- 先查目录卡片定位书架\n"
             chunk2 = "- 再过渡到数据库 `SELECT` 索引\n[[TITLE: 图书馆目录的原理]]"
             on_event({"type": "delta", "text": chunk1})

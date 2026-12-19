@@ -119,6 +119,8 @@ class FakeHTTPBackend(ExecutionBackend):
         self.text_read_mismatch = False
         self.block_review_event: threading.Event | None = None
         self.review_started_event: threading.Event | None = None
+        self.block_discussion_event: threading.Event | None = None
+        self.discussion_started_event: threading.Event | None = None
         self.last_work_review_images: tuple[Path, ...] = ()
 
     def probe(self) -> dict[str, Any]:
@@ -133,6 +135,13 @@ class FakeHTTPBackend(ExecutionBackend):
     def start(self, request: ExecutionRequest, on_event: Any) -> ExecutionResult:
         op = request.operation
         if op == "discussion":
+            if self.block_discussion_event is not None:
+                on_event({"type": "delta", "text": "半截已输出内容。"})
+                if self.discussion_started_event is not None:
+                    self.discussion_started_event.set()
+                self.block_discussion_event.wait(timeout=5.0)
+                if request.task_id in self.cancelled_tasks:
+                    raise InterruptedError()
             if request.images:
                 act = json.dumps({
                     "recommended_mode": "rewrite_and_redraw",
@@ -143,6 +152,20 @@ class FakeHTTPBackend(ExecutionBackend):
                 return ExecutionResult(
                     text=f"已查看附图，根因是分镜机位冲突。\n[[ACTION: {act}]]",
                     capabilities=("text",),
+                )
+            if "本轮讨论重点：查资料" in request.prompt:
+                notes = json.dumps(
+                    {
+                        "title": "SSE 协议资料要点",
+                        "notes": "- SSE 基于标准 HTTP 长连接单向推送\n- 浏览器原生提供 EventSource 自动重连",
+                    },
+                    ensure_ascii=False,
+                )
+                on_event({"type": "progress", "phase": "search", "message": "正在联网检索资料…", "detail": "MDN EventSource"})
+                on_event({"type": "delta", "text": "已查证 SSE 协议要点。"})
+                return ExecutionResult(
+                    text=f"已查证 SSE 协议要点。\n[[RESEARCH_NOTES: {notes}]]",
+                    capabilities={"text", "search"},
                 )
             on_event({"type": "delta", "text": "第一段回答。"})
             on_event({"type": "delta", "text": "第二段回答。\n[[TITLE: 自动生成的主题]]"})
@@ -321,6 +344,8 @@ class FakeHTTPBackend(ExecutionBackend):
         self.cancelled_tasks.add(task_id)
         if self.block_image_event is not None:
             self.block_image_event.set()
+        if self.block_discussion_event is not None:
+            self.block_discussion_event.set()
         if self.interaction_gate is not None:
             self.interaction_gate.set()
 
@@ -1807,6 +1832,112 @@ class TestFullRESTFlowAndSSE(unittest.TestCase):
             self.assertIn("work_review", prog_kinds)
         finally:
             sse_sock.close()
+
+    def test_discussion_focus_research_notes_and_validation_over_rest(self) -> None:
+        st, work = self.h.json_req("POST", "/api/works", {"title": "未命名主题"})
+        self.assertEqual(st, 200)
+        wid = work["id"]
+
+        # 1. Invalid discussion_focus -> 422
+        st, err = self.h.json_req("POST", f"/api/works/{wid}/messages", {"text": "聊聊", "discussion_focus": "bogus"})
+        self.assertEqual(st, 422)
+        self.assertIn("讨论重点", err["error"])
+
+        # 2. Mutually exclusive with publication_context -> 422
+        st, err = self.h.json_req(
+            "POST",
+            f"/api/works/{wid}/messages",
+            {"text": "聊聊发布", "publication_context": {"mode": "discuss"}, "discussion_focus": "topic"},
+        )
+        self.assertEqual(st, 422)
+        self.assertIn("不能同时指定创作讨论重点", err["error"])
+
+        # 3. Research focus returns cleaned reply + used_search + research_notes metadata and persists to detail
+        st, res = self.h.json_req(
+            "POST",
+            f"/api/works/{wid}/messages",
+            {"text": "帮我查一下 SSE 协议的事实要点", "discussion_focus": "research"},
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(res["user_message"]["meta"], {"discussion_focus": "research"})
+        self.assertEqual(res["assistant_message"]["content"], "已查证 SSE 协议要点。")
+        self.assertEqual(res["assistant_message"]["meta"]["discussion_focus"], "research")
+        self.assertTrue(res["assistant_message"]["meta"]["used_search"])
+        self.assertEqual(res["assistant_message"]["meta"]["research_notes"]["title"], "SSE 协议资料要点")
+        self.assertIn("EventSource", res["assistant_message"]["meta"]["research_notes"]["notes"])
+
+        st, detail = self.h.json_req("GET", f"/api/works/{wid}")
+        self.assertEqual(st, 200)
+        self.assertEqual(detail["messages"][-1]["meta"]["research_notes"]["title"], "SSE 协议资料要点")
+
+    def test_message_edit_retry_and_discussion_cancel_over_rest(self) -> None:
+        st, work = self.h.json_req("POST", "/api/works", {"title": "会话回溯测试"})
+        self.assertEqual(st, 200)
+        wid = work["id"]
+
+        st, m1 = self.h.json_req("POST", f"/api/works/{wid}/messages", {"text": "第一问：聊聊选题"})
+        self.assertEqual(st, 200)
+        st, _m2 = self.h.json_req("POST", f"/api/works/{wid}/messages", {"text": "第二问：深入展开"})
+        self.assertEqual(st, 200)
+        u1_id = m1["user_message"]["id"]
+
+        # Invalid & missing IDs fail cleanly
+        st, _ = self.h.json_req("POST", f"/api/works/{wid}/messages/not-int/retry", body=None)
+        self.assertEqual(st, 422)
+        st, _ = self.h.json_req("POST", f"/api/works/{wid}/messages/999999/retry", body=None)
+        self.assertEqual(st, 404)
+
+        # Edit turn 1 with discussion_focus=research -> truncates 3 messages and generates research reply
+        st, edited = self.h.json_req(
+            "POST",
+            f"/api/works/{wid}/messages/{u1_id}/edit",
+            {"text": "修改第一问：帮我查 SSE 协议资料", "discussion_focus": "research"},
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(edited["deleted_count"], 3)
+        self.assertEqual(edited["user_message"]["content"], "修改第一问：帮我查 SSE 协议资料")
+        self.assertTrue(edited["assistant_message"]["meta"]["used_search"])
+
+        # Editing assistant message rejected with 422
+        a1_id = edited["assistant_message"]["id"]
+        st, _ = self.h.json_req("POST", f"/api/works/{wid}/messages/{a1_id}/edit", {"text": "不应成功"})
+        self.assertEqual(st, 422)
+
+        # Retry from assistant message ID with empty body keeps research focus
+        st, retried = self.h.json_req("POST", f"/api/works/{wid}/messages/{a1_id}/retry", body=None)
+        self.assertEqual(st, 200)
+        self.assertEqual(retried["deleted_count"], 1)
+        self.assertEqual(retried["user_message"]["id"], u1_id)
+        self.assertTrue(retried["assistant_message"]["meta"]["used_search"])
+
+        # Cancel in-flight discussion -> returns stopped=True & preserves streamed prefix; idle cancel returns cancelled=False
+        self.h.backend.block_discussion_event = threading.Event()
+        self.h.backend.discussion_started_event = threading.Event()
+        holder: dict[str, Any] = {}
+
+        def send_slow() -> None:
+            holder["resp"] = self.h.json_req("POST", f"/api/works/{wid}/messages", {"text": "慢速对话"})
+
+        try:
+            t = threading.Thread(target=send_slow)
+            t.start()
+            self.assertTrue(self.h.backend.discussion_started_event.wait(timeout=3.0))
+            st, cancel_res = self.h.json_req("POST", f"/api/works/{wid}/discussion/cancel", body=None)
+            self.assertEqual(st, 200)
+            self.assertTrue(cancel_res["cancelled"])
+            t.join(timeout=5.0)
+            st_slow, slow_data = holder["resp"]
+            self.assertEqual(st_slow, 200)
+            self.assertTrue(slow_data["stopped"])
+            self.assertEqual(slow_data["assistant_message"]["content"], "半截已输出内容。")
+            self.assertTrue(slow_data["assistant_message"]["meta"]["stopped"])
+        finally:
+            self.h.backend.block_discussion_event = None
+            self.h.backend.discussion_started_event = None
+
+        st, idle_cancel = self.h.json_req("POST", f"/api/works/{wid}/discussion/cancel", body=None)
+        self.assertEqual(st, 200)
+        self.assertFalse(idle_cancel["cancelled"])
 
 
 class TestEntrypointRuntimeAndArchitecture(unittest.TestCase):

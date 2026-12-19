@@ -29,6 +29,7 @@ from .db import (
 )
 from .models import (
     DEFAULT_PROJECT_SETTINGS,
+    DISCUSSION_FOCUS_MODES,
     SUBTITLE_DISPLAY_MODES,
     TITLE_DISPLAY_MODES,
     adopted_pages_fingerprint,
@@ -52,11 +53,13 @@ _PUB_CTX_FIELDS = frozenset({"mode", "part", "option_id", "label", "angle", "tex
 _PUB_CTX_MODES = frozenset({"discuss", "refine"})
 _PUB_CTX_PARTS = frozenset({"", "titles", "bodies", "hashtags"})
 _PUB_CTX_CAPS = {"option_id": 80, "label": 80, "angle": 120, "text": 4000}
+_DISCUSSION_FOCUS_SET = frozenset(DISCUSSION_FOCUS_MODES)
 MAX_CHAT_IMAGES = 4
 MAX_CHAT_IMAGE_BYTES = 8_000_000
 MAX_CHAT_IMAGES_TOTAL_BYTES = 20_000_000
 DEFAULT_CHAT_IMAGE_PROMPT = "请看我发的图片，结合它聊聊想法。"
 _CHAT_IMAGE_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+_PARTIAL_MARKER_RE = re.compile(r"(?:\r?\n)*\[\[\s*(?:TITLE|ACTION|RESEARCH_NOTES|[A-Z_]*)\s*(?:[:：][\s\S]*)?\Z")
 _MAX_IMAGE_DIM = 16384
 _JPEG_SOF_MARKERS = frozenset({
     0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF,
@@ -358,6 +361,8 @@ class ChatService:
         self._emit = emit or (lambda _ev, _pl: None)
         self._review_lock = threading.RLock()
         self._review_inflight: set[tuple[str, str]] = set()
+        self._discussion_lock = threading.RLock()
+        self._active_discussions: dict[str, dict[str, Any]] = {}
 
     def _require_work(self, work_id: str) -> dict[str, Any]:
         if (row := self.db.query_one("SELECT * FROM works WHERE id = ? AND deleted_at IS NULL", (work_id,))) is None:
@@ -487,11 +492,220 @@ class ChatService:
         }
         return img_path, attached_meta, attached_page
 
+    def _begin_discussion(self, work_id: str, task_id: str) -> dict[str, Any]:
+        with self._discussion_lock:
+            if work_id in self._active_discussions:
+                raise ConflictError("当前作品正在生成回复，请等待完成或先点击停止。")
+            entry = {"task_id": task_id, "cancelled": False}
+            self._active_discussions[work_id] = entry
+            return entry
+
+    def _end_discussion(self, work_id: str, task_id: str) -> None:
+        with self._discussion_lock:
+            cur = self._active_discussions.get(work_id)
+            if cur is not None and cur.get("task_id") == task_id:
+                self._active_discussions.pop(work_id, None)
+
+    def cancel_discussion(self, work_id: str) -> dict[str, Any]:
+        self._require_work(work_id)
+        with self._discussion_lock:
+            entry = self._active_discussions.get(work_id)
+            if entry is None:
+                return {"cancelled": False, "task_id": ""}
+            entry["cancelled"] = True
+            tid = str(entry["task_id"])
+        self.backend.cancel(tid)
+        return {"cancelled": True, "task_id": tid}
+
+    def _resolve_existing_chat_images(
+        self, work_id: str, raw_images: Any,
+    ) -> tuple[list[Path], list[dict[str, Any]]]:
+        if not isinstance(raw_images, list) or not raw_images:
+            return [], []
+        paths: list[Path] = []
+        metas: list[dict[str, Any]] = []
+        for item in raw_images:
+            if not isinstance(item, dict):
+                continue
+            img_id = str(item.get("id") or "")
+            ext = str(item.get("ext") or "")
+            if not _CHAT_IMAGE_ID_RE.fullmatch(img_id) or ext not in ("png", "jpg", "webp"):
+                raise NotFoundError("原消息附带的讨论图片已缺失，无法重新生成。")
+            path = self.db.safe_path(f"works/{work_id}/chat_images/{img_id}.{ext}")
+            if not path.is_file():
+                raise NotFoundError("原消息附带的讨论图片文件已不存在，无法重新生成。")
+            if sha256_bytes(path.read_bytes()) != item.get("sha256"):
+                _bad("原消息附带的讨论图片文件校验失败，无法重新生成。")
+            paths.append(path)
+            metas.append(dict(item))
+        return paths, metas
+
+    def _cleanup_orphan_chat_images(self, work_id: str, deleted_rows: list[dict[str, Any]]) -> None:
+        candidates: list[tuple[str, str]] = []
+        for row in deleted_rows:
+            meta = _jload_dict(row.get("meta_json"))
+            imgs = (meta or {}).get("images")
+            if isinstance(imgs, list):
+                for item in imgs:
+                    if isinstance(item, dict):
+                        img_id, ext = str(item.get("id") or ""), str(item.get("ext") or "")
+                        if _CHAT_IMAGE_ID_RE.fullmatch(img_id) and ext in ("png", "jpg", "webp"):
+                            candidates.append((img_id, ext))
+        if not candidates:
+            return
+        remaining_rows = self.db.query_all(
+            "SELECT meta_json FROM messages WHERE work_id = ? AND meta_json != ''",
+            (work_id,),
+        )
+        still_used: set[str] = set()
+        for row in remaining_rows:
+            meta = _jload_dict(row.get("meta_json"))
+            imgs = (meta or {}).get("images")
+            if isinstance(imgs, list):
+                for item in imgs:
+                    if isinstance(item, dict) and isinstance(item.get("id"), str):
+                        still_used.add(item["id"])
+        for img_id, ext in set(candidates):
+            if img_id not in still_used:
+                with suppress(OSError, ValueError):
+                    self.db.safe_path(f"works/{work_id}/chat_images/{img_id}.{ext}").unlink(missing_ok=True)
+
+    @staticmethod
+    def _clean_stopped_reply(raw: str) -> str:
+        t1, _ = prompts.extract_stream_action(raw)
+        t2, _ = prompts.extract_stream_research_notes(t1)
+        t3, _ = prompts.extract_stream_title(t2)
+        return _PARTIAL_MARKER_RE.sub("", t3).rstrip()
+
+    def _execute_discussion(
+        self,
+        work_id: str,
+        ctx: dict[str, Any],
+        history: list[dict[str, Any]],
+        user_msg: dict[str, Any],
+        clean: str,
+        *,
+        tid: str,
+        entry: dict[str, Any],
+        focus: str,
+        img_path: Path | None,
+        attached_meta: dict[str, Any] | None,
+        attached_page: dict[str, Any] | None,
+        pub_ctx: dict[str, Any] | None,
+        chat_img_paths: list[Path],
+        chat_img_metas: list[dict[str, Any]],
+    ) -> tuple[dict[str, Any] | None, str, bool]:
+        need_title = ctx["work"]["title"].strip() in _UNTITLED
+        prompt = prompts.discussion_prompt(
+            ctx["work"]["materials"], history, clean,
+            storyboard=ctx["storyboard"], need_title=need_title,
+            attached_page=attached_page, publication_context=pub_ctx,
+            chat_images=chat_img_metas or None,
+            creative_intent=ctx["creative_intent"],
+            discussion_focus=focus,
+        )
+        on_progress = self._progress_emitter(
+            work_id, tid, "discussion", page_key=(attached_meta or {}).get("page_key", "")
+        )
+        streamed_parts: list[str] = []
+        used_search_seen = False
+
+        def on_event(ev: dict[str, Any]) -> None:
+            nonlocal used_search_seen
+            if not isinstance(ev, dict):
+                return
+            if ev.get("type") == "delta" and isinstance(ev.get("text"), str):
+                streamed_parts.append(ev["text"])
+                self._emit("chat.delta", {"work_id": work_id, "task_id": tid, "delta": ev["text"]})
+            elif ev.get("type") == "progress":
+                if ev.get("capability") == "search" and ev.get("state") == "completed":
+                    used_search_seen = True
+                on_progress(ev)
+
+        req_images = ((img_path,) if img_path else ()) + tuple(chat_img_paths)
+        req = ExecutionRequest(
+            task_id=tid, operation="discussion", prompt=prompt, instructions=self._instructions(ctx),
+            work_dir=self._work_tmp_dir(work_id), images=req_images,
+            model=ctx["settings"]["model"] or None,
+            reasoning_effort=ctx["settings"]["reasoning_effort"],
+            stage_policy=policy_for("discussion"), limits=limits_for("discussion"),
+        )
+        try:
+            if entry["cancelled"]:
+                raise InterruptedError()
+            exec_result = self.backend.start(req, on_event)
+            if entry["cancelled"]:
+                raise InterruptedError()
+        except InterruptedError:
+            partial_text = self._clean_stopped_reply("".join(streamed_parts))
+            final_title = ctx["work"]["title"]
+            assistant_msg: dict[str, Any] | None = None
+            if partial_text:
+                stop_meta: dict[str, Any] = {"stopped": True}
+                if attached_meta:
+                    stop_meta["page_context"] = attached_meta
+                elif not pub_ctx:
+                    if focus != "auto":
+                        stop_meta["discussion_focus"] = focus
+                    if used_search_seen:
+                        stop_meta["used_search"] = True
+                stop_ts = now_iso()
+                with self.db.transaction():
+                    self.db.execute("UPDATE works SET updated_at = ? WHERE id = ?", (stop_ts, work_id))
+                    cur = self.db.execute(
+                        "INSERT INTO messages(work_id, role, content, created_at, meta_json) VALUES(?, 'assistant', ?, ?, ?)",
+                        (work_id, partial_text, stop_ts, json.dumps(stop_meta, ensure_ascii=False)),
+                    )
+                    assistant_row = self.db.query_one("SELECT * FROM messages WHERE id = ?", (cur.lastrowid,))
+                assert assistant_row is not None
+                assistant_msg = _msg_view(assistant_row)
+            self._emit("chat.done", {"work_id": work_id, "task_id": tid, "message": assistant_msg, "title": final_title, "stopped": True})
+            return assistant_msg, final_title, True
+
+        raw_reply = exec_result.text
+        used_search = used_search_seen or ("search" in (exec_result.capabilities or set()))
+        reply_no_action, extracted_action = prompts.extract_stream_action(raw_reply)
+        reply_no_notes, extracted_notes = prompts.extract_stream_research_notes(reply_no_action)
+        reply_text, extracted = prompts.extract_stream_title(reply_no_notes)
+        if attached_meta and extracted_action:
+            assistant_meta_json = json.dumps({"action": {**attached_meta, **extracted_action}}, ensure_ascii=False)
+        elif attached_meta:
+            assistant_meta_json = json.dumps({"page_context": attached_meta}, ensure_ascii=False)
+        else:
+            assistant_meta: dict[str, Any] = {}
+            if not pub_ctx:
+                if focus != "auto":
+                    assistant_meta["discussion_focus"] = focus
+                if used_search:
+                    assistant_meta["used_search"] = True
+                if extracted_notes:
+                    assistant_meta["research_notes"] = extracted_notes
+            assistant_meta_json = json.dumps(assistant_meta, ensure_ascii=False) if assistant_meta else ""
+        reply_ts, title_changed, final_title = now_iso(), False, ctx["work"]["title"]
+        with self.db.transaction():
+            if need_title and extracted:
+                final_title, title_changed = extracted, True
+                self.db.execute("UPDATE works SET title = ?, updated_at = ? WHERE id = ?", (final_title, reply_ts, work_id))
+            else:
+                self.db.execute("UPDATE works SET updated_at = ? WHERE id = ?", (reply_ts, work_id))
+            cur = self.db.execute(
+                "INSERT INTO messages(work_id, role, content, created_at, meta_json) VALUES(?, 'assistant', ?, ?, ?)",
+                (work_id, reply_text, reply_ts, assistant_meta_json),
+            )
+            assistant_row = self.db.query_one("SELECT * FROM messages WHERE id = ?", (cur.lastrowid,))
+        assert assistant_row is not None
+        assistant_msg = _msg_view(assistant_row)
+        self._emit("chat.done", {"work_id": work_id, "task_id": tid, "message": assistant_msg, "title": final_title})
+        if title_changed:
+            self._emit("library.updated", {"work_id": work_id, "title": final_title})
+        return assistant_msg, final_title, False
+
     def send_message(
         self, work_id: str, text: str, task_id: str | None = None,
         *, candidate_id: str = "", page_key: str = "",
         publication_context: dict[str, Any] | None = None,
         images: list[tuple[bytes, str]] | None = None,
+        discussion_focus: str = "",
     ) -> dict[str, Any]:
         if not isinstance(text, str):
             _bad("消息内容不能为空，且不能超过 16000 字。")
@@ -512,103 +726,215 @@ class ChatService:
         pub_ctx = _normalize_pub_context(publication_context)
         if cid and pub_ctx:
             _bad("不能同时附带画稿与发布文案上下文。")
-        ctx, ts = self._load_context(work_id), now_iso()
-        img_path: Path | None = None
-        attached_meta: dict[str, Any] | None = None
-        attached_page: dict[str, Any] | None = None
-        if cid:
-            img_path, attached_meta, attached_page = self._resolve_attached_candidate(
-                work_id, cid, pk_arg, ctx["storyboard"]
-            )
-        chat_img_paths: list[Path] = []
-        chat_img_metas: list[dict[str, Any]] = []
-        try:
-            for data, clean_name, mime, ext, digest in prepared_images:
-                img_id = new_id()
-                saved_path = self.db.safe_path(f"works/{work_id}/chat_images/{img_id}.{ext}")
-                atomic_write_bytes(saved_path, data)
-                chat_img_paths.append(saved_path)
-                chat_img_metas.append({
-                    "id": img_id, "name": clean_name, "mime": mime, "ext": ext, "sha256": digest,
-                })
-            user_meta: dict[str, Any] = {}
-            if attached_meta:
-                user_meta["attachment"] = attached_meta
-            elif pub_ctx:
-                user_meta["publication_focus"] = pub_ctx
-            if chat_img_metas:
-                user_meta["images"] = chat_img_metas
-            user_meta_json = json.dumps(user_meta, ensure_ascii=False) if user_meta else ""
-            with self.db.transaction():
-                cur = self.db.execute(
-                    "INSERT INTO messages(work_id, role, content, created_at, meta_json) VALUES(?, 'user', ?, ?, ?)",
-                    (work_id, clean, ts, user_meta_json),
-                )
-                self.db.execute("UPDATE works SET updated_at = ? WHERE id = ?", (ts, work_id))
-                user_row = self.db.query_one("SELECT * FROM messages WHERE id = ?", (cur.lastrowid,))
-        except BaseException:
-            for p in chat_img_paths:
-                with suppress(OSError):
-                    p.unlink(missing_ok=True)
-            raise
-        assert user_row is not None
-        user_msg = _msg_view(user_row)
-        need_title = ctx["work"]["title"].strip() in _UNTITLED
-        prompt = prompts.discussion_prompt(
-            ctx["work"]["materials"], ctx["messages"], clean,
-            storyboard=ctx["storyboard"], need_title=need_title,
-            attached_page=attached_page, publication_context=pub_ctx,
-            chat_images=chat_img_metas or None,
-            creative_intent=ctx["creative_intent"],
-        )
+        if not isinstance(discussion_focus, str):
+            _bad("讨论重点必须是文字。")
+        focus = discussion_focus.strip() or "auto"
+        if focus not in _DISCUSSION_FOCUS_SET:
+            _bad("讨论重点只能是 auto、topic、research 或 structure。")
+        if (cid or pub_ctx) and focus != "auto":
+            _bad("附带画稿或发布文案讨论时不能同时指定创作讨论重点。")
         tid = task_id or new_id()
-        on_progress = self._progress_emitter(
-            work_id, tid, "discussion", page_key=(attached_meta or {}).get("page_key", "")
-        )
-
-        def on_event(ev: dict[str, Any]) -> None:
-            if not isinstance(ev, dict):
-                return
-            if ev.get("type") == "delta" and isinstance(ev.get("text"), str):
-                self._emit("chat.delta", {"work_id": work_id, "task_id": tid, "delta": ev["text"]})
-            elif ev.get("type") == "progress":
-                on_progress(ev)
-
-        req_images = ((img_path,) if img_path else ()) + tuple(chat_img_paths)
-        req = ExecutionRequest(
-            task_id=tid, operation="discussion", prompt=prompt, instructions=self._instructions(ctx),
-            work_dir=self._work_tmp_dir(work_id), images=req_images,
-            model=ctx["settings"]["model"] or None,
-            reasoning_effort=ctx["settings"]["reasoning_effort"],
-            stage_policy=policy_for("discussion"), limits=limits_for("discussion"),
-        )
-        raw_reply = self.backend.start(req, on_event).text
-        reply_no_action, extracted_action = prompts.extract_stream_action(raw_reply)
-        reply_text, extracted = prompts.extract_stream_title(reply_no_action)
-        if attached_meta and extracted_action:
-            assistant_meta_json = json.dumps({"action": {**attached_meta, **extracted_action}}, ensure_ascii=False)
-        elif attached_meta:
-            assistant_meta_json = json.dumps({"page_context": attached_meta}, ensure_ascii=False)
-        else:
-            assistant_meta_json = ""
-        reply_ts, title_changed, final_title = now_iso(), False, ctx["work"]["title"]
-        with self.db.transaction():
-            if need_title and extracted:
-                final_title, title_changed = extracted, True
-                self.db.execute("UPDATE works SET title = ?, updated_at = ? WHERE id = ?", (final_title, reply_ts, work_id))
-            else:
-                self.db.execute("UPDATE works SET updated_at = ? WHERE id = ?", (reply_ts, work_id))
-            cur = self.db.execute(
-                "INSERT INTO messages(work_id, role, content, created_at, meta_json) VALUES(?, 'assistant', ?, ?, ?)",
-                (work_id, reply_text, reply_ts, assistant_meta_json),
+        entry = self._begin_discussion(work_id, tid)
+        try:
+            ctx, ts = self._load_context(work_id), now_iso()
+            img_path: Path | None = None
+            attached_meta: dict[str, Any] | None = None
+            attached_page: dict[str, Any] | None = None
+            if cid:
+                img_path, attached_meta, attached_page = self._resolve_attached_candidate(
+                    work_id, cid, pk_arg, ctx["storyboard"]
+                )
+            chat_img_paths: list[Path] = []
+            chat_img_metas: list[dict[str, Any]] = []
+            try:
+                for data, clean_name, mime, ext, digest in prepared_images:
+                    img_id = new_id()
+                    saved_path = self.db.safe_path(f"works/{work_id}/chat_images/{img_id}.{ext}")
+                    atomic_write_bytes(saved_path, data)
+                    chat_img_paths.append(saved_path)
+                    chat_img_metas.append({
+                        "id": img_id, "name": clean_name, "mime": mime, "ext": ext, "sha256": digest,
+                    })
+                user_meta: dict[str, Any] = {}
+                if attached_meta:
+                    user_meta["attachment"] = attached_meta
+                elif pub_ctx:
+                    user_meta["publication_focus"] = pub_ctx
+                elif focus != "auto":
+                    user_meta["discussion_focus"] = focus
+                if chat_img_metas:
+                    user_meta["images"] = chat_img_metas
+                user_meta_json = json.dumps(user_meta, ensure_ascii=False) if user_meta else ""
+                with self.db.transaction():
+                    cur = self.db.execute(
+                        "INSERT INTO messages(work_id, role, content, created_at, meta_json) VALUES(?, 'user', ?, ?, ?)",
+                        (work_id, clean, ts, user_meta_json),
+                    )
+                    self.db.execute("UPDATE works SET updated_at = ? WHERE id = ?", (ts, work_id))
+                    user_row = self.db.query_one("SELECT * FROM messages WHERE id = ?", (cur.lastrowid,))
+            except BaseException:
+                for p in chat_img_paths:
+                    with suppress(OSError):
+                        p.unlink(missing_ok=True)
+                raise
+            assert user_row is not None
+            user_msg = _msg_view(user_row)
+            assistant_msg, final_title, stopped = self._execute_discussion(
+                work_id, ctx, ctx["messages"], user_msg, clean,
+                tid=tid, entry=entry, focus=focus,
+                img_path=img_path, attached_meta=attached_meta, attached_page=attached_page,
+                pub_ctx=pub_ctx, chat_img_paths=chat_img_paths, chat_img_metas=chat_img_metas,
             )
-            assistant_row = self.db.query_one("SELECT * FROM messages WHERE id = ?", (cur.lastrowid,))
-        assert assistant_row is not None
-        assistant_msg = _msg_view(assistant_row)
-        self._emit("chat.done", {"work_id": work_id, "task_id": tid, "message": assistant_msg, "title": final_title})
-        if title_changed:
-            self._emit("library.updated", {"work_id": work_id, "title": final_title})
-        return {"user_message": user_msg, "assistant_message": assistant_msg, "title": final_title}
+            res: dict[str, Any] = {"user_message": user_msg, "assistant_message": assistant_msg, "title": final_title}
+            if stopped:
+                res["stopped"] = True
+            return res
+        finally:
+            self._end_discussion(work_id, tid)
+
+    def _replay_user_message(
+        self,
+        work_id: str,
+        message_id: int,
+        *,
+        new_text: str | None = None,
+        discussion_focus: str = "",
+        task_id: str | None = None,
+        allow_assistant_target: bool = False,
+    ) -> dict[str, Any]:
+        if isinstance(message_id, bool) or not isinstance(message_id, int) or message_id <= 0:
+            _bad("消息编号必须是正整数。")
+        if new_text is not None:
+            if not isinstance(new_text, str) or not (clean_new := new_text.strip()) or len(clean_new) > 16000:
+                _bad("消息内容不能为空，且不能超过 16000 字。")
+        else:
+            clean_new = None
+        if not isinstance(discussion_focus, str):
+            _bad("讨论重点必须是文字。")
+        raw_focus = discussion_focus.strip()
+        if raw_focus and raw_focus not in _DISCUSSION_FOCUS_SET:
+            _bad("讨论重点只能是 auto、topic、research 或 structure。")
+        tid = task_id or new_id()
+        entry = self._begin_discussion(work_id, tid)
+        try:
+            ctx = self._load_context(work_id)
+            target = self.db.query_one(
+                "SELECT id, work_id, role, content, created_at, meta_json FROM messages WHERE id = ? AND work_id = ?",
+                (message_id, work_id),
+            )
+            if target is None:
+                raise NotFoundError("找不到对应的消息。")
+            target_meta = _jload_dict(target.get("meta_json")) or {}
+            if target["role"] == "assistant":
+                if not allow_assistant_target:
+                    _bad("只能编辑你发出的用户消息。")
+                if target_meta.get("publication_result"):
+                    _bad("这是发布文案整理记录，如需重新生成请使用「整理发布文案」按钮。")
+                anchor = self.db.query_one(
+                    "SELECT id, work_id, role, content, created_at, meta_json FROM messages "
+                    "WHERE work_id = ? AND id < ? AND role = 'user' ORDER BY id DESC LIMIT 1",
+                    (work_id, int(target["id"])),
+                )
+                if anchor is None:
+                    _bad("找不到可重试的上一条用户消息。")
+            elif target["role"] == "user":
+                anchor = target
+            else:
+                _bad("该条消息不支持此操作。")
+
+            anchor_id = int(anchor["id"])
+            anchor_meta = _jload_dict(anchor.get("meta_json")) or {}
+            if anchor_meta.get("publication_request"):
+                _bad("这是发布文案整理记录，如需重新生成请使用「整理发布文案」按钮。")
+
+            raw_att = anchor_meta.get("attachment")
+            raw_pub = anchor_meta.get("publication_focus")
+            img_path: Path | None = None
+            attached_meta: dict[str, Any] | None = None
+            attached_page: dict[str, Any] | None = None
+            pub_ctx: dict[str, Any] | None = None
+            if isinstance(raw_att, dict) and raw_att.get("candidate_id"):
+                if raw_focus and raw_focus != "auto":
+                    _bad("附带画稿或发布文案讨论时不能同时指定创作讨论重点。")
+                img_path, attached_meta, attached_page = self._resolve_attached_candidate(
+                    work_id, str(raw_att["candidate_id"]), str(raw_att.get("page_key") or ""), ctx["storyboard"]
+                )
+                focus = "auto"
+            elif isinstance(raw_pub, dict) and raw_pub:
+                if raw_focus and raw_focus != "auto":
+                    _bad("附带画稿或发布文案讨论时不能同时指定创作讨论重点。")
+                pub_ctx = _normalize_pub_context(raw_pub)
+                focus = "auto"
+            else:
+                prev_focus = str(anchor_meta.get("discussion_focus") or "").strip()
+                focus = raw_focus or (prev_focus if prev_focus in _DISCUSSION_FOCUS_SET else "auto")
+
+            chat_img_paths, chat_img_metas = self._resolve_existing_chat_images(work_id, anchor_meta.get("images"))
+            final_text = clean_new if clean_new is not None else str(anchor["content"] or "").strip()
+            if not final_text:
+                _bad("消息内容不能为空，且不能超过 16000 字。")
+
+            updated_meta = dict(anchor_meta)
+            if attached_meta:
+                updated_meta["attachment"] = attached_meta
+                updated_meta.pop("discussion_focus", None)
+            elif pub_ctx:
+                updated_meta["publication_focus"] = pub_ctx
+                updated_meta.pop("discussion_focus", None)
+            elif focus != "auto":
+                updated_meta["discussion_focus"] = focus
+            else:
+                updated_meta.pop("discussion_focus", None)
+            updated_meta_json = json.dumps(updated_meta, ensure_ascii=False) if updated_meta else ""
+
+            ts = now_iso()
+            with self.db.transaction():
+                to_delete = self.db.query_all(
+                    "SELECT id, meta_json FROM messages WHERE work_id = ? AND id > ?",
+                    (work_id, anchor_id),
+                )
+                self.db.execute(
+                    "UPDATE messages SET content = ?, meta_json = ? WHERE id = ? AND work_id = ?",
+                    (final_text, updated_meta_json, anchor_id, work_id),
+                )
+                self.db.execute("DELETE FROM messages WHERE work_id = ? AND id > ?", (work_id, anchor_id))
+                self.db.execute("UPDATE works SET updated_at = ? WHERE id = ?", (ts, work_id))
+                anchor_row = self.db.query_one("SELECT * FROM messages WHERE id = ?", (anchor_id,))
+            assert anchor_row is not None
+            self._cleanup_orphan_chat_images(work_id, to_delete)
+            user_msg = _msg_view(anchor_row)
+            history = [m for m in ctx["messages"] if int(m["id"]) < anchor_id]
+            assistant_msg, final_title, stopped = self._execute_discussion(
+                work_id, ctx, history, user_msg, final_text,
+                tid=tid, entry=entry, focus=focus,
+                img_path=img_path, attached_meta=attached_meta, attached_page=attached_page,
+                pub_ctx=pub_ctx, chat_img_paths=chat_img_paths, chat_img_metas=chat_img_metas,
+            )
+            return {
+                "user_message": user_msg,
+                "assistant_message": assistant_msg,
+                "title": final_title,
+                "deleted_count": len(to_delete),
+                "stopped": stopped,
+            }
+        finally:
+            self._end_discussion(work_id, tid)
+
+    def retry_message(
+        self, work_id: str, message_id: int, *, discussion_focus: str = "", task_id: str | None = None,
+    ) -> dict[str, Any]:
+        return self._replay_user_message(
+            work_id, message_id, new_text=None, discussion_focus=discussion_focus,
+            task_id=task_id, allow_assistant_target=True,
+        )
+
+    def edit_message(
+        self, work_id: str, message_id: int, text: str, *, discussion_focus: str = "", task_id: str | None = None,
+    ) -> dict[str, Any]:
+        return self._replay_user_message(
+            work_id, message_id, new_text=text, discussion_focus=discussion_focus,
+            task_id=task_id, allow_assistant_target=False,
+        )
 
     def read_chat_image(self, work_id: str, image_id: str) -> tuple[bytes, str, str]:
         self._require_work(work_id)

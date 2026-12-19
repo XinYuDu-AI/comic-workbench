@@ -98,9 +98,15 @@ def _sample_spec(p1_text: str = "握手从 SYN 开始。", with_appendix: bool =
 class FakeBackend:
     """Deterministic synthetic ExecutionBackend for service tests."""
 
-    def __init__(self, handler: Callable[[ExecutionRequest, Callable[[dict], None]], ExecutionResult]) -> None:
+    def __init__(
+        self,
+        handler: Callable[[ExecutionRequest, Callable[[dict], None]], ExecutionResult],
+        on_cancel: Callable[[str], None] | None = None,
+    ) -> None:
         self._handler = handler
+        self._on_cancel = on_cancel
         self.requests: list[ExecutionRequest] = []
+        self.cancelled: list[str] = []
 
     def probe(self) -> dict[str, Any]:
         return {"ok": True, "backend": "fake"}
@@ -113,7 +119,9 @@ class FakeBackend:
         return None
 
     def cancel(self, task_id: str) -> None:
-        return None
+        self.cancelled.append(task_id)
+        if self._on_cancel is not None:
+            self._on_cancel(task_id)
 
 
 def _insert_candidate(
@@ -2485,6 +2493,207 @@ class TestChatAndExportServices(BaseServiceTest):
         p1_file.unlink()
         with self.assertRaises(NotFoundError):
             chat.run_work_review(wid)
+
+    def test_discussion_focus_modes_research_notes_and_search_metadata(self) -> None:
+        work = self.library.create_work("未命名主题")
+        wid = work["id"]
+        spec = _sample_spec()
+        seen_prompts: list[str] = []
+
+        notes_json = json.dumps(
+            {
+                "title": "缓存失效关键案例",
+                "notes": "- 缓存穿透：查询不存在的键直击数据库\n- 来源：Redis 官方文档",
+            },
+            ensure_ascii=False,
+        )
+        outcomes = iter([
+            ExecutionResult(text="先看 2 个切入角度：1) 缓存为什么会骗人；2) 什么时候不该加缓存。你更想聊哪一个？"),
+            ExecutionResult(
+                text=f"已为你联网核实了 Redis 缓存失效的典型案例。\n[[RESEARCH_NOTES: {notes_json}]]\n[[TITLE: 缓存为什么会骗人]]",
+                capabilities={"search"},
+            ),
+            ExecutionResult(text="可以用“便签贴过期”做主比喻，3 页讲清。"),
+            ExecutionResult(text="普通自动讨论回复。"),
+        ])
+
+        def handler(req: ExecutionRequest, _ev: Any) -> ExecutionResult:
+            seen_prompts.append(req.prompt)
+            return next(outcomes)
+
+        chat = ChatService(self.db, FakeBackend(handler), emit=self.emit)
+
+        # Invalid focus mode rejected
+        with self.assertRaisesRegex(ValueError, "讨论重点只能是"):
+            chat.send_message(wid, "聊聊选题", discussion_focus="invalid")
+
+        # Mutually exclusive with publication_context and candidate_id
+        with self.assertRaisesRegex(ValueError, "不能同时指定创作讨论重点"):
+            chat.send_message(
+                wid,
+                "聊发布",
+                publication_context={"mode": "discuss"},
+                discussion_focus="topic",
+            )
+        chat.save_storyboard(wid, spec)
+        cand_id = _insert_candidate(self.db, wid, "p1", _make_img(), page_manuscript_sha256(spec, "p1"))
+        with self.assertRaisesRegex(ValueError, "不能同时指定创作讨论重点"):
+            chat.send_message(wid, "看图", candidate_id=cand_id, page_key="p1", discussion_focus="research")
+
+        # Reset work without storyboard for clean topic -> research -> structure -> auto flow
+        work2 = self.library.create_work("未命名主题")
+        wid2 = work2["id"]
+
+        r_topic = chat.send_message(wid2, "想画一篇缓存相关的漫画，但没定角度", discussion_focus="topic")
+        self.assertEqual(r_topic["user_message"]["meta"], {"discussion_focus": "topic"})
+        self.assertEqual(r_topic["assistant_message"]["meta"], {"discussion_focus": "topic"})
+        self.assertEqual(r_topic["title"], "未命名主题")
+        self.assertIn("本轮讨论重点：聊选题", seen_prompts[-1])
+
+        r_res = chat.send_message(wid2, "就定角度 1，帮我查一下真实案例和出处", discussion_focus="research")
+        self.assertEqual(r_res["user_message"]["meta"], {"discussion_focus": "research"})
+        self.assertEqual(r_res["assistant_message"]["content"], "已为你联网核实了 Redis 缓存失效的典型案例。")
+        self.assertNotIn("[[RESEARCH_NOTES:", r_res["assistant_message"]["content"])
+        self.assertNotIn("[[TITLE:", r_res["assistant_message"]["content"])
+        self.assertEqual(
+            r_res["assistant_message"]["meta"],
+            {
+                "discussion_focus": "research",
+                "used_search": True,
+                "research_notes": {
+                    "title": "缓存失效关键案例",
+                    "notes": "- 缓存穿透：查询不存在的键直击数据库\n- 来源：Redis 官方文档",
+                },
+            },
+        )
+        self.assertEqual(r_res["title"], "缓存为什么会骗人")
+        self.assertIn("本轮讨论重点：查资料与核实事实", seen_prompts[-1])
+
+        r_struct = chat.send_message(wid2, "聊聊怎么用最小例子讲顺", discussion_focus="structure")
+        self.assertEqual(r_struct["user_message"]["meta"], {"discussion_focus": "structure"})
+        self.assertEqual(r_struct["assistant_message"]["meta"], {"discussion_focus": "structure"})
+        self.assertIn("本轮讨论重点：聊表达与结构", seen_prompts[-1])
+
+        r_auto = chat.send_message(wid2, "继续聊聊", discussion_focus="auto")
+        self.assertIsNone(r_auto["user_message"]["meta"])
+        self.assertIsNone(r_auto["assistant_message"]["meta"])
+        self.assertIn("讨论节奏与克制原则（自动推进）", seen_prompts[-1])
+
+        # Verify messages with discussion_focus/research_notes stay in non-page-scoped history for intent extraction
+        msgs = self.db.query_all("SELECT * FROM messages WHERE work_id = ? ORDER BY id ASC", (wid2,))
+        ext_prompt = prompts.intent_extract_prompt("", msgs)
+        self.assertIn("已为你联网核实了 Redis 缓存失效的典型案例", ext_prompt)
+
+    def test_message_retry_edit_truncation_image_cleanup_and_cancel_discussion(self) -> None:
+        work = self.library.create_work("未命名主题")
+        wid = work["id"]
+        gate = threading.Event()
+        started = threading.Event()
+        cancel_mode: dict[str, str] = {"mode": ""}
+        recorded: list[ExecutionRequest] = []
+
+        def handler(req: ExecutionRequest, on_event: Callable[[dict], None]) -> ExecutionResult:
+            recorded.append(req)
+            if cancel_mode["mode"]:
+                mode = cancel_mode["mode"]
+                if mode == "partial":
+                    on_event({"type": "delta", "text": "已经输出了一半的分析。\n[[TITLE: 不该生效"})
+                started.set()
+                gate.wait(timeout=5.0)
+                raise InterruptedError()
+            return ExecutionResult(text=f"回复#{len(recorded)}：已处理。")
+
+        backend = FakeBackend(handler, on_cancel=lambda _tid: gate.set())
+        chat = ChatService(self.db, backend, emit=self.emit)
+
+        # Turn 1 with image A, Turn 2 with image B
+        r1 = chat.send_message(wid, "第一轮：看图聊选题", images=[(_make_img(color=(10, 20, 30)), "img1.png")], discussion_focus="topic")
+        r2 = chat.send_message(wid, "第二轮：再看一张图", images=[(_make_img(color=(40, 50, 60)), "img2.png")])
+        m1_id = int(r1["user_message"]["id"])
+        img1_id = r1["user_message"]["meta"]["images"][0]["id"]
+        img2_id = r2["user_message"]["meta"]["images"][0]["id"]
+        img1_path = self.db.safe_path(f"works/{wid}/chat_images/{img1_id}.png")
+        img2_path = self.db.safe_path(f"works/{wid}/chat_images/{img2_id}.png")
+        self.assertTrue(img1_path.is_file() and img2_path.is_file())
+
+        # Edit turn 1 -> truncates turn 1 assistant + turn 2 (3 messages), keeps img1, cleans orphan img2, updates focus
+        edited = chat.edit_message(wid, m1_id, "修改后的第一轮：帮我查资料", discussion_focus="research")
+        self.assertEqual(edited["deleted_count"], 3)
+        self.assertFalse(edited["stopped"])
+        self.assertEqual(edited["user_message"]["content"], "修改后的第一轮：帮我查资料")
+        self.assertEqual(edited["user_message"]["meta"]["discussion_focus"], "research")
+        self.assertEqual(len(recorded[-1].images), 1)
+        self.assertEqual(recorded[-1].images[0], img1_path)
+        self.assertTrue(img1_path.is_file())
+        self.assertFalse(img2_path.exists(), "Orphan chat image from truncated turn must be cleaned up")
+        self.assertIn("本轮讨论重点：查资料", recorded[-1].prompt)
+
+        # Retry triggered from assistant message id -> locates anchor user msg & keeps img1 and research focus
+        a1_id = int(edited["assistant_message"]["id"])
+        retried = chat.retry_message(wid, a1_id)
+        self.assertEqual(retried["deleted_count"], 1)
+        self.assertEqual(retried["user_message"]["id"], m1_id)
+        self.assertEqual(len(recorded[-1].images), 1)
+        self.assertIn("本轮讨论重点：查资料", recorded[-1].prompt)
+
+        # Editing assistant message is rejected without touching DB
+        with self.assertRaisesRegex(ValueError, "只能编辑你发出的用户消息"):
+            chat.edit_message(wid, int(retried["assistant_message"]["id"]), "不应允许")
+
+        # Publication chat record rejects both edit & retry
+        with self.db.transaction():
+            cur_u = self.db.execute(
+                "INSERT INTO messages(work_id, role, content, created_at, meta_json) VALUES(?, 'user', ?, ?, ?)",
+                (wid, "整理发布文案", now_iso(), json.dumps({"publication_request": True})),
+            )
+            pub_u_id = int(cur_u.lastrowid)
+            cur_a = self.db.execute(
+                "INSERT INTO messages(work_id, role, content, created_at, meta_json) VALUES(?, 'assistant', ?, ?, ?)",
+                (wid, "已整理候选", now_iso(), json.dumps({"publication_result": {"titles": 1}})),
+            )
+            pub_a_id = int(cur_a.lastrowid)
+        with self.assertRaisesRegex(ValueError, "整理发布文案"):
+            chat.retry_message(wid, pub_u_id)
+        with self.assertRaisesRegex(ValueError, "整理发布文案"):
+            chat.retry_message(wid, pub_a_id)
+        with self.assertRaisesRegex(ValueError, "整理发布文案"):
+            chat.edit_message(wid, pub_u_id, "改写")
+
+        # Cancel discussion while streaming partial text -> cleans trailing partial marker, stores stopped=True, rejects concurrent send
+        cancel_mode["mode"] = "partial"
+        gate.clear()
+        started.clear()
+        box: dict[str, Any] = {}
+
+        def run_partial() -> None:
+            box["res"] = chat.send_message(wid, "慢速流式回复")
+
+        t = threading.Thread(target=run_partial)
+        t.start()
+        self.assertTrue(started.wait(timeout=3.0))
+        with self.assertRaises(ConflictError):
+            chat.send_message(wid, "并发消息应被拒")
+        cancel_res = chat.cancel_discussion(wid)
+        self.assertTrue(cancel_res["cancelled"])
+        t.join(timeout=5.0)
+        self.assertTrue(box["res"]["stopped"])
+        self.assertEqual(box["res"]["assistant_message"]["content"], "已经输出了一半的分析。")
+        self.assertTrue(box["res"]["assistant_message"]["meta"]["stopped"])
+        self.assertEqual(self.library.get_work(wid)["title"], "未命名主题")
+
+        # Cancel before any delta -> no blank assistant message inserted; idle cancel is idempotent
+        cancel_mode["mode"] = "empty"
+        gate.clear()
+        started.clear()
+        box.clear()
+        t2 = threading.Thread(target=run_partial)
+        t2.start()
+        self.assertTrue(started.wait(timeout=3.0))
+        self.assertTrue(chat.cancel_discussion(wid)["cancelled"])
+        t2.join(timeout=5.0)
+        self.assertTrue(box["res"]["stopped"])
+        self.assertIsNone(box["res"]["assistant_message"])
+        self.assertEqual(chat.cancel_discussion(wid), {"cancelled": False, "task_id": ""})
 
 
 class TestImportDAG(unittest.TestCase):

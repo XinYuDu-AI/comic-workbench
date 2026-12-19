@@ -20,7 +20,7 @@ const LINE_CAPS = {
   'js/api.js': 240,
   'js/markdown.js': 240,
   'js/sidebar.js': 280,
-  'js/chat.js': 860,
+  'js/chat.js': 1180,
   'js/storyboard.js': 760,
   'js/gallery.js': 950,
   'js/publication.js': 360,
@@ -1174,6 +1174,15 @@ async function withChatHarness(opts, fn) {
     els.intentSummary.textContent = '创作意图（可选 · 点击提炼或编辑）';
     els.intentBody = new ChatEl(1, 'div');
   }
+  if (opts.withFocusBar) {
+    els.composerFocusBar = new ChatEl(1, 'div');
+    els.materialsDrawer = new ChatEl(1, 'details');
+    els.materialsDrawer.open = false;
+  }
+  if (opts.withStopBtn) {
+    els.stopDiscussBtn = new ChatEl(1, 'button');
+    els.stopDiscussBtn.hidden = true;
+  }
   els.workRefMode.value = 'appearance';
 
   const doc = {
@@ -1216,6 +1225,7 @@ async function withChatHarness(opts, fn) {
     const { createChat } = await loadChatModule();
     const chat = createChat({
       onNotify: (msg, kind) => notices.push({ msg, kind }),
+      onConfirm: opts.onConfirm,
       onEnsureWork: async () => {
         ensureCount += 1;
         if (opts.onEnsureWork) return opts.onEnsureWork(ensureCount);
@@ -7974,5 +7984,257 @@ test('gallery.js whole-work finished review handles gating, live progress, real 
   } finally {
     globalThis.document = prevDoc;
     globalThis.fetch = prevFetch;
+  }
+});
+
+test('chat.js discussion focus switch, stream marker hiding, research notes append/dedup, fallback bar, and mutual exclusion', async () => {
+  let savedMaterials = '已有笔记：主线问题';
+  let failMatPut = false;
+  await withChatHarness({
+    withFocusBar: true,
+    onFetch: (method, url, body) => {
+      if (method === 'PUT' && url.endsWith('/materials')) {
+        if (failMatPut) return jsonResp({ error: '保存参考材料失败' }, 500);
+        savedMaterials = String(body?.text || '').trim();
+        return jsonResp({ id: 'w1', materials: savedMaterials });
+      }
+      return jsonResp({ ok: true });
+    },
+  }, async ({ chat, els, calls, notices, byClass }) => {
+    const focusBtns = () => findElements(els.composerFocusBar, 'button');
+    const getFocusBtn = (mode) => focusBtns().find((b) => b.dataset.focusMode === mode);
+    const defaultPh = els.composerInput.placeholder;
+
+    // 1. Default focus bar renders 4 modes with auto pressed
+    assert.equal(els.composerFocusBar.hidden, false);
+    assert.deepEqual(focusBtns().map((b) => b.dataset.focusMode), ['auto', 'topic', 'research', 'structure']);
+    assert.equal(getFocusBtn('auto').getAttribute('aria-pressed'), 'true');
+    assert.ok(els.composerFocusBar.textContent.includes('按进度推进'));
+
+    // 2. Switching to topic & research updates aria-pressed, hint, placeholder, and request payload
+    chat.render({ work: { id: 'w1', title: '未命名主题', materials: savedMaterials, composer_draft: '' }, messages: [] });
+    await getFocusBtn('topic').trigger('click');
+    assert.equal(getFocusBtn('topic').getAttribute('aria-pressed'), 'true');
+    assert.ok(els.composerInput.placeholder.includes('收敛主选题'));
+
+    els.composerInput.value = '还没定好角度，帮我梳理下';
+    await els.composerInput.trigger('input');
+    await els.sendDiscussBtn.trigger('click');
+    const topicCall = calls.find((c) => c.method === 'POST' && c.url === '/api/works/w1/messages');
+    assert.equal(topicCall.body.discussion_focus, 'topic');
+
+    // Focus stays locked until user switches it
+    assert.equal(getFocusBtn('topic').getAttribute('aria-pressed'), 'true');
+
+    // 3. Mutual exclusion with attachCandidate & startPublicationDiscussion
+    chat.attachCandidate({ pageKey: 'p1', candidateId: 'c1', displayMark: '1/2', versionLabel: '版本 1' });
+    assert.equal(els.composerFocusBar.hidden, true);
+    assert.equal(els.composerInput.placeholder, defaultPh);
+    const rmAttBtn = findElements(els.composerAttachment, 'button').find((b) => b.textContent === '移除');
+    await rmAttBtn.trigger('click');
+    assert.equal(els.composerFocusBar.hidden, false);
+    assert.ok(els.composerInput.placeholder.includes('收敛主选题'));
+
+    chat.startPublicationDiscussion({ mode: 'discuss' });
+    assert.equal(els.composerFocusBar.hidden, true);
+    const closePubBtn = findElements(els.composerPubHint, 'button').find((b) => b.textContent === '关闭');
+    await closePubBtn.trigger('click');
+    assert.equal(els.composerFocusBar.hidden, false);
+
+    // 4. Streaming delta hides [[RESEARCH_NOTES: ...]] and partial prefixes
+    chat.appendDelta('w1', '查证结论：Redis 缓存穿透需要布隆过滤器。\n[[RES');
+    await new Promise((r) => setTimeout(r, 25));
+    assert.ok(els.messages.textContent.includes('查证结论：Redis 缓存穿透需要布隆过滤器。'));
+    assert.ok(!els.messages.textContent.includes('[[RES'));
+    chat.appendDelta('w1', 'EARCH_NOTES: {"title":"缓存要点","notes":"- 穿透\\n- 击穿"}]]');
+    await new Promise((r) => setTimeout(r, 25));
+    assert.ok(!els.messages.textContent.includes('RESEARCH_NOTES'));
+    chat.clearStream();
+
+    // 5. Research notes card + fallback research bar render and append to materials with dedup & error preservation
+    chat.render({
+      work: { id: 'w1', title: '缓存原理', materials: savedMaterials, composer_draft: '' },
+      messages: [
+        { id: 1, role: 'user', content: '查下缓存穿透案例', meta: { discussion_focus: 'research' } },
+        {
+          id: 2, role: 'assistant', content: '已查证核心要点。',
+          meta: {
+            discussion_focus: 'research',
+            used_search: true,
+            research_notes: { title: '缓存穿透要点', notes: '- 不存在的键会直击数据库\n- 可用空值缓存或布隆过滤器' },
+          },
+        },
+        {
+          id: 3, role: 'assistant', content: '补充来源：RFC 9111 HTTP 缓存规范。',
+          meta: { used_search: true },
+        },
+      ],
+    });
+    assert.ok(byClass(els.messages, 'msg-attachment').some((n) => n.textContent === '讨论重点：查资料'));
+    const card = findElements(els.messages).find((n) => n.dataset.researchCard === '1');
+    assert.ok(card && card.textContent.includes('缓存穿透要点') && card.textContent.includes('已联网查证'));
+    const fallbackBar = findElements(els.messages).find((n) => n.dataset.researchFallback === '1');
+    assert.ok(fallbackBar && fallbackBar.textContent.includes('把本条整理追加到参考材料'));
+
+    // Open materials drawer button opens #materialsDrawer
+    await findElements(card, 'button').find((b) => b.dataset.openMaterials === '1').trigger('click');
+    assert.equal(els.materialsDrawer.open, true);
+
+    // Failed append preserves existing materialsInput untouched
+    failMatPut = true;
+    const cardAppendBtn = findElements(card, 'button').find((b) => b.dataset.appendMaterials === '1');
+    await cardAppendBtn.trigger('click');
+    assert.equal(els.materialsInput.value, savedMaterials);
+    assert.equal(cardAppendBtn.disabled, false);
+    assert.equal(notices.at(-1).kind, 'error');
+
+    // Successful append merges into existing materials and locks button as saved
+    failMatPut = false;
+    await cardAppendBtn.trigger('click');
+    assert.ok(els.materialsInput.value.includes('已有笔记：主线问题'));
+    assert.ok(els.materialsInput.value.includes('【缓存穿透要点】'));
+    assert.ok(els.materialsInput.value.includes('布隆过滤器'));
+    assert.equal(cardAppendBtn.disabled, true);
+    assert.equal(cardAppendBtn.textContent, '已存入参考材料');
+
+    // Manually clearing materialsInput re-enables the append button
+    els.materialsInput.value = '';
+    await els.materialsInput.trigger('input');
+    assert.equal(cardAppendBtn.disabled, false);
+    assert.equal(cardAppendBtn.textContent, '追加到本篇参考材料');
+
+    // Fallback bar appends assistant content cleanly
+    const fbAppendBtn = findElements(fallbackBar, 'button').find((b) => b.dataset.appendMaterials === '1');
+    await fbAppendBtn.trigger('click');
+    assert.equal(els.materialsInput.value, '补充来源：RFC 9111 HTTP 缓存规范。');
+    assert.equal(fbAppendBtn.disabled, true);
+    assert.equal(fbAppendBtn.textContent, '已存入参考材料');
+
+    // 6. Switching to another work resets focus back to auto
+    await getFocusBtn('research').trigger('click');
+    assert.equal(getFocusBtn('research').getAttribute('aria-pressed'), 'true');
+    chat.render({ work: { id: 'w2', title: '另一篇', materials: '', composer_draft: '' }, messages: [] });
+    assert.equal(getFocusBtn('auto').getAttribute('aria-pressed'), 'true');
+    assert.equal(els.composerInput.placeholder, defaultPh);
+  });
+});
+
+test('chat.js message copy, inline edit, retry/regenerate, truncate confirmation, stopped badge, and stop button', async () => {
+  const confirms = [];
+  let confirmAnswer = false;
+  let slowDiscuss = null;
+  const copied = [];
+  const prevNav = globalThis.navigator;
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: { clipboard: { writeText: async (t) => { copied.push(t); } } },
+  });
+
+  try {
+    await withChatHarness({
+      withFocusBar: true,
+      withStopBtn: true,
+      onConfirm: async (title, msg) => { confirms.push({ title, msg }); return confirmAnswer; },
+      onFetch: async (method, url) => {
+        if (method === 'POST' && url.endsWith('/messages') && slowDiscuss) return slowDiscuss.promise;
+        if (method === 'POST' && url.endsWith('/discussion/cancel')) {
+          slowDiscuss?.resolve(jsonResp({ user_message: { id: 9, role: 'user', content: '慢速发问' }, assistant_message: null, title: '测试', stopped: true }));
+          return jsonResp({ cancelled: true, task_id: 't-1' });
+        }
+        return jsonResp({ user_message: { id: 1, role: 'user', content: '新内容' }, assistant_message: { id: 10, role: 'assistant', content: '新回复' }, title: '测试', deleted_count: 1, stopped: false });
+      },
+    }, async ({ chat, els, calls, notices }) => {
+      const sampleMsgs = [
+        { id: 1, role: 'user', content: '第一轮原始问题', meta: { discussion_focus: 'topic' } },
+        { id: 2, role: 'assistant', content: '第一轮助手回复', meta: { discussion_focus: 'topic' } },
+        { id: 3, role: 'user', content: '第二轮追问', meta: null },
+        { id: 4, role: 'assistant', content: '半截已停回复', meta: { stopped: true } },
+        { id: 5, role: 'user', content: '整理发布文案', meta: { publication_request: true } },
+        { id: 6, role: 'assistant', content: '发布文案候选汇总', meta: { publication_result: { titles: 2 } } },
+      ];
+      chat.render({ work: { id: 'w1', title: '测试', materials: '', composer_draft: '' }, messages: sampleMsgs });
+
+      // 1. Copy works on user/assistant messages; publication records expose copy only (no edit/retry)
+      const copy1 = findElements(els.messages, 'button').find((b) => b.dataset.msgCopy === '1');
+      await copy1.trigger('click');
+      assert.deepEqual(copied, ['第一轮原始问题']);
+      assert.equal(copy1.textContent, '已复制');
+
+      assert.ok(findElements(els.messages, 'button').find((b) => b.dataset.msgCopy === '5'));
+      assert.equal(findElements(els.messages, 'button').find((b) => b.dataset.msgEdit === '5'), undefined);
+      assert.equal(findElements(els.messages, 'button').find((b) => b.dataset.msgRetry === '6'), undefined);
+
+      // Stopped badge renders on stopped assistant message
+      assert.ok(els.messages.textContent.includes('已停止'));
+
+      // 2. Inline edit opens on turn 1, disables submit on empty text, cancels cleanly on Escape
+      await findElements(els.messages, 'button').find((b) => b.dataset.msgEdit === '1').trigger('click');
+      const editInput = findElements(els.messages, 'textarea').find((n) => n.dataset.msgEditInput === '1');
+      const editFocus = findElements(els.messages, 'select').find((n) => n.dataset.msgEditFocus === '1');
+      const editSubmit = findElements(els.messages, 'button').find((b) => b.dataset.msgEditSubmit === '1');
+      assert.equal(editInput.value, '第一轮原始问题');
+      assert.equal(editFocus.value, 'topic');
+
+      editInput.value = '   ';
+      await editInput.trigger('input');
+      assert.equal(editSubmit.disabled, true);
+      // Unrelated syncButtons (e.g. composer input) must NOT re-enable empty submit button
+      await els.composerInput.trigger('input');
+      assert.equal(editSubmit.disabled, true);
+
+      // Update text & focus -> multi-turn confirm declined keeps editor open
+      editInput.value = '修改后的第一轮：查下资料';
+      await editInput.trigger('input');
+      editFocus.value = 'research';
+      await editFocus.trigger('change');
+      assert.equal(editSubmit.disabled, false);
+
+      confirmAnswer = false;
+      await editSubmit.trigger('click');
+      assert.equal(confirms.length, 1);
+      assert.ok(confirms[0].msg.includes('5 条后续对话'));
+      assert.equal(calls.filter((c) => c.url.includes('/edit')).length, 0);
+      assert.ok(findElements(els.messages).find((n) => n.dataset.msgEditor === '1'));
+
+      // Confirm accepted -> POST /messages/1/edit with updated text and discussion_focus
+      confirmAnswer = true;
+      await editSubmit.trigger('click');
+      const editCall = calls.find((c) => c.url === '/api/works/w1/messages/1/edit');
+      assert.ok(editCall);
+      assert.deepEqual(editCall.body, { text: '修改后的第一轮：查下资料', discussion_focus: 'research' });
+
+      // 3. Retry last assistant message does NOT prompt confirm and preserves original focus without being hijacked by composer focus bar
+      chat.render({
+        work: { id: 'w1', title: '测试', materials: '', composer_draft: '' },
+        messages: [
+          { id: 1, role: 'user', content: '最后一轮提问', meta: { discussion_focus: 'research' } },
+          { id: 2, role: 'assistant', content: '最后一轮回答', meta: { stopped: true, discussion_focus: 'research' } },
+        ],
+      });
+      await findElements(els.composerFocusBar, 'button').find((b) => b.dataset.focusMode === 'topic').trigger('click');
+      const prevConfirms = confirms.length;
+      await findElements(els.messages, 'button').find((b) => b.dataset.msgRetry === '2').trigger('click');
+      assert.equal(confirms.length, prevConfirms, 'retrying last turn must not prompt confirmation');
+      const retryCall = calls.find((c) => c.url === '/api/works/w1/messages/2/retry');
+      assert.deepEqual(retryCall.body, {});
+
+      // 4. In-flight discussion exposes #stopDiscussBtn and activity bar stop button -> cancel returns stopped=True gracefully
+      slowDiscuss = deferred();
+      els.composerInput.value = '慢速发问';
+      await els.composerInput.trigger('input');
+      const runP = els.sendDiscussBtn.trigger('click');
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(els.stopDiscussBtn.hidden, false);
+      assert.ok(findElements(els.chatActivityBar, 'button').find((b) => b.dataset.stopDiscuss === '1'));
+      await els.stopDiscussBtn.trigger('click');
+      await runP;
+      assert.ok(calls.some((c) => c.method === 'POST' && c.url === '/api/works/w1/discussion/cancel'));
+      assert.equal(els.stopDiscussBtn.hidden, true);
+      assert.equal(els.composerInput.value, '', 'stopping a reply must not restore input as an error');
+      assert.equal(notices.at(-1).kind, 'info');
+      assert.ok(notices.at(-1).msg.includes('已停止本次回复'));
+    });
+  } finally {
+    Object.defineProperty(globalThis, 'navigator', { configurable: true, value: prevNav });
   }
 });

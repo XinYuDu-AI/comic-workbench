@@ -135,6 +135,7 @@ const sidebar = createSidebar({
 
 const chat = createChat({
   onNotify: notify,
+  onConfirm: confirmModal,
   onEnsureWork: () => ensureWork(),
   onRefreshWork: () => refreshWork(),
   onRefreshLibrary: () => refreshLibrary(),
