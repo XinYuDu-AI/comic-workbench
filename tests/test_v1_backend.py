@@ -867,6 +867,73 @@ class CodexBackendTest(unittest.TestCase):
             )
             self.assertEqual(from_sys['HTTPS_PROXY'], 'http://127.0.0.1:7897')
 
+    def test_cancel_early_and_during_blocking_handshake_raises_interrupted(self) -> None:
+        import time
+
+        # 1. Early cancel before start() registers active state raises InterruptedError immediately
+        backend = CodexBackend(executable=str(self.fake_codex))
+        backend.cancel('early-tid')
+        with self.assertRaises(InterruptedError):
+            backend.start(self._req('discussion', task_id='early-tid'), lambda _: None)
+
+        # 2. Cancel while thread/start or turn/start is blocked exits promptly via cancel_check poll
+        for stall_method in ('thread/start', 'turn/start'):
+            stall_flag = self.tmp / f'stall_{stall_method.replace("/", "_")}.flag'
+            stall_codex = self.tmp / f'stall_{stall_method.replace("/", "_")}.py'
+            stall_codex.write_text(
+                f'''#!{sys.executable}
+import json, sys, time
+from pathlib import Path
+if len(sys.argv) >= 2 and sys.argv[1] == '--version':
+    print('codex-cli 0.162.0-stall')
+    sys.exit(0)
+flag = Path({str(stall_flag)!r})
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    m, ident = msg.get('method'), msg.get('id')
+    if m == 'initialize':
+        sys.stdout.write(json.dumps({{'id': ident, 'result': {{'serverInfo': {{'name': 'stall'}}}}}}) + '\\n')
+    elif m == 'initialized':
+        continue
+    elif m == 'account/read':
+        sys.stdout.write(json.dumps({{'id': ident, 'result': {{'account': {{'type': 'chatgpt'}}}}}}) + '\\n')
+    elif m == 'skills/list':
+        sys.stdout.write(json.dumps({{'id': ident, 'result': {{'data': []}}}}) + '\\n')
+    elif m == {stall_method!r}:
+        flag.write_text('entered', encoding='utf-8')
+        time.sleep(10.0)
+        sys.stdout.write(json.dumps({{'id': ident, 'result': {{}}}}) + '\\n')
+    elif m == 'thread/start':
+        sys.stdout.write(json.dumps({{'id': ident, 'result': {{'thread': {{'id': 'th-1'}}}}}}) + '\\n')
+    sys.stdout.flush()
+''',
+                encoding='utf-8',
+            )
+            stall_codex.chmod(stall_codex.stat().st_mode | stat.S_IEXEC)
+            b_stall = CodexBackend(executable=str(stall_codex))
+            req = self._req('storyboard', task_id=f'stall-{stall_method}')
+            box: dict[str, BaseException] = {}
+
+            def run_stall(b: CodexBackend = b_stall, r: ExecutionRequest = req, out: dict[str, BaseException] = box) -> None:
+                try:
+                    b.start(r, lambda _: None)
+                except BaseException as exc:  # noqa: BLE001
+                    out['exc'] = exc
+
+            t = threading.Thread(target=run_stall)
+            t0 = time.monotonic()
+            t.start()
+            deadline = t0 + 3.0
+            while not stall_flag.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(stall_flag.exists(), f'{stall_method} was never reached')
+            b_stall.cancel(req.task_id)
+            t.join(timeout=3.0)
+            elapsed = time.monotonic() - t0
+            self.assertFalse(t.is_alive(), f'cancel during {stall_method} hung')
+            self.assertLess(elapsed, 3.0, f'cancel during {stall_method} took {elapsed:.2f}s')
+            self.assertIsInstance(box.get('exc'), InterruptedError)
+
     def test_module_import_boundaries(self) -> None:
         import ast
         pkg_dir = ROOT / 'comic_workbench'

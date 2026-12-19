@@ -8,6 +8,7 @@ from collections.abc import Callable
 from typing import Any
 
 from .models import (
+    CRAFT_RULE_SCOPES,
     DEFAULT_SYSTEM_PROMPT,
     DISCUSSION_FOCUS_MODES,
     MAX_STORYBOARD_PAGES,
@@ -27,7 +28,13 @@ _TITLE_RE = re.compile(r'(?:\r?\n)*\[\[\s*TITLE\s*[:：]\s*([^\[\]\r\n]*?)\s*\]\
 _TITLE_ONLY_RE = re.compile(r'\s*\[\[\s*TITLE\s*[:：]\s*[^\[\]\r\n]*?\s*\]\]\s*\Z')
 _ACTION_HEAD_RE = re.compile(r'\[\[\s*ACTION\s*[:：]')
 _RESEARCH_NOTES_HEAD_RE = re.compile(r'\[\[\s*RESEARCH_NOTES\s*[:：]')
+_RULE_SUGGESTION_HEAD_RE = re.compile(r'\[\[\s*RULE_SUGGESTION\s*[:：]')
+_TRAILING_AUX_MARKER_RE = re.compile(
+    r'(?:\s*\[\[\s*(?:TITLE\s*[:：]\s*[^\[\]\r\n]*?|ACTION\s*[:：]\s*\{.*\}|RULE_SUGGESTION\s*[:：]\s*\{.*\})\s*\]\])+\s*\Z',
+    re.DOTALL,
+)
 _ACTION_MODES = frozenset({'revise', 'clean_redraw', 'rewrite_and_redraw'})
+_CRAFT_RULE_SCOPES = frozenset(CRAFT_RULE_SCOPES)
 _DISCUSSION_FOCUS_MODES = frozenset(DISCUSSION_FOCUS_MODES)
 _REF_USE_LABELS = {
     'appearance': ('人物外观', '只约束人物外观与服饰，不要照搬参考图里的姿势、分格与旧剧情'),
@@ -36,9 +43,9 @@ _REF_USE_LABELS = {
 }
 _REVIEW_DIMENSIONS = {
     'copy': '准确文案：标题、对白、界面文字、代码和数据完整、清晰、准确。',
-    'meaning': '事实与叙事：动作、发言归属、对白阅读顺序和机制符合分镜与事实边界；重点核查明显破坏物理与人体解剖常识的实质问题（如断手/异常拉长手臂/手指器物穿模、双屏/顶盖反面显示、接口错插掌托前缘、明显不合场景的跨格服饰道具泄漏如深夜在家背通勤双肩包）；忽略不影响语义的细微瑕疵（如进度条填充比例 1%～10% 肉眼微差、非关键手部握点或角度微偏、次要装饰贴纸或缩略图标/背景小物件上的极微局部配色偏差如小贴纸爪尖色块，除非分镜或修订说明中明确强调该装饰细节），严禁为此判 change。',
+    'meaning': '事实与叙事：动作、发言归属、对白阅读顺序和机制符合分镜与事实边界；重点核查明显破坏物理与人体解剖常识的实质问题（如断手/异常拉长手臂/手指器物穿模、双屏/顶盖反面显示、接口错插掌托前缘、明显不合场景的跨格服饰道具泄漏如深夜在家背通勤双肩包、人体与动作手归属脱节或反人体工学扭曲（如仅露边缘半个头却伸出正中完整双手、身体前倾却反手拧抓椅背、手肘手腕异常折断）、工位键鼠明显物理错位（如右手鼠标错放键盘左侧、键盘摆在显示器侧面、人贴边侧坐而屏幕正对读者）、普通显示器被压成约 2.5:1 以上畸形超宽条）；忽略不影响语义的细微瑕疵（如进度条填充比例 1%～10% 肉眼微差、非关键手部握点或角度微偏、次要装饰贴纸或缩略图标/背景小物件上的极微局部配色偏差如小贴纸爪尖色块，除非分镜或修订说明中明确强调该装饰细节），严禁为此判 change。',
     'reference': '人物与美术：有参考图时对照参考图与角色设定（不继承旧剧情）；未附参考图时仅对照分镜角色与场景设定，不得仅因缺少参考图判为 uncertain。仅对角色年龄段、成年人头身比或核心外观明显突变（如成人画成小孩、换错发型/服饰），以及未经作者要求却整页误画成真人实拍照片偏离漫画插画媒介的实质画风问题判 change，不纠结细微画风或线条抖动；忽略次要装饰贴纸、缩略图标或背景小物件上的极微局部配色偏差（如小贴纸爪尖色块），除非分镜或修订说明中明确强调该装饰细节。',
-    'composition': '画面可读：文字与环境融合，气泡、界面、人物和关键手势没有不当遮挡。严禁对次要装饰物的前后叠放或压角次序（如便签与杯垫谁压谁）、未要求精确对齐的细微背景偏移判 change。',
+    'composition': '画面可读：文字与环境融合，气泡、界面、人物和关键手势没有不当遮挡。对普通显示器随扁格严重拉伸变形或人物贴边而屏幕正对读者的空间拼接错位判 change；严禁对次要装饰物的前后叠放或压角次序（如便签与杯垫谁压谁）、未要求精确对齐的细微背景偏移判 change。',
     'intent': '本篇要求与修订意图：仅围绕作者明确要求与明显破坏阅读/常识的实质问题判断是否达成目标；若有修改前图片，检查是否产生破坏语义或结构的非目标改动，忽略主标题或分页副标题末尾句号等轻微标点省略，不因吹毛求疵的细枝末节判 change。',
 }
 _COMIC_MEDIUM_RULE = (
@@ -358,6 +365,27 @@ def _format_panels(page: dict[str, Any]) -> str:
     return '\n'.join(blocks)
 
 
+def format_craft_rules(
+    craft_rules: list[dict[str, Any]] | tuple[dict[str, Any], ...] | None,
+    *,
+    heading: str = '【已启用的创作与画面规则】',
+) -> str:
+    """Format resolved enabled craft rules as a concise bullet block for prompt injection."""
+    if not craft_rules:
+        return ''
+    lines: list[str] = []
+    for rule in craft_rules:
+        if not isinstance(rule, dict) or not rule.get('enabled', True):
+            continue
+        title = str(rule.get('title') or '').strip()
+        content = str(rule.get('content') or '').strip()
+        if title and content:
+            lines.append(f'- 【{title}】{content}')
+        elif content:
+            lines.append(f'- {content}')
+    return f'{heading}\n' + '\n'.join(lines) if lines else ''
+
+
 def _join(parts: list[str]) -> str:
     return '\n\n'.join(p for p in parts if p)
 
@@ -611,6 +639,10 @@ def discussion_prompt(
         '- 未经作者明确要求，positive_instruction 与 storyboard_rewrite_instruction 均严禁擅自增删或修改原稿对白、界面文字、主标题或副标题，绝不擅自按旧习惯或整篇副标题强行“补齐”页眉。\n'
         '- storyboard_rewrite_instruction 中严禁要求把主标题、整篇副标题、本页副标题或页码写入任何分格的 diagram、screen_text 或 interface_label。\n'
         '- positive_instruction 与 storyboard_rewrite_instruction 均遵循人体自然度优先（做减法），严禁堆砌反人体工学绕路微操或塞入 5 维复核中的吹毛求疵细枝末节。'
+        '\n规则沉淀（可选）：仅当你发现本次问题属于**跨页或跨篇可复用的通用构图、工位、人体、设备比例或审查规律**（非单页错别字或一次性微调）时，'
+        '可在 [[ACTION: ...]] 之后另起一行附上机器可读规则建议（不要放进代码块，供作者确认后一键存入规则库）：\n'
+        '[[RULE_SUGGESTION: {"title":"不超过40字的白话规则名","scope":"all","content":"不超过400字的正向可复用规则"}]]\n'
+        '其中 scope 只能选 "all"（全流程）、"storyboard_draw"（仅分镜与绘制）或 "review"（仅视觉复核）。若是一次性单页小修，切勿附此标记。'
     ) if attached_block else ''
     research_notes_hint = (
         (
@@ -724,6 +756,24 @@ def _validate_research_notes(parsed: Any) -> dict[str, str] | None:
     return {'title': clean_title, 'notes': clean_notes[:4000]}
 
 
+def _validate_rule_suggestion(parsed: Any) -> dict[str, str] | None:
+    if not isinstance(parsed, dict):
+        return None
+    raw_title = parsed.get('title')
+    raw_content = parsed.get('content')
+    if not isinstance(raw_title, str) or not (clean_title := raw_title.strip()):
+        return None
+    if not isinstance(raw_content, str) or not (clean_content := raw_content.strip()):
+        return None
+    raw_scope = parsed.get('scope', 'all')
+    scope = raw_scope.strip() if isinstance(raw_scope, str) and raw_scope.strip() in _CRAFT_RULE_SCOPES else 'all'
+    return {
+        'title': clean_title[:40],
+        'scope': scope,
+        'content': clean_content[:400],
+    }
+
+
 def _locate_trailing_json_marker(
     raw: str,
     head_re: re.Pattern[str],
@@ -747,13 +797,13 @@ def _locate_trailing_json_marker(
         if raw[ws_end:ws_end + 2] == ']]':
             marker_end = ws_end + 2
             tail = raw[marker_end:]
-            if not tail.strip() or _TITLE_ONLY_RE.fullmatch(tail):
+            if not tail.strip() or _TITLE_ONLY_RE.fullmatch(tail) or _TRAILING_AUX_MARKER_RE.fullmatch(tail):
                 return m.start(), marker_end, validator(parsed)
     close_idx = raw.find(']]', m.end())
     if close_idx != -1:
         marker_end = close_idx + 2
         tail = raw[marker_end:]
-        if not tail.strip() or _TITLE_ONLY_RE.fullmatch(tail):
+        if not tail.strip() or _TITLE_ONLY_RE.fullmatch(tail) or _TRAILING_AUX_MARKER_RE.fullmatch(tail):
             return m.start(), marker_end, None
     elif '\n\n' not in raw[m.start():]:
         return m.start(), len(raw), None
@@ -766,6 +816,10 @@ def _locate_trailing_action(raw: str) -> tuple[int, int, dict[str, Any] | None] 
 
 def _locate_trailing_research_notes(raw: str) -> tuple[int, int, dict[str, Any] | None] | None:
     return _locate_trailing_json_marker(raw, _RESEARCH_NOTES_HEAD_RE, _validate_research_notes)
+
+
+def _locate_trailing_rule_suggestion(raw: str) -> tuple[int, int, dict[str, Any] | None] | None:
+    return _locate_trailing_json_marker(raw, _RULE_SUGGESTION_HEAD_RE, _validate_rule_suggestion)
 
 
 def _strip_located(raw: str, found: tuple[int, int, dict[str, Any] | None] | None) -> tuple[str, dict[str, Any] | None]:
@@ -792,13 +846,20 @@ def extract_stream_research_notes(text: str) -> tuple[str, dict[str, str] | None
     return clean, data
 
 
+def extract_stream_rule_suggestion(text: str) -> tuple[str, dict[str, str] | None]:
+    """Strip optional trailing [[RULE_SUGGESTION: {...}]] marker and return (clean_text, rule_or_none)."""
+    raw = text or ''
+    clean, data = _strip_located(raw, _locate_trailing_rule_suggestion(raw))
+    return clean, data
+
+
 def extract_stream_title(text: str) -> tuple[str, str]:
     """Strip optional trailing [[TITLE: ...]] marker and return (clean_text, title)."""
     raw = text or ''
     match = _TITLE_RE.search(raw)
     if match:
         return raw[:match.start()].rstrip(), _clean_title(match.group(1))
-    for locator in (_locate_trailing_action, _locate_trailing_research_notes):
+    for locator in (_locate_trailing_action, _locate_trailing_research_notes, _locate_trailing_rule_suggestion):
         found = locator(raw)
         if found is not None and not raw[found[1]:].strip():
             head = raw[:found[0]]
@@ -866,6 +927,7 @@ def storyboard_prompt(
     current_storyboard: dict[str, Any] | None = None, default_appendix: bool = False,
     default_title_display: str = 'first_page', default_subtitle_display: str = 'page_override',
     creative_intent: dict[str, Any] | None = None,
+    craft_rules: list[dict[str, Any]] | tuple[dict[str, Any], ...] | None = None,
 ) -> str:
     """Build strict JSON storyboard generation or update prompt."""
     td_def = default_title_display if default_title_display in TITLE_DISPLAY_MODES else 'first_page'
@@ -909,6 +971,10 @@ def storyboard_prompt(
         intent_block,
         header_guidance,
         _STORYBOARD_PHYSICAL_RULES,
+        format_craft_rules(craft_rules, heading='【已启用的创作与画面规则（分镜阶段请严格落实）】'),
+        ('【共性问题跨页同步更新要求】若下方【讨论记录】或【本轮整理要求】指出了多页共性的构图、工位纵深、手部归属或扁屏拉伸问题，'
+         '请将同类机位与空间修正系统性地统一应用到所有受影响页面（包括尚未绘制的后续页）；'
+         '在作者未要求改词的情况下，严格保留既定剧情脉络、对白与精确文案。') if current_storyboard else '',
         '本篇需要包含一页总结与互动附页（role="appendix"，page_label="附页"），与正文分开编号。' if default_appendix else '',
         f'【参考资料】\n{m}' if (m := (materials or '').strip()) else '',
         f'【讨论记录】\n{h}' if (h := _format_history(history)) else '',
@@ -920,6 +986,7 @@ def storyboard_prompt(
 def page_rewrite_prompt(
     storyboard: dict[str, Any], page_key: str, instruction: str,
     creative_intent: dict[str, Any] | None = None,
+    craft_rules: list[dict[str, Any]] | tuple[dict[str, Any], ...] | None = None,
 ) -> str:
     """Build single-page rewrite prompt returning PAGE_REWRITE_SCHEMA JSON."""
     page, marks = _find_page(storyboard, page_key), page_display_marks(storyboard)
@@ -961,6 +1028,7 @@ def page_rewrite_prompt(
         intent_block,
         rewrite_rules,
         _STORYBOARD_PHYSICAL_RULES,
+        format_craft_rules(craft_rules, heading='【已启用的创作与画面规则（单页改写请落实）】'),
         '【整篇上下文】\n' + stable_json(ctx),
         '【当前页原分镜】\n' + stable_json(page),
         '【本轮改写要求】\n' + (instruction or '').strip(),
@@ -971,6 +1039,7 @@ def full_page_draw_prompt(
     storyboard: dict[str, Any], page_key: str,
     project_settings: dict[str, Any] | None = None, references_meta: tuple[dict[str, Any], ...] = (),
     user_note: str = '',
+    craft_rules: list[dict[str, Any]] | tuple[dict[str, Any], ...] | None = None,
 ) -> str:
     """Build native full-page drawing prompt with exact copy, computed page mark, and references."""
     page = _find_page(storyboard, page_key)
@@ -1004,6 +1073,7 @@ def full_page_draw_prompt(
          '- 对白气泡内只绘制纯对白文字，靠气泡尾巴指向说话人，不要把「说话人：」或外层「」画进气泡。\n'
          '- 保持自然人体比例与解剖结构：严格符合角色设定的年龄段与正常人体头身比（不把成年人画成小孩），手臂、手腕、手指连接自然完整，姿态舒展符合人体工学，绝不出现断肢、断手、跨桌异常拉长手臂或怪异扭曲握持。\n'
          '- 严守物理常识与器物结构：翻盖笔记本仅内侧有单面屏幕、顶盖背面空白无显示，充电/USB 接口位于机身侧边而非掌托前缘，手指与器物不穿模；不跨格误带无关道具（如室内不背通勤双肩包）；对白气泡按从左到右、从上到下的发言顺序排布。'),
+        format_craft_rules(craft_rules, heading='【已启用的创作与画面规则（绘制请严格落实）】'),
         '【本页页眉、页码与页脚】\n' + '\n'.join(header),
         f'【画风与视觉方向】\n{art}' if (art := str(storyboard.get('art_direction') or '').strip()) else '',
         f'【项目风格补充】\n{ps}' if (ps := _format_project_settings(project_settings)) else '',
@@ -1018,6 +1088,7 @@ def targeted_revision_prompt(
     storyboard: dict[str, Any], page_key: str, selected_issues: list[dict[str, Any]],
     user_note: str = '', project_settings: dict[str, Any] | None = None,
     references_meta: tuple[dict[str, Any], ...] = (),
+    craft_rules: list[dict[str, Any]] | tuple[dict[str, Any], ...] | None = None,
 ) -> str:
     """Build native image-edit revision prompt targeting selected issues while preserving the rest."""
     page = _find_page(storyboard, page_key)
@@ -1051,6 +1122,7 @@ def targeted_revision_prompt(
         '【本次勾选的定向修订问题】\n' + ('\n'.join(issue_lines) if issue_lines else '（按下方补充要求修订）'),
         f'【作者补充修订说明】\n{n}' if (n := (user_note or '').strip()) else '',
         f'【项目风格保持】\n{ps}' if (ps := _format_project_settings(project_settings)) else '',
+        format_craft_rules(craft_rules, heading='【已启用的创作与画面规则（修订请保持遵守）】'),
         ('【保留与正向结构替换要求】只修改上面明确列出的问题，尽量保留其余正确文案、人物身份外观、动作与已成立的分格关系；'
          f'{_COMIC_MEDIUM_RULE}'
          '始终保持符合角色设定的年龄与正常人体头身比，手臂、手腕、手指连接自然完整、姿态舒展符合人体工学，绝不出现断肢、跨桌异常拉长手臂或怪异扭曲握持。'
@@ -1064,6 +1136,7 @@ def targeted_revision_prompt(
 def revision_refine_prompt(
     storyboard: dict[str, Any], page_key: str, selected_issues: list[dict[str, Any]],
     user_note: str = '', target_mode: str = 'revise',
+    craft_rules: list[dict[str, Any]] | tuple[dict[str, Any], ...] | None = None,
 ) -> str:
     """Build vision-assisted prompt that converts complaints into unambiguous positive spatial instructions."""
     page, mark = _find_page(storyboard, page_key), page_display_marks(storyboard)[page_key]
@@ -1083,6 +1156,7 @@ def revision_refine_prompt(
          '- positive_instruction 必须保证自然人体比例与解剖结构（符合角色年龄与正常头身比，手臂、手腕、手指连接自然完整、舒展符合人体工学，绝不出现断肢、跨桌异常拉长手臂或怪异扭曲握持），并用明确正向描述写出应画成的顺手机位与空间关系（如人物朝向、笔记本单面屏幕朝向与空白顶盖背面、接口位于机身侧边、场景对应服饰道具、对白气泡先后位置），避免只写“不要画错”。\n'
          '- 做减法、禁止微操绕路：严禁编造“前臂沿机身前缘绕过某角落并避开某小灯”等反人体工学的绕路微操；遇到别扭机位或并发动作拥挤，直接建议更自然的顺手姿态、精简多余动作或改走 clean_redraw。\n'
          '- 严禁删改原稿对白、代码、数字与页码。'),
+        format_craft_rules(craft_rules, heading='【已启用的创作与画面规则】'),
         '【本页原稿分镜】\n' + _format_panels(page),
     ])
 
@@ -1091,6 +1165,7 @@ def visual_review_prompt(
     storyboard: dict[str, Any], page_key: str,
     revision_context: dict[str, Any] | None = None, project_settings: dict[str, Any] | None = None,
     has_references: bool = True,
+    craft_rules: list[dict[str, Any]] | tuple[dict[str, Any], ...] | None = None,
 ) -> str:
     """Build optional 5-dimension visual review prompt returning REVIEW_SCHEMA JSON."""
     page, mark = _find_page(storyboard, page_key), page_display_marks(storyboard)[page_key]
@@ -1128,8 +1203,9 @@ def visual_review_prompt(
          '只判断当前这一页；请重点核查物理结构与常识错误（断手或异常拉长手臂、双屏/顶盖反面屏幕、充电或 USB 接口错插掌托前缘、手指与器物穿模、角色年龄或外观突变、不合场景的跨格道具泄漏如室内背书包）及对白阅读顺序。'
          '看不清或证据不足必须标为 uncertain，不得猜测通过。'),
         ('【实质问题 vs 吹毛求疵判定红线】\n'
-         '- 仅对实质问题判 change：明显破坏阅读理解、物理/人体解剖常识或原稿准确性的问题——包括断手/异常拉长手臂/手指器物穿模、双屏或顶盖反面显示、充电/USB 接口错插掌托前缘、关键文字错漏、说话人或阅读顺序错误、角色年龄/头身比/核心外观明显突变、未经作者要求却整页误画成真人实拍照片偏离漫画插画媒介、明显不合场景的跨格道具泄漏。\n'
+         '- 仅对实质问题判 change：明显破坏阅读理解、物理/人体解剖常识或原稿准确性的问题——包括断手/异常拉长手臂/手指器物穿模、人体与动作手归属脱节或扭曲（如边缘半个头却伸出正中完整双手、反手拧抓椅背、手肘手腕异常折断）、工位键鼠明显错位（如右手鼠标错放键盘左侧、键盘摆在显示器侧面、人贴边侧坐而屏幕正对读者）、普通显示器被压成约 2.5:1 以上畸形超宽条、双屏或顶盖反面显示、充电/USB 接口错插掌托前缘、关键文字错漏、说话人或阅读顺序错误、角色年龄/头身比/核心外观明显突变、未经作者要求却整页误画成真人实拍照片偏离漫画插画媒介、明显不合场景的跨格道具泄漏。\n'
          '- 明确禁止判 change（直接忽略不报）：进度条填充比例 1%～10% 的肉眼微差、次要装饰物的前后叠放或压角次序（如便签与杯垫谁压谁）、不影响语义的非关键手部握点或角度微偏、未要求精确对齐的细微背景偏移、主标题或分页副标题末尾句号等轻微标点省略（不得仅因标题/副标题少了末尾句号就把整页判为需改）。'),
+        format_craft_rules(craft_rules, heading='【已启用的创作与画面规则（复核时对照检查，违反实质规则判 change）】'),
         '【本页页眉核对要求】' + '；'.join(header_parts) + '。',
         no_ref_note,
         '【五维度评估标准（checks 必须恰好覆盖这 5 项，每项 change 须配具体 issues）】\n' + stable_json(_REVIEW_DIMENSIONS),
@@ -1291,6 +1367,7 @@ def work_finished_review_prompt(
     missing_pages: list[dict[str, Any]],
     stale_pages: list[dict[str, Any]],
     creative_intent: dict[str, Any] | None = None,
+    craft_rules: list[dict[str, Any]] | tuple[dict[str, Any], ...] | None = None,
 ) -> str:
     """Build whole-work finished-image review prompt with explicit attachment mapping and coverage boundaries."""
     intent_text = _format_creative_intent(creative_intent)
@@ -1328,6 +1405,7 @@ def work_finished_review_prompt(
          '- 允许直接通过（verdict="pass" 且 issues=[]），严禁百分制评分；仅提炼 0 到 3 条最值得优先返工的实质问题（忽略不影响理解的极微细节），'
          '每条须给出对应附图/页面的具体视觉证据（evidence）、读者影响（reader_impact）与最小返工建议（minimal_fix），affected_pages 仅填写当前分镜存在的 page_key。'),
         intent_block,
+        format_craft_rules(craft_rules, heading='【已启用的创作与画面规则（整篇一致性参照）】'),
         '【已附上的成稿图片清单（按阅读顺序）】\n' + ('\n'.join(attached_lines) if attached_lines else '（无）'),
         '【未采用/缺失成稿的页面】\n' + (
             '\n'.join(missing_lines) + '\n（注意：上述页面未附图，严禁假装已核查其画稿。）'

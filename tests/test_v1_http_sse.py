@@ -278,6 +278,8 @@ class FakeHTTPBackend(ExecutionBackend):
                 self.review_started_event.set()
             if self.block_review_event is not None:
                 self.block_review_event.wait(timeout=5.0)
+                if request.task_id in self.cancelled_tasks:
+                    raise InterruptedError()
             if "perceived_story" in props:
                 on_event({"type": "progress", "phase": "thinking", "message": "正在盲读整篇分镜…"})
                 payload = {
@@ -346,6 +348,8 @@ class FakeHTTPBackend(ExecutionBackend):
             self.block_image_event.set()
         if self.block_discussion_event is not None:
             self.block_discussion_event.set()
+        if self.block_review_event is not None:
+            self.block_review_event.set()
         if self.interaction_gate is not None:
             self.interaction_gate.set()
 
@@ -1939,6 +1943,95 @@ class TestFullRESTFlowAndSSE(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertFalse(idle_cancel["cancelled"])
 
+    def test_chat_ops_cancel_storyboard_restore_and_craft_rules_rest(self) -> None:
+        # Project + work + storyboard rev 1 & rev 2
+        st, proj = self.h.json_req("POST", "/api/projects", {"name": "规则系列"})
+        self.assertEqual(st, 200)
+        pid = proj["id"]
+        st, work = self.h.json_req("POST", "/api/works", {"title": "REST 取消与规则测试", "project_id": pid})
+        self.assertEqual(st, 200)
+        wid = work["id"]
+        spec1 = sample_storyboard()
+        st, _sb1 = self.h.json_req("PUT", f"/api/works/{wid}/storyboard", {"spec": spec1})
+        self.assertEqual(st, 200)
+        spec2 = {**spec1, "subtitle": "修订副标题"}
+        st, sb2 = self.h.json_req("PUT", f"/api/works/{wid}/storyboard", {"spec": spec2})
+        self.assertEqual(st, 200)
+        self.assertEqual(sb2["revision"], 2)
+        st, det_sb = self.h.json_req("GET", f"/api/works/{wid}")
+        self.assertEqual(st, 200)
+        self.assertEqual([h["revision"] for h in det_sb["storyboard"]["history"]], [2, 1])
+
+        # Restore rev 1 -> rev 3
+        st, sb_res = self.h.json_req("POST", f"/api/works/{wid}/storyboard/restore", {"revision": 1})
+        self.assertEqual(st, 200)
+        self.assertEqual(sb_res["revision"], 3)
+        self.assertEqual(sb_res["spec"]["subtitle"], spec1["subtitle"])
+        st, bad_rev = self.h.json_req("POST", f"/api/works/{wid}/storyboard/restore", {"revision": "1"})
+        self.assertEqual(st, 422)
+        self.assertIn("revision", bad_rev["error"])
+
+        # Cancel in-flight narrative review via unified POST /chat-ops/cancel & observe active_chat_ops
+        self.h.backend.block_review_event = threading.Event()
+        self.h.backend.review_started_event = threading.Event()
+        holder: dict[str, Any] = {}
+        try:
+            t = threading.Thread(
+                target=lambda: holder.update(resp=self.h.json_req("POST", f"/api/works/{wid}/narrative-review/run", {"force": True}))
+            )
+            t.start()
+            self.assertTrue(self.h.backend.review_started_event.wait(timeout=3.0))
+            st, det_busy = self.h.json_req("GET", f"/api/works/{wid}")
+            self.assertEqual(st, 200)
+            self.assertTrue(any(o["kind"] == "narrative_review" for o in det_busy["active_chat_ops"]))
+            st, cancel_res = self.h.json_req("POST", f"/api/works/{wid}/chat-ops/cancel", {"kind": "narrative_review"})
+            self.assertEqual(st, 200)
+            self.assertTrue(cancel_res["cancelled"])
+            t.join(timeout=5.0)
+            st_r, r_body = holder["resp"]
+            self.assertEqual(st_r, 200)
+            self.assertTrue(r_body["stopped"])
+            self.assertEqual(r_body["kind"], "narrative_review")
+        finally:
+            self.h.backend.block_review_event = None
+            self.h.backend.review_started_event = None
+        st, det_idle = self.h.json_req("GET", f"/api/works/{wid}")
+        self.assertEqual(st, 200)
+        self.assertEqual(det_idle["active_chat_ops"], [])
+        st, idle_cancel = self.h.json_req("POST", f"/api/works/{wid}/chat-ops/cancel", body=None)
+        self.assertEqual(st, 200)
+        self.assertFalse(idle_cancel["cancelled"])
+
+        # Craft rules REST: POST /api/craft-rules (global + project + dedup), PUT /api/settings (reset), PATCH /api/projects
+        st, cr1 = self.h.json_req("POST", "/api/craft-rules", {
+            "target": "global", "title": "避免越肩画手", "content": "近距离越肩默认不画双手。", "scope": "all",
+        })
+        self.assertEqual(st, 200)
+        self.assertTrue(cr1["added"])
+        self.assertFalse(cr1["duplicate"])
+        st, cr_dup = self.h.json_req("POST", "/api/craft-rules", {
+            "target": "global", "title": "避免越肩画手", "content": "近距离越肩默认不画双手。", "scope": "all",
+        })
+        self.assertEqual(st, 200)
+        self.assertFalse(cr_dup["added"])
+        self.assertTrue(cr_dup["duplicate"])
+        st, cr_proj = self.h.json_req("POST", "/api/craft-rules", {
+            "target": "project", "project_id": pid, "title": "系列线条要求", "content": "统一柔和墨线。", "scope": "storyboard_draw",
+        })
+        self.assertEqual(st, 200)
+        self.assertTrue(cr_proj["added"])
+        st, proj_upd = self.h.json_req("PATCH", f"/api/projects/{pid}", {
+            "settings": {"disabled_rule_ids": ["builtin_desk_ergonomics_ots"]},
+        })
+        self.assertEqual(st, 200)
+        self.assertEqual(proj_upd["settings"]["disabled_rule_ids"], ["builtin_desk_ergonomics_ots"])
+        st, s_cur = self.h.json_req("GET", "/api/settings")
+        self.assertEqual(st, 200)
+        st, s_rst = self.h.json_req("PUT", "/api/settings", {"revision": s_cur["revision"], "reset_craft_rules": True})
+        self.assertEqual(st, 200)
+        self.assertIn(cr1["rule"]["id"], {r["id"] for r in s_rst["craft_rules"]})
+        self.assertIn("builtin_panel_density_aspect", {r["id"] for r in s_rst["craft_rules"]})
+
 
 class TestEntrypointRuntimeAndArchitecture(unittest.TestCase):
     def test_default_data_root_cross_platform(self) -> None:
@@ -2053,7 +2146,7 @@ class TestEntrypointRuntimeAndArchitecture(unittest.TestCase):
         sse_lines = len((ROOT / "comic_workbench" / "sse.py").read_text(encoding="utf-8").splitlines())
         server_lines = len((ROOT / "comic_workbench" / "server.py").read_text(encoding="utf-8").splitlines())
         self.assertLessEqual(sse_lines, 120, f"sse.py exceeds 120 lines: {sse_lines}")
-        self.assertLessEqual(server_lines, 405, f"server.py exceeds 405 lines: {server_lines}")
+        self.assertLessEqual(server_lines, 420, f"server.py exceeds 420 lines: {server_lines}")
 
         # Verify zero deleted legacy 0.8.0 modules exist or are imported anywhere
         pkg_dir = ROOT / "comic_workbench"

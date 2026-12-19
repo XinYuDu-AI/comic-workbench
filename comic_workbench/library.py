@@ -16,9 +16,14 @@ from PIL import Image, UnidentifiedImageError
 from .db import Database, NotFoundError, atomic_write_bytes, new_id, now_iso
 from .models import (
     DEFAULT_PROJECT_SETTINGS,
+    MAX_GLOBAL_CRAFT_RULES,
+    MAX_PROJECT_CRAFT_RULES,
     SUBTITLE_DISPLAY_MODES,
     TITLE_DISPLAY_MODES,
+    normalize_project_settings,
     sha256_bytes,
+    validate_craft_rules,
+    validate_disabled_rule_ids,
 )
 
 MAX_REF_BYTES = 8_000_000
@@ -46,26 +51,11 @@ def _check_str(val: Any, lo: int, hi: int, label: str, *, strip: bool = True) ->
 
 
 def _base_ps(src: dict[str, Any] | None = None) -> dict[str, Any]:
-    s = DEFAULT_PROJECT_SETTINGS if src is None else src
-    return {**s, "publication_counts": dict(s["publication_counts"])}
+    return normalize_project_settings(src)
 
 
 def _parse_ps(raw_json: str) -> dict[str, Any]:
-    base = _base_ps()
-    try:
-        parsed = json.loads(raw_json) if raw_json else {}
-    except (TypeError, ValueError):
-        parsed = {}
-    if not isinstance(parsed, dict):
-        return base
-    out = {**base, **{k: v for k, v in parsed.items() if k in base and k != "publication_counts"}}
-    if not isinstance(out.get("default_title_display"), str) or out["default_title_display"] not in ("", *TITLE_DISPLAY_MODES):
-        out["default_title_display"] = ""
-    if not isinstance(out.get("default_subtitle_display"), str) or out["default_subtitle_display"] not in ("", *SUBTITLE_DISPLAY_MODES):
-        out["default_subtitle_display"] = ""
-    if isinstance(c := parsed.get("publication_counts"), dict):
-        out["publication_counts"] = {k: c[k] if type(c.get(k)) is int and 1 <= c[k] <= 6 else base["publication_counts"][k] for k in _PUB_KEYS}
-    return out
+    return normalize_project_settings(raw_json)
 
 
 def _validate_ps(patch: dict[str, Any] | None, base: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -101,6 +91,12 @@ def _validate_ps(patch: dict[str, Any] | None, base: dict[str, Any] | None = Non
             if type(v) is not int or not (1 <= v <= 6):
                 _bad(f"发布数量 {k} 必须是 1 到 6 之间的整数。")
             merged["publication_counts"][k] = v
+    if "disabled_rule_ids" in patch:
+        merged["disabled_rule_ids"] = validate_disabled_rule_ids(patch["disabled_rule_ids"])
+    if "craft_rules" in patch:
+        merged["craft_rules"] = validate_craft_rules(
+            patch["craft_rules"], max_items=MAX_PROJECT_CRAFT_RULES, allow_builtin=False
+        )
     return merged
 
 
@@ -355,3 +351,65 @@ class LibraryService:
 
     def update_settings(self, patch: dict[str, Any], expected_revision: int | None = None) -> dict[str, Any]:
         return self.db.update_settings(patch, expected_revision=expected_revision)
+
+    def add_craft_rule(
+        self,
+        target: str,
+        title: str,
+        content: str,
+        *,
+        scope: str = "all",
+        project_id: str | None = None,
+        source: str = "distilled",
+    ) -> dict[str, Any]:
+        clean_target = (target or "global").strip() if isinstance(target, str) else ""
+        if clean_target not in ("global", "project"):
+            _bad("规则保存目标只能是 global 或 project。")
+        rule = validate_craft_rules(
+            [{"title": title, "content": content, "scope": scope, "enabled": True, "builtin": False, "source": source}],
+            max_items=1,
+            allow_builtin=False,
+        )[0]
+        norm_key = (rule["title"].strip(), rule["content"].strip())
+        if clean_target == "global":
+            cur = self.db.get_settings()
+            rules = [dict(r) for r in (cur.get("craft_rules") or [])]
+            for existing in rules:
+                if (str(existing.get("title") or "").strip(), str(existing.get("content") or "").strip()) == norm_key:
+                    if not existing.get("enabled", True):
+                        existing["enabled"] = True
+                        saved = self.db.update_settings({"craft_rules": rules}, expected_revision=cur["revision"])
+                        self._emit("settings.updated", {"revision": saved["revision"]})
+                        return {"rule": existing, "added": False, "duplicate": True, "settings": saved}
+                    return {"rule": existing, "added": False, "duplicate": True, "settings": cur}
+            if len(rules) >= MAX_GLOBAL_CRAFT_RULES:
+                _bad(f"全局规则最多保留 {MAX_GLOBAL_CRAFT_RULES} 条，请先在「创作设置」清理旧规则。")
+            existing_ids = {str(r.get("id") or "") for r in rules}
+            if rule["id"] in existing_ids:
+                rule["id"] = f"rule_{new_id()[:12]}"
+            rules.append(rule)
+            saved = self.db.update_settings({"craft_rules": rules}, expected_revision=cur["revision"])
+            self._emit("settings.updated", {"revision": saved["revision"]})
+            return {"rule": rule, "added": True, "duplicate": False, "settings": saved}
+
+        pid = (project_id or "").strip() if isinstance(project_id, str) else ""
+        if not pid:
+            _bad("保存到项目规则时必须指定项目。")
+        proj = self.get_project(pid)
+        ps = proj["settings"]
+        rules = [dict(r) for r in (ps.get("craft_rules") or [])]
+        for existing in rules:
+            if (str(existing.get("title") or "").strip(), str(existing.get("content") or "").strip()) == norm_key:
+                if not existing.get("enabled", True):
+                    existing["enabled"] = True
+                    saved_proj = self.update_project(pid, settings={"craft_rules": rules})
+                    return {"rule": existing, "added": False, "duplicate": True, "project": saved_proj}
+                return {"rule": existing, "added": False, "duplicate": True, "project": proj}
+        if len(rules) >= MAX_PROJECT_CRAFT_RULES:
+            _bad(f"单项目专属规则最多保留 {MAX_PROJECT_CRAFT_RULES} 条，请先在「项目设置」清理旧规则。")
+        existing_ids = {str(r.get("id") or "") for r in rules}
+        if rule["id"] in existing_ids:
+            rule["id"] = f"rule_{new_id()[:12]}"
+        rules.append(rule)
+        saved_proj = self.update_project(pid, settings={"craft_rules": rules})
+        return {"rule": rule, "added": True, "duplicate": False, "project": saved_proj}

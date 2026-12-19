@@ -35,9 +35,11 @@ from .models import (
     adopted_pages_fingerprint,
     creative_intent_sha256,
     is_empty_creative_intent,
+    normalize_project_settings,
     page_display_marks,
     page_manuscript_sha256,
     publication_digest,
+    resolve_craft_rules,
     sha256_bytes,
     stable_json,
     storyboard_sha256,
@@ -54,12 +56,24 @@ _PUB_CTX_MODES = frozenset({"discuss", "refine"})
 _PUB_CTX_PARTS = frozenset({"", "titles", "bodies", "hashtags"})
 _PUB_CTX_CAPS = {"option_id": 80, "label": 80, "angle": 120, "text": 4000}
 _DISCUSSION_FOCUS_SET = frozenset(DISCUSSION_FOCUS_MODES)
+_CHAT_OP_KINDS = frozenset({
+    "discussion", "storyboard", "rewrite", "intent", "publication", "narrative_review", "work_review",
+})
+_CHAT_OP_LABELS = {
+    "discussion": "生成回复",
+    "storyboard": "生成或更新分镜",
+    "rewrite": "改写单页分镜",
+    "intent": "提炼创作意图",
+    "publication": "整理发布文案",
+    "narrative_review": "执行整篇叙事审查",
+    "work_review": "执行整篇成稿复核",
+}
 MAX_CHAT_IMAGES = 4
 MAX_CHAT_IMAGE_BYTES = 8_000_000
 MAX_CHAT_IMAGES_TOTAL_BYTES = 20_000_000
 DEFAULT_CHAT_IMAGE_PROMPT = "请看我发的图片，结合它聊聊想法。"
 _CHAT_IMAGE_ID_RE = re.compile(r"^[0-9a-f]{32}$")
-_PARTIAL_MARKER_RE = re.compile(r"(?:\r?\n)*\[\[\s*(?:TITLE|ACTION|RESEARCH_NOTES|[A-Z_]*)\s*(?:[:：][\s\S]*)?\Z")
+_PARTIAL_MARKER_RE = re.compile(r"(?:\r?\n)*\[\[\s*(?:TITLE|ACTION|RESEARCH_NOTES|RULE_SUGGESTION|[A-Z_]*)\s*(?:[:：][\s\S]*)?\Z")
 _MAX_IMAGE_DIM = 16384
 _JPEG_SOF_MARKERS = frozenset({
     0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF,
@@ -172,23 +186,11 @@ def _noop(_ev: dict[str, Any]) -> None:
 
 
 def _parse_ps(raw_json: str | None) -> dict[str, Any]:
-    base = {**DEFAULT_PROJECT_SETTINGS, "publication_counts": dict(DEFAULT_PROJECT_SETTINGS["publication_counts"])}
-    try:
-        parsed = json.loads(raw_json) if raw_json else {}
-    except (TypeError, ValueError):
-        return base
-    if not isinstance(parsed, dict):
-        return base
-    out = {**base, **{k: v for k, v in parsed.items() if k in base and k != "publication_counts"}}
+    out = normalize_project_settings(raw_json)
     if not isinstance(out.get("default_title_display"), str) or out["default_title_display"] not in ("", *TITLE_DISPLAY_MODES):
         out["default_title_display"] = ""
     if not isinstance(out.get("default_subtitle_display"), str) or out["default_subtitle_display"] not in ("", *SUBTITLE_DISPLAY_MODES):
         out["default_subtitle_display"] = ""
-    if isinstance(counts := parsed.get("publication_counts"), dict):
-        out["publication_counts"] = {
-            k: counts[k] if type(counts.get(k)) is int and 1 <= counts[k] <= 6 else base["publication_counts"][k]
-            for k in ("titles", "bodies", "hashtags")
-        }
     return out
 
 
@@ -359,10 +361,8 @@ class ChatService:
         self.db = db
         self.backend = backend
         self._emit = emit or (lambda _ev, _pl: None)
-        self._review_lock = threading.RLock()
-        self._review_inflight: set[tuple[str, str]] = set()
-        self._discussion_lock = threading.RLock()
-        self._active_discussions: dict[str, dict[str, Any]] = {}
+        self._ops_lock = threading.RLock()
+        self._active_ops: dict[tuple[str, str], dict[str, Any]] = {}
 
     def _require_work(self, work_id: str) -> dict[str, Any]:
         if (row := self.db.query_one("SELECT * FROM works WHERE id = ? AND deleted_at IS NULL", (work_id,))) is None:
@@ -418,6 +418,16 @@ class ChatService:
     ) -> Callable[[dict[str, Any]], None]:
         def emit_progress(ev: dict[str, Any]) -> None:
             if isinstance(ev, dict) and ev.get("type") == "progress":
+                phase = str(ev.get("phase") or "")
+                msg = str(ev.get("message") or "")
+                detail = str(ev.get("detail") or "")
+                with self._ops_lock:
+                    if (entry := self._active_ops.get((work_id, kind))) is not None:
+                        if phase:
+                            entry["phase"] = phase
+                        joined = " · ".join(p for p in (msg, detail) if p)
+                        if joined:
+                            entry["message"] = joined
                 self._emit(
                     "chat.progress",
                     {
@@ -425,9 +435,9 @@ class ChatService:
                         "task_id": task_id,
                         "kind": kind,
                         "page_key": page_key,
-                        "phase": str(ev.get("phase") or ""),
-                        "message": str(ev.get("message") or ""),
-                        "detail": str(ev.get("detail") or ""),
+                        "phase": phase,
+                        "message": msg,
+                        "detail": detail,
                     },
                 )
 
@@ -492,30 +502,125 @@ class ChatService:
         }
         return img_path, attached_meta, attached_page
 
-    def _begin_discussion(self, work_id: str, task_id: str) -> dict[str, Any]:
-        with self._discussion_lock:
-            if work_id in self._active_discussions:
-                raise ConflictError("当前作品正在生成回复，请等待完成或先点击停止。")
-            entry = {"task_id": task_id, "cancelled": False}
-            self._active_discussions[work_id] = entry
-            return entry
+    @staticmethod
+    def _op_view(entry: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "kind": entry["kind"],
+            "task_id": entry["task_id"],
+            "page_key": entry["page_key"],
+            "phase": entry["phase"],
+            "message": entry["message"],
+            "started_at": entry["started_at"],
+            "stopping": bool(entry["stopping"]),
+        }
 
-    def _end_discussion(self, work_id: str, task_id: str) -> None:
-        with self._discussion_lock:
-            cur = self._active_discussions.get(work_id)
-            if cur is not None and cur.get("task_id") == task_id:
-                self._active_discussions.pop(work_id, None)
+    def _begin_op(
+        self, work_id: str, kind: str, task_id: str, *, page_key: str = "", message: str = "",
+    ) -> dict[str, Any]:
+        with self._ops_lock:
+            key = (work_id, kind)
+            if key in self._active_ops:
+                label = _CHAT_OP_LABELS.get(kind, "处理任务")
+                raise ConflictError(f"当前作品正在{label}，请等待完成或先点击停止。")
+            entry: dict[str, Any] = {
+                "work_id": work_id,
+                "kind": kind,
+                "task_id": task_id,
+                "task_ids": [task_id] if task_id else [],
+                "page_key": page_key,
+                "phase": "connecting",
+                "message": message or "正在连接创作助手…",
+                "started_at": now_iso(),
+                "cancelled": False,
+                "stopping": False,
+            }
+            self._active_ops[key] = entry
+            view = self._op_view(entry)
+        self._emit("chat.op.started", {"work_id": work_id, "op": view})
+        return entry
+
+    def _attach_op_task(self, entry: dict[str, Any], task_id: str) -> None:
+        with self._ops_lock:
+            if entry["cancelled"]:
+                raise InterruptedError()
+            if task_id and task_id not in entry["task_ids"]:
+                entry["task_ids"].append(task_id)
+            if task_id:
+                entry["task_id"] = task_id
+
+    def _end_op(
+        self, work_id: str, kind: str, entry: dict[str, Any], *, stopped: bool = False,
+    ) -> None:
+        removed = False
+        with self._ops_lock:
+            key = (work_id, kind)
+            cur = self._active_ops.get(key)
+            if cur is entry:
+                self._active_ops.pop(key, None)
+                removed = True
+        if removed:
+            self._emit(
+                "chat.op.finished",
+                {
+                    "work_id": work_id,
+                    "kind": kind,
+                    "page_key": entry.get("page_key", ""),
+                    "stopped": bool(stopped),
+                },
+            )
+
+    def active_ops(self, work_id: str) -> list[dict[str, Any]]:
+        with self._ops_lock:
+            items = [
+                self._op_view(entry)
+                for (wid, _kind), entry in self._active_ops.items()
+                if wid == work_id
+            ]
+        items.sort(key=lambda x: (x["started_at"], x["kind"]))
+        return items
+
+    def cancel_operation(self, work_id: str, kind: str = "") -> dict[str, Any]:
+        self._require_work(work_id)
+        if not isinstance(kind, str):
+            _bad("取消操作类型必须是文字。")
+        clean_kind = kind.strip()
+        if clean_kind and clean_kind not in _CHAT_OP_KINDS:
+            _bad("不支持的取消操作类型。")
+        kinds: list[str] = []
+        task_ids: list[str] = []
+        with self._ops_lock:
+            targets = (
+                [(work_id, clean_kind)]
+                if clean_kind
+                else [k for k in self._active_ops if k[0] == work_id]
+            )
+            for key in targets:
+                entry = self._active_ops.get(key)
+                if entry is None:
+                    continue
+                entry["cancelled"] = True
+                entry["stopping"] = True
+                kinds.append(entry["kind"])
+                for tid in entry["task_ids"]:
+                    if tid and tid not in task_ids:
+                        task_ids.append(tid)
+        for tid in task_ids:
+            with suppress(Exception):
+                self.backend.cancel(tid)
+        return {"cancelled": bool(kinds), "kinds": kinds, "task_ids": task_ids}
+
+    def _begin_discussion(self, work_id: str, task_id: str) -> dict[str, Any]:
+        return self._begin_op(work_id, "discussion", task_id, message="正在连接创作助手…")
+
+    def _end_discussion(self, work_id: str, entry: dict[str, Any], *, stopped: bool = False) -> None:
+        self._end_op(work_id, "discussion", entry, stopped=stopped)
 
     def cancel_discussion(self, work_id: str) -> dict[str, Any]:
-        self._require_work(work_id)
-        with self._discussion_lock:
-            entry = self._active_discussions.get(work_id)
-            if entry is None:
-                return {"cancelled": False, "task_id": ""}
-            entry["cancelled"] = True
-            tid = str(entry["task_id"])
-        self.backend.cancel(tid)
-        return {"cancelled": True, "task_id": tid}
+        res = self.cancel_operation(work_id, kind="discussion")
+        return {
+            "cancelled": bool(res["cancelled"]),
+            "task_id": res["task_ids"][0] if res["task_ids"] else "",
+        }
 
     def _resolve_existing_chat_images(
         self, work_id: str, raw_images: Any,
@@ -572,7 +677,8 @@ class ChatService:
 
     @staticmethod
     def _clean_stopped_reply(raw: str) -> str:
-        t1, _ = prompts.extract_stream_action(raw)
+        t0, _ = prompts.extract_stream_rule_suggestion(raw)
+        t1, _ = prompts.extract_stream_action(t0)
         t2, _ = prompts.extract_stream_research_notes(t1)
         t3, _ = prompts.extract_stream_title(t2)
         return _PARTIAL_MARKER_RE.sub("", t3).rstrip()
@@ -664,13 +770,21 @@ class ChatService:
 
         raw_reply = exec_result.text
         used_search = used_search_seen or ("search" in (exec_result.capabilities or set()))
-        reply_no_action, extracted_action = prompts.extract_stream_action(raw_reply)
+        reply_no_rule, extracted_rule = prompts.extract_stream_rule_suggestion(raw_reply)
+        reply_no_action, extracted_action = prompts.extract_stream_action(reply_no_rule)
+        if extracted_rule is None:
+            reply_no_action, extracted_rule = prompts.extract_stream_rule_suggestion(reply_no_action)
         reply_no_notes, extracted_notes = prompts.extract_stream_research_notes(reply_no_action)
         reply_text, extracted = prompts.extract_stream_title(reply_no_notes)
-        if attached_meta and extracted_action:
-            assistant_meta_json = json.dumps({"action": {**attached_meta, **extracted_action}}, ensure_ascii=False)
-        elif attached_meta:
-            assistant_meta_json = json.dumps({"page_context": attached_meta}, ensure_ascii=False)
+        if attached_meta:
+            att_meta_obj: dict[str, Any] = {}
+            if extracted_action:
+                att_meta_obj["action"] = {**attached_meta, **extracted_action}
+            else:
+                att_meta_obj["page_context"] = attached_meta
+            if extracted_rule:
+                att_meta_obj["rule_suggestion"] = extracted_rule
+            assistant_meta_json = json.dumps(att_meta_obj, ensure_ascii=False)
         else:
             assistant_meta: dict[str, Any] = {}
             if not pub_ctx:
@@ -735,6 +849,7 @@ class ChatService:
             _bad("附带画稿或发布文案讨论时不能同时指定创作讨论重点。")
         tid = task_id or new_id()
         entry = self._begin_discussion(work_id, tid)
+        stopped = False
         try:
             ctx, ts = self._load_context(work_id), now_iso()
             img_path: Path | None = None
@@ -790,7 +905,7 @@ class ChatService:
                 res["stopped"] = True
             return res
         finally:
-            self._end_discussion(work_id, tid)
+            self._end_discussion(work_id, entry, stopped=stopped)
 
     def _replay_user_message(
         self,
@@ -816,6 +931,7 @@ class ChatService:
             _bad("讨论重点只能是 auto、topic、research 或 structure。")
         tid = task_id or new_id()
         entry = self._begin_discussion(work_id, tid)
+        stopped = False
         try:
             ctx = self._load_context(work_id)
             target = self.db.query_one(
@@ -918,7 +1034,7 @@ class ChatService:
                 "stopped": stopped,
             }
         finally:
-            self._end_discussion(work_id, tid)
+            self._end_discussion(work_id, entry, stopped=stopped)
 
     def retry_message(
         self, work_id: str, message_id: int, *, discussion_focus: str = "", task_id: str | None = None,
@@ -1085,25 +1201,37 @@ class ChatService:
     ) -> dict[str, Any]:
         if not isinstance(instruction, str) or len(instruction) > 4000:
             _bad("提炼补充说明必须是文字且不能超过 4000 字。")
-        ctx = self._load_context(work_id)
-        active_rev = int(ctx["work"].get("active_intent_rev") or 0)
-        prompt = prompts.intent_extract_prompt(
-            ctx["work"]["materials"], ctx["messages"],
-            current_intent=ctx["creative_intent"],
-            storyboard=ctx["storyboard"],
-            instruction=instruction.strip(),
-        )
         tid = task_id or new_id()
-        on_progress = self._progress_emitter(work_id, tid, "intent")
-        parsed = self._run_json(
-            work_id, ctx, "storyboard", prompt, prompts.INTENT_EXTRACT_SCHEMA, tid, on_event=on_progress,
-        )
-        return {
-            "candidate": validate_creative_intent(parsed["intent"]),
-            "note": str(parsed.get("note") or "").strip(),
-            "based_on_revision": active_rev,
-            "based_on_sha256": ctx["intent_sha256"],
-        }
+        entry = self._begin_op(work_id, "intent", tid, message="正在梳理讨论与分镜脉络…")
+        stopped = False
+        try:
+            ctx = self._load_context(work_id)
+            active_rev = int(ctx["work"].get("active_intent_rev") or 0)
+            prompt = prompts.intent_extract_prompt(
+                ctx["work"]["materials"], ctx["messages"],
+                current_intent=ctx["creative_intent"],
+                storyboard=ctx["storyboard"],
+                instruction=instruction.strip(),
+            )
+            on_progress = self._progress_emitter(work_id, tid, "intent")
+            if entry["cancelled"]:
+                raise InterruptedError()
+            parsed = self._run_json(
+                work_id, ctx, "storyboard", prompt, prompts.INTENT_EXTRACT_SCHEMA, tid, on_event=on_progress,
+            )
+            if entry["cancelled"]:
+                raise InterruptedError()
+            return {
+                "candidate": validate_creative_intent(parsed["intent"]),
+                "note": str(parsed.get("note") or "").strip(),
+                "based_on_revision": active_rev,
+                "based_on_sha256": ctx["intent_sha256"],
+            }
+        except InterruptedError:
+            stopped = True
+            return {"stopped": True, "kind": "intent"}
+        finally:
+            self._end_op(work_id, "intent", entry, stopped=stopped)
 
     def get_storyboard(self, work_id: str) -> dict[str, Any] | None:
         work = self._require_work(work_id)
@@ -1118,7 +1246,42 @@ class ChatService:
             "WHERE p.work_id = ? AND p.adopted_candidate_id IS NOT NULL ORDER BY p.sort_order ASC", (work_id,),
         )
         stale = [r["page_key"] for r in adopted if r["page_key"] in marks and r["manuscript_sha256"] != page_manuscript_sha256(spec, r["page_key"])]
-        return {"revision": int(row["revision"]), "spec": spec, "content_sha256": row["content_sha256"], "page_marks": marks, "stale_pages": stale}
+        hist_rows = self.db.query_all(
+            "SELECT revision, spec_json, content_sha256, created_at "
+            "FROM storyboards WHERE work_id = ? ORDER BY revision DESC LIMIT 20",
+            (work_id,),
+        )
+        history: list[dict[str, Any]] = []
+        for hr in hist_rows:
+            h_spec = _jload_dict(hr.get("spec_json")) or {}
+            h_pages = h_spec.get("pages") if isinstance(h_spec.get("pages"), list) else []
+            history.append({
+                "revision": int(hr["revision"]),
+                "title": str(h_spec.get("title") or "").strip(),
+                "page_count": len(h_pages),
+                "content_sha256": hr["content_sha256"],
+                "created_at": hr["created_at"],
+            })
+        return {
+            "revision": int(row["revision"]),
+            "spec": spec,
+            "content_sha256": row["content_sha256"],
+            "page_marks": marks,
+            "stale_pages": stale,
+            "history": history,
+        }
+
+    def restore_storyboard(self, work_id: str, revision: int) -> dict[str, Any]:
+        if isinstance(revision, bool) or not isinstance(revision, int) or revision <= 0:
+            _bad("要恢复的分镜版本号必须是正整数。")
+        self._require_work(work_id)
+        target = self.db.query_one(
+            "SELECT spec_json FROM storyboards WHERE work_id = ? AND revision = ?",
+            (work_id, revision),
+        )
+        if target is None:
+            raise NotFoundError(f"找不到分镜版本第 {revision} 版。")
+        return self.save_storyboard(work_id, json.loads(target["spec_json"]))
 
     def save_storyboard(self, work_id: str, spec: dict[str, Any]) -> dict[str, Any]:
         norm = validate_storyboard(spec)
@@ -1147,58 +1310,93 @@ class ChatService:
     def generate_storyboard(self, work_id: str, instruction: str = "", task_id: str | None = None) -> dict[str, Any]:
         if not isinstance(instruction, str) or len(instruction) > 4000:
             _bad("整理要求必须是文字且不能超过 4000 字。")
-        ctx = self._load_context(work_id)
-        default_td, default_sd = _resolve_header_defaults(ctx)
-        cur_norm = validate_storyboard(ctx["storyboard"]) if ctx["storyboard"] is not None else None
-        prompt = prompts.storyboard_prompt(
-            ctx["work"]["materials"], ctx["messages"], instruction=instruction.strip(),
-            current_storyboard=cur_norm,
-            default_appendix=bool((ctx["project_settings"] or {}).get("default_appendix", False)),
-            default_title_display=default_td,
-            default_subtitle_display=default_sd,
-            creative_intent=ctx["creative_intent"],
-        )
         tid = task_id or new_id()
-        on_progress = self._progress_emitter(work_id, tid, "storyboard")
-        req = ExecutionRequest(
-            task_id=tid, operation="storyboard", prompt=prompt, instructions=self._instructions(ctx),
-            work_dir=self._work_tmp_dir(work_id), output_schema=prompts.STORYBOARD_SCHEMA, model=ctx["settings"]["model"] or None,
-            reasoning_effort=ctx["settings"]["reasoning_effort"],
-            stage_policy=policy_for("storyboard"), limits=limits_for("storyboard"),
-        )
-        raw_obj = validate_json_output(self.backend.start(req, on_progress).text, {"type": "object"})
-        fb_td = cur_norm["title_display"] if cur_norm is not None else default_td
-        fb_sd = cur_norm["subtitle_display"] if cur_norm is not None else default_sd
-        if "title_display" not in raw_obj:
-            raw_obj["title_display"] = fb_td
-        if "subtitle_display" not in raw_obj:
-            raw_obj["subtitle_display"] = fb_sd
-        parsed = validate_json_output(json.dumps(raw_obj, ensure_ascii=False, allow_nan=False), prompts.STORYBOARD_SCHEMA)
-        norm = validate_storyboard(parsed)
-        on_progress({"type": "progress", "phase": "saving", "message": "正在校验并保存分镜…"})
-        return self.save_storyboard(work_id, norm)
+        entry = self._begin_op(work_id, "storyboard", tid, message="正在连接创作助手…")
+        stopped = False
+        try:
+            ctx = self._load_context(work_id)
+            default_td, default_sd = _resolve_header_defaults(ctx)
+            cur_norm = validate_storyboard(ctx["storyboard"]) if ctx["storyboard"] is not None else None
+            sb_rules = resolve_craft_rules(ctx["settings"].get("craft_rules"), ctx["project_settings"], stage="storyboard")
+            prompt = prompts.storyboard_prompt(
+                ctx["work"]["materials"], ctx["messages"], instruction=instruction.strip(),
+                current_storyboard=cur_norm,
+                default_appendix=bool((ctx["project_settings"] or {}).get("default_appendix", False)),
+                default_title_display=default_td,
+                default_subtitle_display=default_sd,
+                creative_intent=ctx["creative_intent"],
+                craft_rules=sb_rules,
+            )
+            on_progress = self._progress_emitter(work_id, tid, "storyboard")
+            req = ExecutionRequest(
+                task_id=tid, operation="storyboard", prompt=prompt, instructions=self._instructions(ctx),
+                work_dir=self._work_tmp_dir(work_id), output_schema=prompts.STORYBOARD_SCHEMA, model=ctx["settings"]["model"] or None,
+                reasoning_effort=ctx["settings"]["reasoning_effort"],
+                stage_policy=policy_for("storyboard"), limits=limits_for("storyboard"),
+            )
+            if entry["cancelled"]:
+                raise InterruptedError()
+            raw_obj = validate_json_output(self.backend.start(req, on_progress).text, {"type": "object"})
+            if entry["cancelled"]:
+                raise InterruptedError()
+            fb_td = cur_norm["title_display"] if cur_norm is not None else default_td
+            fb_sd = cur_norm["subtitle_display"] if cur_norm is not None else default_sd
+            if "title_display" not in raw_obj:
+                raw_obj["title_display"] = fb_td
+            if "subtitle_display" not in raw_obj:
+                raw_obj["subtitle_display"] = fb_sd
+            parsed = validate_json_output(json.dumps(raw_obj, ensure_ascii=False, allow_nan=False), prompts.STORYBOARD_SCHEMA)
+            norm = validate_storyboard(parsed)
+            on_progress({"type": "progress", "phase": "saving", "message": "正在校验并保存分镜…"})
+            if entry["cancelled"]:
+                raise InterruptedError()
+            return self.save_storyboard(work_id, norm)
+        except InterruptedError:
+            stopped = True
+            return {"stopped": True, "kind": "storyboard"}
+        finally:
+            self._end_op(work_id, "storyboard", entry, stopped=stopped)
 
     def rewrite_page(self, work_id: str, page_key: str, instruction: str, task_id: str | None = None) -> dict[str, Any]:
         if not isinstance(instruction, str) or not (clean := instruction.strip()) or len(clean) > 4000:
             _bad("改写要求不能为空，且不能超过 4000 字。")
-        ctx = self._load_context(work_id)
-        if ctx["storyboard"] is None:
-            _bad("当前作品还没有分镜，无法改写单页。")
-        pages = ctx["storyboard"]["pages"]
-        if (idx := next((i for i, p in enumerate(pages) if p.get("page_key") == page_key), None)) is None:
-            raise NotFoundError(f"分镜中找不到页面「{page_key}」。")
         tid = task_id or new_id()
-        on_progress = self._progress_emitter(work_id, tid, "rewrite", page_key=page_key)
-        parsed = self._run_json(
-            work_id, ctx, "storyboard",
-            prompts.page_rewrite_prompt(ctx["storyboard"], page_key, clean, creative_intent=ctx["creative_intent"]),
-            prompts.PAGE_REWRITE_SCHEMA, tid, on_event=on_progress,
-        )
-        new_page = {**parsed["page"], "page_key": page_key}
-        norm = validate_storyboard({**ctx["storyboard"], "pages": [new_page if i == idx else p for i, p in enumerate(pages)]})
-        on_progress({"type": "progress", "phase": "saving", "message": f"正在保存页面 {page_key} 的新版分镜…"})
-        view = self.save_storyboard(work_id, norm)
-        return {**view, "summary": parsed["summary"]}
+        entry = self._begin_op(work_id, "rewrite", tid, page_key=page_key, message="正在连接创作助手…")
+        stopped = False
+        try:
+            ctx = self._load_context(work_id)
+            if ctx["storyboard"] is None:
+                _bad("当前作品还没有分镜，无法改写单页。")
+            pages = ctx["storyboard"]["pages"]
+            if (idx := next((i for i, p in enumerate(pages) if p.get("page_key") == page_key), None)) is None:
+                raise NotFoundError(f"分镜中找不到页面「{page_key}」。")
+            sb_rules = resolve_craft_rules(ctx["settings"].get("craft_rules"), ctx["project_settings"], stage="storyboard")
+            on_progress = self._progress_emitter(work_id, tid, "rewrite", page_key=page_key)
+            if entry["cancelled"]:
+                raise InterruptedError()
+            parsed = self._run_json(
+                work_id, ctx, "storyboard",
+                prompts.page_rewrite_prompt(
+                    ctx["storyboard"], page_key, clean,
+                    creative_intent=ctx["creative_intent"],
+                    craft_rules=sb_rules,
+                ),
+                prompts.PAGE_REWRITE_SCHEMA, tid, on_event=on_progress,
+            )
+            if entry["cancelled"]:
+                raise InterruptedError()
+            new_page = {**parsed["page"], "page_key": page_key}
+            norm = validate_storyboard({**ctx["storyboard"], "pages": [new_page if i == idx else p for i, p in enumerate(pages)]})
+            on_progress({"type": "progress", "phase": "saving", "message": f"正在保存页面 {page_key} 的新版分镜…"})
+            if entry["cancelled"]:
+                raise InterruptedError()
+            view = self.save_storyboard(work_id, norm)
+            return {**view, "summary": parsed["summary"]}
+        except InterruptedError:
+            stopped = True
+            return {"stopped": True, "kind": "rewrite", "page_key": page_key}
+        finally:
+            self._end_op(work_id, "rewrite", entry, stopped=stopped)
 
     def publication_content_digest(self, work_id: str) -> str:
         work = self._require_work(work_id)
@@ -1247,62 +1445,74 @@ class ChatService:
             _bad("参数 record_in_chat 必须是布尔值。")
         clean_inst = instruction.strip()
         focus_opt = _normalize_pub_context(focus_option)
-        ctx = self._load_context(work_id)
-        if ctx["storyboard"] is None:
-            _bad("请先生成或保存分镜，再生成发布文案。")
-        cur_pub = _parse_pub(self.db.query_one("SELECT * FROM publications WHERE work_id = ?", (work_id,)))
-        req_text = cur_pub["requirements"] if req_opt is None else req_opt
-        counts = (ctx["project_settings"] or DEFAULT_PROJECT_SETTINGS)["publication_counts"]
         tid = task_id or new_id()
-        on_progress = self._progress_emitter(work_id, tid, "publication")
-        prompt = prompts.publication_prompt(
-            ctx["storyboard"], requirements=req_text, counts=counts,
-            materials=ctx["work"]["materials"], history=ctx["messages"],
-            project_description=ctx.get("project_description", ""), existing_publication=cur_pub,
-            instruction=clean_inst, focus_option=focus_opt,
-            creative_intent=ctx["creative_intent"],
-        )
-        parsed = self._run_json(work_id, ctx, "publication", prompt, prompts.PUBLICATION_SCHEMA, tid, on_event=on_progress)
-        on_progress({"type": "progress", "phase": "saving", "message": "正在保存发布文案候选…"})
-        ts = now_iso()
-        assistant_msg: dict[str, Any] | None = None
-        with self.db.transaction():
-            pub = _parse_pub(self.db.query_one("SELECT * FROM publications WHERE work_id = ?", (work_id,)))
-            digest = self.publication_content_digest(work_id)
-            pub["requirements"], pub["content_sha256"] = req_text, digest
-            pub["titles"].extend({"id": new_id(), "angle": str(i.get("angle") or "").strip(), "text": i["text"].strip(), "content_sha256": digest, "created_at": ts} for i in parsed["titles"])
-            pub["bodies"].extend({"id": new_id(), "angle": str(i.get("angle") or "").strip(), "text": i["text"].strip(), "content_sha256": digest, "created_at": ts} for i in parsed["bodies"])
-            pub["hashtags"].extend({"id": new_id(), "text": i["text"].strip(), "content_sha256": digest, "created_at": ts} for i in parsed["hashtags"])
-            self._upsert_pub(work_id, pub, ts)
-            if record_in_chat:
-                user_text = clean_inst or (
-                    "请围绕这条参考候选，帮我打磨并整理新的发布文案候选。"
-                    if (focus_opt and focus_opt.get("text"))
-                    else "请结合讨论记录与分镜，整理发布文案候选。"
-                )
-                user_meta = {"publication_request": True, **({"publication_focus": focus_opt} if focus_opt else {})}
-                self.db.execute(
-                    "INSERT INTO messages(work_id, role, content, created_at, meta_json) VALUES(?, 'user', ?, ?, ?)",
-                    (work_id, user_text, ts, json.dumps(user_meta, ensure_ascii=False)),
-                )
-                assistant_meta = {
-                    "publication_result": {
-                        "titles": len(parsed["titles"]),
-                        "bodies": len(parsed["bodies"]),
-                        "hashtags": len(parsed["hashtags"]),
+        entry = self._begin_op(work_id, "publication", tid, message="正在整合分镜与讨论脉络…")
+        stopped = False
+        try:
+            ctx = self._load_context(work_id)
+            if ctx["storyboard"] is None:
+                _bad("请先生成或保存分镜，再生成发布文案。")
+            cur_pub = _parse_pub(self.db.query_one("SELECT * FROM publications WHERE work_id = ?", (work_id,)))
+            req_text = cur_pub["requirements"] if req_opt is None else req_opt
+            counts = (ctx["project_settings"] or DEFAULT_PROJECT_SETTINGS)["publication_counts"]
+            on_progress = self._progress_emitter(work_id, tid, "publication")
+            prompt = prompts.publication_prompt(
+                ctx["storyboard"], requirements=req_text, counts=counts,
+                materials=ctx["work"]["materials"], history=ctx["messages"],
+                project_description=ctx.get("project_description", ""), existing_publication=cur_pub,
+                instruction=clean_inst, focus_option=focus_opt,
+                creative_intent=ctx["creative_intent"],
+            )
+            if entry["cancelled"]:
+                raise InterruptedError()
+            parsed = self._run_json(work_id, ctx, "publication", prompt, prompts.PUBLICATION_SCHEMA, tid, on_event=on_progress)
+            if entry["cancelled"]:
+                raise InterruptedError()
+            on_progress({"type": "progress", "phase": "saving", "message": "正在保存发布文案候选…"})
+            ts = now_iso()
+            assistant_msg: dict[str, Any] | None = None
+            with self.db.transaction():
+                pub = _parse_pub(self.db.query_one("SELECT * FROM publications WHERE work_id = ?", (work_id,)))
+                digest = self.publication_content_digest(work_id)
+                pub["requirements"], pub["content_sha256"] = req_text, digest
+                pub["titles"].extend({"id": new_id(), "angle": str(i.get("angle") or "").strip(), "text": i["text"].strip(), "content_sha256": digest, "created_at": ts} for i in parsed["titles"])
+                pub["bodies"].extend({"id": new_id(), "angle": str(i.get("angle") or "").strip(), "text": i["text"].strip(), "content_sha256": digest, "created_at": ts} for i in parsed["bodies"])
+                pub["hashtags"].extend({"id": new_id(), "text": i["text"].strip(), "content_sha256": digest, "created_at": ts} for i in parsed["hashtags"])
+                self._upsert_pub(work_id, pub, ts)
+                if record_in_chat:
+                    user_text = clean_inst or (
+                        "请围绕这条参考候选，帮我打磨并整理新的发布文案候选。"
+                        if (focus_opt and focus_opt.get("text"))
+                        else "请结合讨论记录与分镜，整理发布文案候选。"
+                    )
+                    user_meta = {"publication_request": True, **({"publication_focus": focus_opt} if focus_opt else {})}
+                    self.db.execute(
+                        "INSERT INTO messages(work_id, role, content, created_at, meta_json) VALUES(?, 'user', ?, ?, ?)",
+                        (work_id, user_text, ts, json.dumps(user_meta, ensure_ascii=False)),
+                    )
+                    assistant_meta = {
+                        "publication_result": {
+                            "titles": len(parsed["titles"]),
+                            "bodies": len(parsed["bodies"]),
+                            "hashtags": len(parsed["hashtags"]),
+                        }
                     }
-                }
-                cur = self.db.execute(
-                    "INSERT INTO messages(work_id, role, content, created_at, meta_json) VALUES(?, 'assistant', ?, ?, ?)",
-                    (work_id, _format_publication_chat_summary(parsed), ts, json.dumps(assistant_meta, ensure_ascii=False)),
-                )
-                assistant_row = self.db.query_one("SELECT * FROM messages WHERE id = ?", (cur.lastrowid,))
-                assert assistant_row is not None
-                assistant_msg = _msg_view(assistant_row)
-        self._emit("publication.updated", {"work_id": work_id})
-        if record_in_chat and assistant_msg is not None:
-            self._emit("chat.done", {"work_id": work_id, "task_id": tid, "message": assistant_msg, "title": ctx["work"]["title"]})
-        return self.get_publication(work_id)
+                    cur = self.db.execute(
+                        "INSERT INTO messages(work_id, role, content, created_at, meta_json) VALUES(?, 'assistant', ?, ?, ?)",
+                        (work_id, _format_publication_chat_summary(parsed), ts, json.dumps(assistant_meta, ensure_ascii=False)),
+                    )
+                    assistant_row = self.db.query_one("SELECT * FROM messages WHERE id = ?", (cur.lastrowid,))
+                    assert assistant_row is not None
+                    assistant_msg = _msg_view(assistant_row)
+            self._emit("publication.updated", {"work_id": work_id})
+            if record_in_chat and assistant_msg is not None:
+                self._emit("chat.done", {"work_id": work_id, "task_id": tid, "message": assistant_msg, "title": ctx["work"]["title"]})
+            return self.get_publication(work_id)
+        except InterruptedError:
+            stopped = True
+            return {"stopped": True, "kind": "publication"}
+        finally:
+            self._end_op(work_id, "publication", entry, stopped=stopped)
 
     def add_publication_option(
         self, work_id: str, part: str, text: str, angle: str = "", requirements: str | None = None,
@@ -1351,18 +1561,6 @@ class ChatService:
             self._upsert_pub(work_id, pub, ts)
         self._emit("publication.updated", {"work_id": work_id})
         return self.get_publication(work_id)
-
-    def _acquire_review_slot(self, work_id: str, kind: str) -> None:
-        key = (work_id, kind)
-        with self._review_lock:
-            if key in self._review_inflight:
-                label = "整篇叙事审查" if kind == "narrative" else "整篇成稿复核"
-                raise ConflictError(f"当前作品正在执行{label}，请等待完成后再试。")
-            self._review_inflight.add(key)
-
-    def _release_review_slot(self, work_id: str, kind: str) -> None:
-        with self._review_lock:
-            self._review_inflight.discard((work_id, kind))
 
     def _review_state_snapshot(self, work_id: str) -> dict[str, Any]:
         work = self._require_work(work_id)
@@ -1512,7 +1710,9 @@ class ChatService:
     ) -> dict[str, Any]:
         if not isinstance(force, bool):
             _bad("参数 force 必须是布尔值。")
-        self._acquire_review_slot(work_id, "narrative")
+        tid = task_id or new_id()
+        entry = self._begin_op(work_id, "narrative_review", f"{tid}-blind", message="第 1/2 步：陌生读者盲读…")
+        stopped = False
         try:
             snap = self._review_state_snapshot(work_id)
             if snap["spec"] is None:
@@ -1527,13 +1727,14 @@ class ChatService:
                 return self._review_view(existing, snap, reused=True)
 
             settings = self.db.get_settings()
-            tid = task_id or new_id()
             on_progress = self._progress_emitter(work_id, tid, "narrative_review")
             work_dir = self._work_tmp_dir(work_id)
 
             on_progress({"type": "progress", "phase": "blind_read", "message": "第一步：正在以陌生读者视角盲读整篇分镜…"})
+            blind_tid = f"{tid}-blind"
+            self._attach_op_task(entry, blind_tid)
             blind_req = ExecutionRequest(
-                task_id=f"{tid}-blind",
+                task_id=blind_tid,
                 operation="review",
                 prompt=prompts.blind_reader_prompt(snap["spec"]),
                 instructions=prompts.BLIND_READER_INSTRUCTIONS,
@@ -1548,10 +1749,14 @@ class ChatService:
                 self.backend.start(blind_req, on_progress).text,
                 prompts.BLIND_READER_SCHEMA,
             )
+            if entry["cancelled"]:
+                raise InterruptedError()
 
             on_progress({"type": "progress", "phase": "editorial", "message": "第二步：正在对照创作意图与盲读反馈做编辑审查…"})
+            editorial_tid = f"{tid}-editorial"
+            self._attach_op_task(entry, editorial_tid)
             editorial_req = ExecutionRequest(
-                task_id=f"{tid}-editorial",
+                task_id=editorial_tid,
                 operation="review",
                 prompt=prompts.narrative_editorial_prompt(
                     snap["spec"], blind_read, creative_intent=snap["creative_intent"],
@@ -1570,6 +1775,8 @@ class ChatService:
                 self.backend.start(editorial_req, on_progress).text,
                 prompts.NARRATIVE_EDITORIAL_SCHEMA,
             )
+            if entry["cancelled"]:
+                raise InterruptedError()
             valid_keys = {p["page_key"] for p in snap["spec"]["pages"]}
             editorial = _sanitize_editorial(
                 raw_editorial, valid_keys, has_intent=snap["creative_intent"] is not None,
@@ -1596,8 +1803,11 @@ class ChatService:
             view = self._review_view(row, cur_snap, reused=False)
             self._emit("review.updated", {"work_id": work_id, "kind": "narrative"})
             return view
+        except InterruptedError:
+            stopped = True
+            return {"stopped": True, "kind": "narrative_review"}
         finally:
-            self._release_review_slot(work_id, "narrative")
+            self._end_op(work_id, "narrative_review", entry, stopped=stopped)
 
     def get_work_review(self, work_id: str) -> dict[str, Any] | None:
         snap = self._review_state_snapshot(work_id)
@@ -1610,7 +1820,9 @@ class ChatService:
     ) -> dict[str, Any]:
         if not isinstance(force, bool):
             _bad("参数 force 必须是布尔值。")
-        self._acquire_review_slot(work_id, "finished")
+        tid = task_id or new_id()
+        entry = self._begin_op(work_id, "work_review", tid, message="正在准备整篇成稿复核…")
+        stopped = False
         try:
             snap = self._review_state_snapshot(work_id)
             if snap["spec"] is None:
@@ -1638,13 +1850,14 @@ class ChatService:
                 return self._review_view(existing, snap, reused=True)
 
             settings = self.db.get_settings()
-            tid = task_id or new_id()
+            rev_rules = resolve_craft_rules(settings.get("craft_rules"), snap["project_settings"], stage="review")
             on_progress = self._progress_emitter(work_id, tid, "work_review")
             on_progress({
                 "type": "progress",
                 "phase": "reviewing",
                 "message": f"正在审阅 {len(image_paths)} 张已采用成稿并核对整篇一致性…",
             })
+            self._attach_op_task(entry, tid)
             req = ExecutionRequest(
                 task_id=tid,
                 operation="review",
@@ -1654,6 +1867,7 @@ class ChatService:
                     snap["missing_pages"],
                     snap["stale_pages"],
                     creative_intent=snap["creative_intent"],
+                    craft_rules=rev_rules,
                 ),
                 instructions=prompts.compose_instructions(
                     settings["system_prompt"], settings["personal_prompt"], snap["project_settings"],
@@ -1670,6 +1884,8 @@ class ChatService:
                 self.backend.start(req, on_progress).text,
                 prompts.WORK_FINISHED_REVIEW_SCHEMA,
             )
+            if entry["cancelled"]:
+                raise InterruptedError()
             valid_keys = {p["page_key"] for p in snap["spec"]["pages"]}
             editorial = _sanitize_editorial(
                 raw_editorial, valid_keys, has_intent=snap["creative_intent"] is not None,
@@ -1703,5 +1919,8 @@ class ChatService:
             view = self._review_view(row, cur_snap, reused=False)
             self._emit("review.updated", {"work_id": work_id, "kind": "finished"})
             return view
+        except InterruptedError:
+            stopped = True
+            return {"stopped": True, "kind": "work_review"}
         finally:
-            self._release_review_slot(work_id, "finished")
+            self._end_op(work_id, "work_review", entry, stopped=stopped)

@@ -43,13 +43,7 @@ def _jload(raw: str | None) -> Any:
 
 
 def _parse_ps(raw_json: str | None) -> dict[str, Any]:
-    base = {**models.DEFAULT_PROJECT_SETTINGS, "publication_counts": dict(models.DEFAULT_PROJECT_SETTINGS["publication_counts"])}
-    if not isinstance(parsed := _jload(raw_json), dict):
-        return base
-    out = {**base, **{k: v for k, v in parsed.items() if k in base and k != "publication_counts"}}
-    if isinstance(c := parsed.get("publication_counts"), dict):
-        out["publication_counts"] = {k: c[k] if type(c.get(k)) is int and 1 <= c[k] <= 6 else base["publication_counts"][k] for k in ("titles", "bodies", "hashtags")}
-    return out
+    return models.normalize_project_settings(raw_json)
 
 
 def _cand(row: dict[str, Any]) -> dict[str, Any]:
@@ -204,6 +198,8 @@ class ProductionPipeline:
         return {
             "storyboard_rev": sb_rev, "storyboard_sha256": sb_sha, "spec": spec, "project_settings": ps, "references": frozen_refs,
             "settings": {k: app_s[k] for k in ("model", "reasoning_effort", "system_prompt", "personal_prompt")} | {"enable_visual_review": bool(app_s["enable_visual_review"]), "enable_auto_repair": bool(app_s["enable_auto_repair"]), "draw_concurrency": self._current_concurrency(app_s)},
+            "craft_rules_draw": models.resolve_craft_rules(app_s.get("craft_rules"), ps, stage="image"),
+            "craft_rules_review": models.resolve_craft_rules(app_s.get("craft_rules"), ps, stage="review"),
             **merged_extra,
         }
 
@@ -424,9 +420,10 @@ class ProductionPipeline:
         return result
 
     def _run_visual_review(self, job_id: str, work_id: str, cand: dict[str, Any], spec: dict[str, Any], settings: dict[str, Any],
-                           ps: dict[str, Any] | None, ref_paths: tuple[Path, ...], job_dir: Path, rev_ctx: dict[str, Any] | None = None) -> dict[str, Any]:
+                           ps: dict[str, Any] | None, ref_paths: tuple[Path, ...], job_dir: Path, rev_ctx: dict[str, Any] | None = None,
+                           craft_rules: list[dict[str, Any]] | None = None) -> dict[str, Any]:
         pk, binding = cand["page_key"], text_check.text_check_binding(cand["page_key"], cand["image_sha256"], models.page_manuscript_sha256(spec, cand["page_key"]), settings["model"])
-        res = self._run_call(job_id, work_id, pk, "review", prompts.visual_review_prompt(spec, pk, revision_context=rev_ctx, project_settings=ps, has_references=bool(ref_paths)),
+        res = self._run_call(job_id, work_id, pk, "review", prompts.visual_review_prompt(spec, pk, revision_context=rev_ctx, project_settings=ps, has_references=bool(ref_paths), craft_rules=craft_rules),
                              prompts.compose_instructions(settings["system_prompt"], settings["personal_prompt"], ps), work_dir=job_dir,
                              images=(self.db.safe_path(cand["image_path"]), *ref_paths), output_schema=text_check.REVIEW_SCHEMA, model=settings["model"], reasoning_effort=settings.get("reasoning_effort"), fingerprint=cand["image_sha256"])
         raw = _jload(res.text) or {}
@@ -443,7 +440,7 @@ class ProductionPipeline:
         spec, settings, ps = snap["spec"], snap["settings"], snap["project_settings"]
         (page_dir := self.db.safe_path(f"works/{work_id}/jobs/{job_id}/pages/{page_key}")).mkdir(parents=True, exist_ok=True)
         self._set_page_progress(job_id, work_id, page_key, "review", "refining", "正在结合当前画稿润色正向定位指令…")
-        p = prompts.revision_refine_prompt(spec, page_key, selected_issues, user_note=user_note, target_mode=target_mode)
+        p = prompts.revision_refine_prompt(spec, page_key, selected_issues, user_note=user_note, target_mode=target_mode, craft_rules=snap.get("craft_rules_draw"))
         instr = prompts.compose_instructions(settings["system_prompt"], settings["personal_prompt"], ps)
         try:
             res = self._run_call(job_id, work_id, page_key, "review", p, instr, work_dir=page_dir, images=(source_path,), output_schema=prompts.REVISION_REFINE_SCHEMA, model=settings["model"], reasoning_effort=settings.get("reasoning_effort"))
@@ -481,7 +478,7 @@ class ProductionPipeline:
             if not settings["enable_visual_review"]:
                 return None
             self._set_page_progress(job_id, work_id, page_key, "review", "reviewing", msg)
-            return self._run_visual_review(job_id, work_id, cand, spec, settings, ps, refs, page_dir, ctx)
+            return self._run_visual_review(job_id, work_id, cand, spec, settings, ps, refs, page_dir, ctx, craft_rules=snap.get("craft_rules_review"))
         self._set_page_progress(job_id, work_id, page_key, "image", "drawing", "正在按修订要求重绘页面…" if rev_ctx else "正在绘制整页画稿…")
         cand = draw_step(prompt, images)
         self._set_page_progress(job_id, work_id, page_key, "text_read", "checking", "画稿已出，正在独立盲读核对文字…")
@@ -491,7 +488,7 @@ class ProductionPipeline:
         if auto_repair and settings["enable_auto_repair"] and int(att_row["n"] if att_row else 0) < AUTO_REPAIR_BUDGET and (issues := text_check.auto_repair_issues(tc)):
             prior_id = cand["id"]
             self._set_page_progress(job_id, work_id, page_key, "repair", "repairing", "发现明确文字差异，正在自动定向修复…")
-            cand = draw_step(prompts.targeted_revision_prompt(spec, page_key, issues, project_settings=ps, references_meta=tuple(snap["references"])), (self.db.safe_path(cand["image_path"]), *refs))
+            cand = draw_step(prompts.targeted_revision_prompt(spec, page_key, issues, project_settings=ps, references_meta=tuple(snap["references"]), craft_rules=snap.get("craft_rules_draw")), (self.db.safe_path(cand["image_path"]), *refs))
             self._set_page_progress(job_id, work_id, page_key, "text_read", "checking", "自动修复画稿已出，正在重新核对文字…")
             tc = self._run_text_check(job_id, work_id, cand, spec, settings["model"], page_dir)
             review = review_step("正在复核自动修复后的画面…", {"prior_candidate_id": prior_id, "issues": issues})
@@ -534,7 +531,7 @@ class ProductionPipeline:
             def draw_one(pk: str) -> None:
                 try:
                     with self._page_slot(jid, work_id, pk):
-                        self._draw_and_check_one(jid, work_id, pk, s, prompts.full_page_draw_prompt(s["spec"], pk, s["project_settings"], tuple(s["references"])), refs, auto_repair=True, auto_adopt=True)
+                        self._draw_and_check_one(jid, work_id, pk, s, prompts.full_page_draw_prompt(s["spec"], pk, s["project_settings"], tuple(s["references"]), craft_rules=s.get("craft_rules_draw")), refs, auto_repair=True, auto_adopt=True)
                 finally:
                     self._release_page(jid, work_id, pk)
 
@@ -591,7 +588,7 @@ class ProductionPipeline:
             with self._page_slot(jid, work_id, page_key):
                 refs, src_path = tuple(self.db.safe_path(r["frozen_rel_path"]) for r in s["references"]), self.db.safe_path(s["source_rel_path"])
                 eff_note = self._refine_revision_note(jid, work_id, page_key, s, src_path, s["selected_issues"], s["note"], "revise") if s.get("refine_prompt") else s["note"]
-                p = prompts.targeted_revision_prompt(s["spec"], page_key, s["selected_issues"], user_note=eff_note, project_settings=s["project_settings"], references_meta=tuple(s["references"]))
+                p = prompts.targeted_revision_prompt(s["spec"], page_key, s["selected_issues"], user_note=eff_note, project_settings=s["project_settings"], references_meta=tuple(s["references"]), craft_rules=s.get("craft_rules_draw"))
                 self._draw_and_check_one(jid, work_id, page_key, s, p, (src_path, *refs), rev_ctx={"prior_candidate_id": candidate_id, "issues": s["selected_issues"], "user_note": eff_note})
             return ""
 
@@ -616,7 +613,7 @@ class ProductionPipeline:
                 refs, eff_note = tuple(self.db.safe_path(r["frozen_rel_path"]) for r in s["references"]), s.get("note", "")
                 if s.get("refine_prompt") and s.get("source_rel_path"):
                     eff_note = self._refine_revision_note(jid, work_id, page_key, s, self.db.safe_path(s["source_rel_path"]), [], eff_note, "clean_redraw")
-                p = prompts.full_page_draw_prompt(s["spec"], page_key, s["project_settings"], tuple(s["references"]), user_note=eff_note)
+                p = prompts.full_page_draw_prompt(s["spec"], page_key, s["project_settings"], tuple(s["references"]), user_note=eff_note, craft_rules=s.get("craft_rules_draw"))
                 self._draw_and_check_one(jid, work_id, page_key, s, p, refs)
             return ""
 
@@ -638,7 +635,7 @@ class ProductionPipeline:
                 self._run_text_check(jid, work_id, cand, s["spec"], s["settings"]["model"], jdir, reuse=True)
                 if s["deep_review"]:
                     self._set_page_progress(jid, work_id, cand["page_key"], "review", "reviewing", "正在进行 5 维视觉复核…")
-                    self._run_visual_review(jid, work_id, cand, s["spec"], s["settings"], s["project_settings"], tuple(self.db.safe_path(r["frozen_rel_path"]) for r in s["references"]), jdir)
+                    self._run_visual_review(jid, work_id, cand, s["spec"], s["settings"], s["project_settings"], tuple(self.db.safe_path(r["frozen_rel_path"]) for r in s["references"]), jdir, craft_rules=s.get("craft_rules_review"))
             return ""
 
         return self._submit_job(work, sb_rev, spec, sb_sha, "check", req_id, worker, sync=sync, copy_refs=bool(deep_review),

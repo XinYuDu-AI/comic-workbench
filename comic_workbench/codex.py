@@ -363,14 +363,25 @@ class RpcClient:
             raise bk.ExecutionError('Codex 进程已退出；已保存的内容保留。', 'runtime')
         return msg
 
-    def call(self, method: str, params: dict, timeout: float = 30.0) -> dict:
+    def call(
+        self,
+        method: str,
+        params: dict,
+        timeout: float = 30.0,
+        *,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> dict:
+        if cancel_check and cancel_check():
+            raise InterruptedError()
         self.counter += 1
         ident, deferred, deadline = self.counter, [], time.monotonic() + timeout
         self.send({'id': ident, 'method': method, 'params': params})
         try:
             while time.monotonic() < deadline:
+                if cancel_check and cancel_check():
+                    raise InterruptedError()
                 try:
-                    msg = self.next(timeout=min(0.5, max(0.01, deadline - time.monotonic())))
+                    msg = self.next(timeout=min(0.15, max(0.01, deadline - time.monotonic())))
                 except queue.Empty:
                     continue
                 if msg.get('id') == ident and 'method' not in msg:
@@ -402,6 +413,7 @@ class CodexBackend:
     def __init__(self, executable: str = '', timeout: int = 1800):
         self.executable, self.timeout = find_codex(executable), timeout
         self.active: dict[str, dict] = {}
+        self._early_cancelled: set[str] = set()
         self.lock = threading.RLock()
         self.handshake_retry_delays: tuple[float, ...] = (1.5, 3.0)
 
@@ -417,11 +429,12 @@ class CodexBackend:
         max_retries: int | None = None,
     ) -> dict:
         delays = self.handshake_retry_delays if max_retries is None else self.handshake_retry_delays[:max_retries]
+        cancel_fn = (lambda: bool(state['cancelled'])) if state else None
         for attempt in range(len(delays) + 1):
             if state and state['cancelled']:
                 raise InterruptedError()
             try:
-                return rpc.call(method, params, timeout=timeout)
+                return rpc.call(method, params, timeout=timeout, cancel_check=cancel_fn)
             except bk.ExecutionError as exc:
                 if not _is_routing_discovery_error(exc):
                     raise
@@ -439,11 +452,18 @@ class CodexBackend:
         raise bk.ExecutionError(_ROUTING_TIMEOUT_MSG, 'timeout')
 
     @staticmethod
-    def thread_config(rpc: RpcClient, cwd: Path, reasoning_effort: str = 'high') -> dict:
+    def thread_config(
+        rpc: RpcClient,
+        cwd: Path,
+        reasoning_effort: str = 'high',
+        *,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> dict:
         effort = reasoning_effort if isinstance(reasoning_effort, str) and reasoning_effort in bk.REASONING_EFFORTS else 'high'
         config: dict = {'project_doc_max_bytes': 0, 'web_search': 'live', 'model_reasoning_effort': effort, 'features.multi_agent': False}
         disabled = []
-        for group in rpc.call('skills/list', {'cwds': [str(cwd)], 'forceReload': True}).get('data', []):
+        rpc_kwargs = {'cancel_check': cancel_check} if cancel_check is not None else {}
+        for group in rpc.call('skills/list', {'cwds': [str(cwd)], 'forceReload': True}, **rpc_kwargs).get('data', []):
             for skill in group.get('skills', []):
                 path, name = skill.get('path'), skill.get('name')
                 if path and (name == 'it-comic-production' or skill.get('enabled') is False):
@@ -494,8 +514,18 @@ class CodexBackend:
     def start(self, request: bk.ExecutionRequest, on_event: Callable[[dict], None]) -> bk.ExecutionResult:
         if not self.executable or not Path(self.executable).is_file():
             raise bk.ExecutionError('找不到本机 Codex。', 'missing')
+        with self.lock:
+            if request.task_id in self._early_cancelled:
+                self._early_cancelled.discard(request.task_id)
+                raise InterruptedError()
         on_event({'type': 'progress', 'phase': 'connecting', 'message': '正在连接本机创作助手…'})
-        rpc, limits, result = RpcClient(self.executable), request.limits or bk.limits_for(request.operation), bk.ExecutionResult()
+        try:
+            rpc = RpcClient(self.executable)
+        except BaseException:
+            with self.lock:
+                self._early_cancelled.discard(request.task_id)
+            raise
+        limits, result = request.limits or bk.limits_for(request.operation), bk.ExecutionResult()
         policy = request.stage_policy
         if policy is None:
             with suppress(ValueError):
@@ -506,7 +536,12 @@ class CodexBackend:
             'pending': {}, 'image_ids': set(), 'image_pending': set(), 'image_returned': set(), 'image_limit': False,
         }
         with self.lock:
+            if request.task_id in self._early_cancelled:
+                self._early_cancelled.discard(request.task_id)
+                rpc.close()
+                raise InterruptedError()
             self.active[request.task_id] = state
+        cancel_fn = lambda: bool(state['cancelled'])
         try:
             account = self._call_handshake(rpc, 'account/read', {'refreshToken': False}, state=state, on_event=on_event).get('account')
             if not account:
@@ -524,7 +559,7 @@ class CodexBackend:
                 {
                     'cwd': str(cwd), 'ephemeral': True, 'sandbox': sandbox, 'approvalPolicy': 'on-request',
                     'developerInstructions': request.instructions, 'model': request.model,
-                    'config': self.thread_config(rpc, cwd, effective_effort),
+                    'config': self.thread_config(rpc, cwd, effective_effort, cancel_check=cancel_fn),
                 },
                 state=state,
                 on_event=on_event,
@@ -534,7 +569,7 @@ class CodexBackend:
                 raise InterruptedError()
             inputs = [{'type': 'text', 'text': request.prompt}, *({'type': 'localImage', 'path': str(p.resolve())} for p in request.images)]
             turn_params = {'threadId': state['thread'], 'input': inputs, **({'outputSchema': request.output_schema} if request.output_schema else {})}
-            state['turn'] = rpc.call('turn/start', turn_params, timeout=60)['turn']['id']
+            state['turn'] = rpc.call('turn/start', turn_params, timeout=60, cancel_check=cancel_fn)['turn']['id']
             result.turn_id = state['turn'] or ''
             on_event({'type': 'progress', 'phase': 'thinking', 'message': '正在分析要求并规划步骤…', 'enforcement': enforcement})
             return self._event_loop(state, time.monotonic() + min(self.timeout, limits.timeout_seconds))
@@ -554,6 +589,7 @@ class CodexBackend:
         finally:
             with self.lock:
                 self.active.pop(request.task_id, None)
+                self._early_cancelled.discard(request.task_id)
             rpc.close()
 
     def _event_loop(self, state: dict, deadline: float) -> bk.ExecutionResult:
@@ -792,6 +828,10 @@ class CodexBackend:
                 state['cancelled'] = True
                 state['pending'].clear()
                 self._interrupt(state)
+            elif task_id:
+                if len(self._early_cancelled) >= 256:
+                    self._early_cancelled.clear()
+                self._early_cancelled.add(task_id)
 
 
 def default_registry() -> bk.BackendRegistry:

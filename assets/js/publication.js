@@ -33,11 +33,30 @@ export function createPublication(cb) {
     genState = null;
   }
 
-  function startGen(targetWorkId) {
+  function startGen(targetWorkId, opts = {}) {
     stopGen();
-    genState = { workId: targetWorkId, message: '正在整合分镜与讨论脉络…', startedAt: Date.now(), cfg: currentCfgLabel() };
+    genState = {
+      workId: targetWorkId,
+      message: opts.message || '正在整合分镜与讨论脉络…',
+      startedAt: opts.startedAt || Date.now(),
+      cfg: currentCfgLabel(),
+      stopping: Boolean(opts.stopping),
+      restored: Boolean(opts.restored),
+    };
     genTimer = setInterval(syncLiveBar, 1000);
     genTimer?.unref?.();
+  }
+
+  async function handleStopGen() {
+    if (!workId || !genState || genState.stopping) return;
+    const boundWorkId = workId;
+    genState.stopping = true; syncLiveBar();
+    try {
+      await api('POST', `/api/works/${encodeURIComponent(boundWorkId)}/chat-ops/cancel`, { kind: 'publication' });
+    } catch (err) {
+      if (genState?.workId === boundWorkId) { genState.stopping = false; syncLiveBar(); }
+      cb.onNotify(err.message, 'error');
+    }
   }
 
   function beginExternalGenerate(targetWorkId) {
@@ -59,8 +78,13 @@ export function createPublication(cb) {
     if (!bar) return;
     const msgEl = findDesc(bar, (n) => hasCls(n, 'page-live-msg'));
     const secEl = findDesc(bar, (n) => hasCls(n, 'chat-activity-elapsed'));
+    const stopBtn = findDesc(bar, (n) => n.dataset?.stopPubGen === '1');
     if (msgEl) msgEl.textContent = `正在生成发布文案：${genState.message}`;
     if (secEl) secEl.textContent = `已用 ${Math.max(0, Math.floor((Date.now() - genState.startedAt) / 1000))}s`;
+    if (stopBtn) {
+      stopBtn.disabled = Boolean(genState.stopping);
+      stopBtn.textContent = genState.stopping ? '停止中…' : '停止';
+    }
   }
 
   function renderGenLiveBar() {
@@ -74,6 +98,10 @@ export function createPublication(cb) {
       el('div', { className: 'page-live-actions' },
         genState.cfg ? el('span', { className: 'pill job-config-pill', text: genState.cfg }) : null,
         el('span', { className: 'chat-activity-elapsed', text: `已用 ${sec}s` }),
+        el('button', {
+          type: 'button', className: 'sm danger', text: genState.stopping ? '停止中…' : '停止',
+          disabled: Boolean(genState.stopping), dataset: { stopPubGen: '1' }, onClick: handleStopGen,
+        }),
       ),
     );
   }
@@ -116,11 +144,12 @@ export function createPublication(cb) {
     try {
       const res = await api('POST', `/api/works/${encodeURIComponent(boundWorkId)}/publication/generate`, { requirements: reqDraft });
       if (workId !== boundWorkId) return;
+      stopGen();
+      if (res?.stopped) { cb.onNotify('已停止生成发布文案。', 'info'); return; }
       pub = res;
       const nextReq = pub?.requirements || '';
       if (reqDraft === serverReq) reqDraft = nextReq;
       serverReq = nextReq;
-      stopGen();
       cb.onNotify('发布文案候选已生成，请自由混搭选用。', 'good');
       await cb.onRefreshWork();
     } catch (err) {
@@ -331,6 +360,19 @@ export function createPublication(cb) {
       reqDraft = nextServerReq;
     }
     serverReq = nextServerReq;
+    const ops = Array.isArray(detail?.active_chat_ops) ? detail.active_chat_ops : [];
+    const pubOp = ops.find((o) => o?.kind === 'publication');
+    if (pubOp && !busyWorks.has(workId) && !extGenWorks.has(workId)) {
+      const startedMs = Date.parse(pubOp.started_at || '') || Date.now();
+      if (!genState || genState.workId !== workId || !genState.restored) {
+        startGen(workId, { message: pubOp.message || '正在整合分镜与讨论脉络…', startedAt: startedMs, stopping: Boolean(pubOp.stopping), restored: true });
+      } else {
+        genState.stopping = Boolean(pubOp.stopping);
+        if (pubOp.message) genState.message = pubOp.message;
+      }
+    } else if (!pubOp && genState?.restored) {
+      stopGen();
+    }
     drawUI();
   }
 

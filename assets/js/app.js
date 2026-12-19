@@ -131,6 +131,7 @@ const sidebar = createSidebar({
   onRefreshWork: () => refreshWork(),
   onConfirm: confirmModal,
   onOpenLightbox: openLightbox,
+  getGlobalSettings: () => appSettings,
 });
 
 const chat = createChat({
@@ -151,6 +152,7 @@ const chat = createChat({
 
 const storyboard = createStoryboard({
   onNotify: notify,
+  onConfirm: confirmModal,
   onRefreshWork: () => refreshWork(),
   onSwitchTab: (tab) => switchTab(tab, true),
   onDiscussSuggestion: (text) => { if (narrowMq.matches) setPane('chat'); chat.prefillSuggestion(text); },
@@ -323,6 +325,10 @@ function handleSseEvent({ event, data }) {
     storyboard.updateChatProgress(p);
     gallery.updateChatProgress(p);
     publication.updateChatProgress(p);
+    return;
+  }
+  if (event === 'chat.op.started' || event === 'chat.op.finished') {
+    if (!data?.work_id || data.work_id === activeWorkId) scheduleWorkRefresh();
     return;
   }
   if (event === 'chat.done') { chat.clearStream(); scheduleLibRefresh(); if (data?.work_id === activeWorkId) scheduleWorkRefresh(); return; }

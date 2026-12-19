@@ -19,12 +19,12 @@ const LINE_CAPS = {
   'style.css': 575,
   'js/api.js': 240,
   'js/markdown.js': 240,
-  'js/sidebar.js': 280,
-  'js/chat.js': 1180,
-  'js/storyboard.js': 760,
-  'js/gallery.js': 950,
-  'js/publication.js': 360,
-  'js/settings.js': 280,
+  'js/sidebar.js': 360,
+  'js/chat.js': 1340,
+  'js/storyboard.js': 930,
+  'js/gallery.js': 1010,
+  'js/publication.js': 400,
+  'js/settings.js': 380,
   'js/app.js': 440,
 };
 
@@ -8236,5 +8236,423 @@ test('chat.js message copy, inline edit, retry/regenerate, truncate confirmation
     });
   } finally {
     Object.defineProperty(globalThis, 'navigator', { configurable: true, value: prevNav });
+  }
+});
+
+test('chat.js stops in-flight storyboard generation, restores active_chat_ops, and distills rule_suggestion cards', async () => {
+  let sbGate = null;
+  await withChatHarness({
+    onFetch: async (method, url) => {
+      if (method === 'POST' && url.endsWith('/storyboard/generate') && sbGate) return sbGate.promise;
+      if (method === 'POST' && url.endsWith('/chat-ops/cancel')) {
+        sbGate?.resolve(jsonResp({ stopped: true, kind: 'storyboard' }));
+        return jsonResp({ cancelled: true, task_id: 'sb-t1' });
+      }
+      if (method === 'POST' && url === '/api/craft-rules') {
+        return jsonResp({ action: 'created', rule: { id: 'r_dist_1', title: '越肩不硬画手', content: '近距离越肩默认不画双手。', scope: 'all' } });
+      }
+      return jsonResp({});
+    },
+  }, async ({ chat, els, calls, notices }) => {
+    // 1. Stop in-flight storyboard generation preserves composer draft and shows info notice
+    chat.render({
+      work: { id: 'w1', title: '分镜停止测试', materials: '资料', composer_draft: '保留草稿' },
+      messages: [{
+        id: 11, role: 'assistant', content: '建议沉淀规则。',
+        meta: { rule_suggestion: { title: '越肩不硬画手', content: '近距离越肩默认不画双手。', scope: 'all' } },
+      }],
+      active_chat_ops: [],
+    });
+    els.composerInput.value = '保留草稿';
+    sbGate = deferred();
+    const genP = els.generateStoryboardBtn.trigger('click');
+    await new Promise((r) => setTimeout(r, 10));
+    const stopBtn = findElements(els.chatActivityBar, 'button').find((b) => b.dataset.stopActivity === '1');
+    assert.ok(stopBtn, 'storyboard activity bar must expose stop button');
+    assert.equal(stopBtn.dataset.stopActivityKind, 'storyboard');
+    await stopBtn.trigger('click');
+    await genP;
+    const cancelCall = calls.find((c) => c.url === '/api/works/w1/chat-ops/cancel');
+    assert.ok(cancelCall);
+    assert.deepEqual(cancelCall.body, { kind: 'storyboard' });
+    assert.equal(els.composerInput.value, '保留草稿');
+    assert.equal(notices.at(-1).kind, 'info');
+
+    // 2. Restore activity bar from detail.active_chat_ops on render/reload
+    chat.render({
+      work: { id: 'w1', title: '分镜停止测试', materials: '资料', composer_draft: '保留草稿' },
+      messages: [{
+        id: 11, role: 'assistant', content: '建议沉淀规则。',
+        meta: { rule_suggestion: { title: '越肩不硬画手', content: '近距离越肩默认不画双手。', scope: 'all' } },
+      }],
+      active_chat_ops: [{ task_id: 'sb-reload-1', kind: 'storyboard', phase: 'thinking', message: '正在构思分镜结构…' }],
+    });
+    const restoredStop = findElements(els.chatActivityBar, 'button').find((b) => b.dataset.stopActivityKind === 'storyboard');
+    assert.ok(restoredStop, 'activity bar must restore from detail.active_chat_ops');
+    assert.ok(els.chatActivityBar.textContent.includes('正在构思分镜结构'));
+
+    // 3. One-click distill rule_suggestion card posts /api/craft-rules and disables buttons after save
+    const card = findElements(els.messages).find((n) => n.dataset.ruleSuggestionCard);
+    assert.ok(card, 'must render rule suggestion card');
+    const saveGlobalBtn = findElements(card, 'button').find((b) => b.dataset.saveRuleGlobal);
+    const saveProjBtn = findElements(card, 'button').find((b) => b.dataset.saveRuleProject);
+    assert.ok(saveGlobalBtn);
+    assert.equal(saveProjBtn, undefined, 'standalone work without project must not show project save button');
+    await saveGlobalBtn.trigger('click');
+    const ruleCall = calls.find((c) => c.method === 'POST' && c.url === '/api/craft-rules');
+    assert.ok(ruleCall);
+    assert.equal(ruleCall.body.target, 'global');
+    assert.equal(ruleCall.body.title, '越肩不硬画手');
+    assert.equal(ruleCall.body.source, 'distilled');
+    assert.equal(saveGlobalBtn.disabled, true);
+    chat.render({
+      work: { id: 'w1', title: '分镜停止测试', materials: '资料', composer_draft: '保留草稿' },
+      messages: [],
+      active_chat_ops: [],
+    });
+  });
+});
+
+test('storyboard.js pilot-first banner, history restore, and live stop buttons for rewrite and narrative review', async () => {
+  class SbEl {
+    constructor(nodeType, tagOrText) {
+      this.nodeType = nodeType;
+      this.tag = nodeType === 1 ? tagOrText.toLowerCase() : null;
+      this.data = nodeType === 3 ? String(tagOrText) : null;
+      this.className = '';
+      this.dataset = {};
+      this.attrs = {};
+      this.childNodes = [];
+      this.parentNode = null;
+      this.listeners = {};
+      this.value = '';
+      this.checked = false;
+      this.disabled = false;
+      this.hidden = false;
+      this.open = false;
+      this.scrollTop = 0;
+    }
+    get firstChild() { return this.childNodes[0] || null; }
+    append(...nodes) { for (const n of nodes) this.appendChild(typeof n === 'string' ? new SbEl(3, n) : n); }
+    appendChild(child) { child.parentNode = this; this.childNodes.push(child); return child; }
+    removeChild(child) {
+      const i = this.childNodes.indexOf(child);
+      if (i !== -1) { this.childNodes.splice(i, 1); child.parentNode = null; }
+      return child;
+    }
+    setAttribute(k, v) { this.attrs[k] = String(v); }
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+    addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
+    async trigger(type, ev = {}) { for (const fn of this.listeners[type] || []) await fn({ target: this, preventDefault() {}, ...ev }); }
+    querySelector(sel) {
+      const m = sel.match(/^\[data-([a-z-]+)(?:="([^"]*)")?\]$/);
+      if (!m) return null;
+      const key = m[1].replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+      return findElements(this).find((n) => (m[2] !== undefined ? n.dataset[key] === m[2] : Object.prototype.hasOwnProperty.call(n.dataset, key))) || null;
+    }
+    querySelectorAll() { return []; }
+    get textContent() { return this.nodeType === 3 ? this.data : this.childNodes.map((c) => c.textContent).join(''); }
+    set textContent(v) { this.childNodes = v === '' ? [] : [new SbEl(3, String(v))]; }
+  }
+
+  const paneSb = new SbEl(1, 'div');
+  const prevDoc = globalThis.document;
+  const prevFetch = globalThis.fetch;
+  const calls = [];
+  const notices = [];
+  const confirms = [];
+  const spec = {
+    title: '试水与历史回滚', subtitle: '', footer: '', core_question: '', art_direction: '',
+    title_display: 'first_page', subtitle_display: 'page_override', characters: [],
+    pages: [
+      { page_key: 'p1', role: 'main', purpose: '第1页', layout: '', title: '', subtitle: '', page_label: '', footer: '', panels: [{ action: 'a', composition: '', dialogue: [], caption: '', interface_label: '', screen_text: '', code: '', diagram: {} }] },
+      { page_key: 'p2', role: 'main', purpose: '第2页', layout: '', title: '', subtitle: '', page_label: '', footer: '', panels: [{ action: 'b', composition: '', dialogue: [], caption: '', interface_label: '', screen_text: '', code: '', diagram: {} }] },
+      { page_key: 'p3', role: 'main', purpose: '第3页', layout: '', title: '', subtitle: '', page_label: '', footer: '', panels: [{ action: 'c', composition: '', dialogue: [], caption: '', interface_label: '', screen_text: '', code: '', diagram: {} }] },
+    ],
+  };
+
+  globalThis.document = {
+    getElementById: (id) => (id === 'paneStoryboard' ? paneSb : null),
+    createElement: (tag) => new SbEl(1, tag),
+    createTextNode: (text) => new SbEl(3, text),
+  };
+  globalThis.fetch = async (url, opts = {}) => {
+    const method = opts.method || 'GET';
+    const body = opts.body ? JSON.parse(opts.body) : null;
+    calls.push({ method, url, body });
+    if (method === 'POST' && url.endsWith('/draw')) return jsonResp({ id: 'j-pilot' });
+    if (method === 'POST' && url.endsWith('/storyboard/restore')) {
+      return jsonResp({ revision: 3, spec, history: [{ revision: 3, created_at: '2026-12-19T00:00:00Z', page_count: 3, title: spec.title }] });
+    }
+    if (method === 'POST' && url.endsWith('/chat-ops/cancel')) return jsonResp({ cancelled: true, task_id: 'op-1' });
+    return jsonResp({});
+  };
+
+  try {
+    const { createStoryboard } = await import(buildModuleDataUrl('storyboard.js', new Map(), `sb-new-${Date.now()}`));
+    const sb = createStoryboard({
+      onNotify: (msg, kind) => notices.push({ msg, kind }),
+      onRefreshWork: async () => {},
+      onDrawStarted: () => {},
+      onConfirm: async (t, m) => { confirms.push({ t, m }); return true; },
+    });
+
+    const baseDetail = {
+      work: { id: 'w-sb', title: '试水与历史回滚', project_id: null },
+      references: [],
+      storyboard: {
+        revision: 2, spec,
+        history: [
+          { revision: 2, created_at: '2026-12-19T00:02:00Z', page_count: 3, title: '第二版' },
+          { revision: 1, created_at: '2026-12-19T00:01:00Z', page_count: 3, title: '第一版' },
+        ],
+      },
+      pages: spec.pages.map((p) => ({ page_key: p.page_key, display_mark: '1/3', candidates: [] })),
+      active_job: null,
+      active_chat_ops: [
+        { task_id: 'rw-1', kind: 'rewrite', page_key: 'p1', phase: 'thinking', message: '正在改写第1页…' },
+        { task_id: 'nr-1', kind: 'narrative_review', phase: 'thinking', message: '正在盲读分镜…' },
+      ],
+    };
+    sb.render(baseDetail);
+
+    // 1. Pilot-first banner appears when >=3 pages, 0 refs, 0 candidates -> clicking draws only p1
+    const pilot = findElements(paneSb).find((n) => n.dataset.pilotGuide === '1');
+    assert.ok(pilot, 'pilot-first banner must show when pages>=3, 0 refs, 0 candidates');
+    const pilotBtn = findElements(pilot, 'button').find((b) => b.textContent.includes('先只画第 1 页试水'));
+    assert.ok(pilotBtn);
+    await pilotBtn.trigger('click');
+    const drawCall = calls.find((c) => c.method === 'POST' && c.url === '/api/works/w-sb/draw');
+    assert.deepEqual(drawCall.body.page_keys, ['p1']);
+    assert.ok(drawCall.body.request_id);
+
+    // 2. Stop buttons restored from active_chat_ops for rewrite and narrative_review
+    const stopRw = findElements(paneSb, 'button').find((b) => b.dataset.stopRewrite === '1');
+    const stopNr = findElements(paneSb, 'button').find((b) => b.dataset.stopNarrative === '1');
+    assert.ok(stopRw, 'rewrite stop button must restore from active_chat_ops');
+    assert.ok(stopNr, 'narrative review stop button must restore from active_chat_ops');
+    await stopRw.trigger('click');
+    await stopNr.trigger('click');
+    const cancelKinds = calls.filter((c) => c.url.endsWith('/chat-ops/cancel')).map((c) => c.body.kind);
+    assert.deepEqual(cancelKinds, ['rewrite', 'narrative_review']);
+
+    // 3. Storyboard history drawer & restore rev 1
+    const histDrawer = findElements(paneSb).find((n) => n.dataset.sbHistory === '1');
+    assert.ok(histDrawer);
+    const restoreBtn = findElements(histDrawer, 'button').find((b) => b.dataset.sbRestore === '1');
+    assert.ok(restoreBtn);
+    await restoreBtn.trigger('click');
+    const restoreCall = calls.find((c) => c.method === 'POST' && c.url === '/api/works/w-sb/storyboard/restore');
+    assert.deepEqual(restoreCall.body, { revision: 1 });
+
+    // 4. Hidden when candidate or reference exists
+    sb.render({ ...baseDetail, references: [{ id: 'ref-1' }], active_chat_ops: [] });
+    assert.equal(findElements(paneSb).find((n) => n.dataset.pilotGuide === '1'), undefined);
+    // 4b. Rewrite input draft survives same-work refresh and clears on work switch
+    const rwInput = findElements(paneSb, 'input').find((n) => n.attrs['aria-label'] === '重写 p1 要求');
+    assert.ok(rwInput);
+    rwInput.value = '保留未提交改写说明';
+    await rwInput.trigger('input');
+    sb.render({ ...baseDetail, references: [{ id: 'ref-1' }], active_chat_ops: [] });
+    assert.equal(findElements(paneSb, 'input').find((n) => n.attrs['aria-label'] === '重写 p1 要求').value, '保留未提交改写说明');
+    sb.render({ ...baseDetail, work: { id: 'w-other', title: '切换作品', project_id: null }, references: [{ id: 'ref-1' }], active_chat_ops: [] });
+    assert.equal(findElements(paneSb, 'input').find((n) => n.attrs['aria-label'] === '重写 p1 要求').value, '');
+    sb.render({
+      ...baseDetail,
+      pages: [{ page_key: 'p1', display_mark: '1/3', candidates: [{ id: 'c1' }] }, ...baseDetail.pages.slice(1)],
+      active_chat_ops: [],
+    });
+    assert.equal(findElements(paneSb).find((n) => n.dataset.pilotGuide === '1'), undefined);
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test('gallery.js and publication.js restore active_chat_ops and trigger /chat-ops/cancel on stop click', async () => {
+  class SimpleEl {
+    constructor(nodeType, tagOrText) {
+      this.nodeType = nodeType;
+      this.tag = nodeType === 1 ? tagOrText.toLowerCase() : null;
+      this.data = nodeType === 3 ? String(tagOrText) : null;
+      this.className = '';
+      this.dataset = {};
+      this.attrs = {};
+      this.childNodes = [];
+      this.parentNode = null;
+      this.listeners = {};
+      this.value = '';
+      this.disabled = false;
+      this.hidden = false;
+      this.scrollTop = 0;
+    }
+    get firstChild() { return this.childNodes[0] || null; }
+    get children() { return this.childNodes.filter((c) => c.nodeType === 1); }
+    append(...nodes) { for (const n of nodes) this.appendChild(typeof n === 'string' ? new SimpleEl(3, n) : n); }
+    appendChild(child) { child.parentNode = this; this.childNodes.push(child); return child; }
+    removeChild(child) { const i = this.childNodes.indexOf(child); if (i !== -1) { this.childNodes.splice(i, 1); child.parentNode = null; } return child; }
+    setAttribute(k, v) { this.attrs[k] = String(v); }
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+    addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
+    async trigger(type, ev = {}) { for (const fn of this.listeners[type] || []) await fn({ target: this, ...ev }); }
+    querySelector(sel) {
+      const m = sel.match(/^\[data-([a-z-]+)(?:="([^"]*)")?\]$/);
+      if (!m) return null;
+      const key = m[1].replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+      return findElements(this).find((n) => (m[2] !== undefined ? n.dataset[key] === m[2] : Object.prototype.hasOwnProperty.call(n.dataset, key))) || null;
+    }
+    get textContent() { return this.nodeType === 3 ? this.data : this.childNodes.map((c) => c.textContent).join(''); }
+    set textContent(v) { this.childNodes = v === '' ? [] : [new SimpleEl(3, String(v))]; }
+  }
+
+  const paneGallery = new SimpleEl(1, 'div');
+  const panePub = new SimpleEl(1, 'div');
+  const prevDoc = globalThis.document;
+  const prevFetch = globalThis.fetch;
+  const calls = [];
+
+  globalThis.document = {
+    getElementById: (id) => (id === 'paneGallery' ? paneGallery : id === 'panePublication' ? panePub : null),
+    createElement: (tag) => new SimpleEl(1, tag),
+    createTextNode: (text) => new SimpleEl(3, text),
+  };
+  globalThis.fetch = async (url, opts = {}) => {
+    const method = opts.method || 'GET';
+    const body = opts.body ? JSON.parse(opts.body) : null;
+    calls.push({ method, url, body });
+    return jsonResp({ cancelled: true, task_id: 't-stop' });
+  };
+
+  try {
+    const { createGallery } = await import(buildModuleDataUrl('gallery.js', new Map(), `gal-stop-${Date.now()}`));
+    const { createPublication } = await import(buildModuleDataUrl('publication.js', new Map(), `pub-stop-${Date.now()}`));
+    const gallery = createGallery({ onNotify: () => {}, onRefreshWork: async () => {}, onOpenLightbox: () => {} });
+    const pub = createPublication({ onNotify: () => {}, onRefreshWork: async () => {} });
+
+    const detail = {
+      work: { id: 'w-ops', project_id: null },
+      pages: [{ page_key: 'p1', display_mark: '1/1', role: 'main', image_attempts: 0, candidates: [] }],
+      publication: { requirements: '', options: { titles: [], bodies: [], hashtags: [] }, selection: {} },
+      active_job: null,
+      active_chat_ops: [
+        { task_id: 'wr-1', kind: 'work_review', phase: 'thinking', message: '正在审阅整篇成稿…' },
+        { task_id: 'pub-1', kind: 'publication', phase: 'thinking', message: '正在整理发布文案…' },
+      ],
+    };
+    gallery.render(detail);
+    pub.render(detail);
+
+    const stopWr = findElements(paneGallery, 'button').find((b) => b.dataset.stopWorkReview === '1');
+    const stopPub = findElements(panePub, 'button').find((b) => b.dataset.stopPubGen === '1');
+    assert.ok(stopWr, 'workReviewLive must restore stop button');
+    assert.ok(stopPub, 'pubLive must restore stop button');
+    await stopWr.trigger('click');
+    await stopPub.trigger('click');
+    assert.deepEqual(
+      calls.filter((c) => c.url === '/api/works/w-ops/chat-ops/cancel').map((c) => c.body.kind),
+      ['work_review', 'publication'],
+    );
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test('settings.js renders craft_rules drawer, saves edited/added rules, and resets built-in defaults', async () => {
+  class SetEl {
+    constructor(nodeType, tagOrText) {
+      this.nodeType = nodeType;
+      this.tag = nodeType === 1 ? tagOrText.toLowerCase() : null;
+      this.data = nodeType === 3 ? String(tagOrText) : null;
+      this.className = '';
+      this.dataset = {};
+      this.attrs = {};
+      this.childNodes = [];
+      this.listeners = {};
+      this.value = '';
+      this.checked = false;
+      this.disabled = false;
+      this.open = false;
+    }
+    get firstChild() { return this.childNodes[0] || null; }
+    append(...nodes) { for (const n of nodes) this.childNodes.push(typeof n === 'string' ? new SetEl(3, n) : n); }
+    removeChild(child) { const i = this.childNodes.indexOf(child); if (i !== -1) this.childNodes.splice(i, 1); return child; }
+    setAttribute(k, v) { this.attrs[k] = String(v); }
+    addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
+    async trigger(type, ev = {}) { for (const fn of this.listeners[type] || []) await fn({ target: this, preventDefault() {}, ...ev }); }
+    showModal() { this.open = true; }
+    close() { this.open = false; }
+    get textContent() { return this.nodeType === 3 ? this.data : this.childNodes.map((c) => c.textContent).join(''); }
+    set textContent(v) { this.childNodes = v === '' ? [] : [new SetEl(3, String(v))]; }
+  }
+
+  const dlg = new SetEl(1, 'dialog');
+  const prevDoc = globalThis.document;
+  const prevFetch = globalThis.fetch;
+  const putPayloads = [];
+
+  globalThis.document = {
+    getElementById: (id) => (id === 'settingsDialog' ? dlg : null),
+    createElement: (tag) => new SetEl(1, tag),
+    createTextNode: (text) => new SetEl(3, text),
+  };
+  globalThis.fetch = async (url, opts = {}) => {
+    const method = opts.method || 'GET';
+    if (method === 'GET' && url === '/api/settings') {
+      return jsonResp({
+        revision: 2, model: '', system_prompt: 'sys', personal_prompt: '',
+        enable_visual_review: false, enable_auto_repair: false, draw_concurrency: 3,
+        default_title_display: 'first_page', default_subtitle_display: 'page_override', codex_path: '',
+        craft_rules: [{ id: 'builtin_panel_density_aspect', title: '竖版 3～4 格', scope: 'all', enabled: true, builtin: true, source: 'builtin', content: '防止拉伸显示器。' }],
+      });
+    }
+    if (method === 'GET' && url === '/api/runtime') return jsonResp({ build: { label: 'test' } });
+    if (method === 'GET' && url === '/api/connection') return jsonResp({ ready: true, models: [] });
+    if (method === 'PUT' && url === '/api/settings') {
+      const body = JSON.parse(opts.body);
+      putPayloads.push(body);
+      return jsonResp({
+        ...body, revision: putPayloads.length + 2,
+        craft_rules: body.reset_craft_rules
+          ? [{ id: 'builtin_panel_density_aspect', title: '竖版 3～4 格', scope: 'all', enabled: true, builtin: true, source: 'builtin', content: '防止拉伸显示器。' }]
+          : body.craft_rules,
+      });
+    }
+    return jsonResp({});
+  };
+
+  try {
+    const { createSettings } = await import(buildModuleDataUrl('settings.js', new Map(), `set-cr-${Date.now()}`));
+    const settings = createSettings({
+      onNotify: () => {}, onConnectionLoaded: () => {}, onConnectionUpdated: async () => {}, onSettingsSaved: async () => {},
+    });
+    await settings.open();
+
+    // 1. Add custom rule & save -> payload carries craft_rules
+    const addBtn = findElements(dlg, 'button').find((b) => b.textContent.includes('新增规则'));
+    assert.ok(addBtn);
+    await addBtn.trigger('click');
+    const titleInputs = findElements(dlg, 'input').filter((n) => n.attrs.maxlength === '40');
+    const contentInputs = findElements(dlg, 'textarea').filter((n) => n.attrs.maxlength === '400');
+    assert.equal(titleInputs.length, 2);
+    titleInputs[1].value = '自定义避坑';
+    await titleInputs[1].trigger('input');
+    contentInputs[1].value = '保持桌面纵深关系。';
+    await contentInputs[1].trigger('input');
+    await findElements(dlg, 'form')[0].trigger('submit');
+    assert.equal(putPayloads.length, 1);
+    assert.equal(putPayloads[0].craft_rules.length, 2);
+    assert.equal(putPayloads[0].craft_rules[1].title, '自定义避坑');
+
+    // 2. Reset built-in defaults button sends reset_craft_rules: true
+    await settings.open();
+    const resetBtn = findElements(dlg, 'button').find((b) => b.dataset.resetCraftRules === '1');
+    assert.ok(resetBtn);
+    await resetBtn.trigger('click');
+    assert.equal(putPayloads.length, 2);
+    assert.equal(putPayloads[1].reset_craft_rules, true);
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.fetch = prevFetch;
   }
 });

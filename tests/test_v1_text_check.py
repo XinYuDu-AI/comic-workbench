@@ -1858,6 +1858,145 @@ class PromptsAndSchemaTests(unittest.TestCase):
             self.assertEqual(clean_b, '正文。')
             self.assertNotIn('[[RESEARCH_NOTES:', clean_b)
 
+    def test_openapi_panel5_code_run_and_cjk_ascii_bubble_wrap_denoising(self):
+        spec = models.validate_storyboard({
+            'title': 'OpenAPI：让机器读懂接口',
+            'title_display': 'none',
+            'subtitle_display': 'none',
+            'pages': [{
+                'page_key': 'p5',
+                'role': 'main',
+                'title': '',
+                'subtitle': '',
+                'panels': [
+                    {
+                        'scene': '电脑屏幕显示响应与监视 JSON 结果。',
+                        'interface_label': '响应与监视',
+                        'screen_text': '[\n  {\n    "nickname": "白袜",\n    "photo": "baiwa.jpg"\n  }\n]\n\npet.name = undefined',
+                        'dialogue': [
+                            {'speaker': '小美', 'text': '我读的是 species。'},
+                            {'speaker': '阿杰', 'text': '你先别写 OpenAPI 了。'},
+                            {'speaker': '阿杰', 'text': '先看 JSON 键名吧。'},
+                            {'speaker': '小美', 'text': '这里应该叫 helloworld。'},
+                        ],
+                    },
+                ],
+            }],
+        })
+        reqs = models.extract_page_text_requirements(spec, 'p5')
+        # 1. Split across JSON + blank line + assignment + CJK/ASCII wrapped bubbles -> pass, zero auto-repair
+        def _b(idx: int, text: str, region: str, panel: int, oid: str = '') -> dict:
+            return {'id': f'b{idx}', 'text': text, 'order': idx, 'readable': 'readable', 'speaker': '', 'object_id': oid or f'obj-{idx}', 'panel': panel, 'region': region}
+
+        blocks_ok = [
+            _b(0, '1/1', 'page_mark', 0),
+            _b(1, '响应与监视', 'interface', 1),
+            _b(2, '[\n  {\n    "nickname": "白袜",\n    "photo": "baiwa.jpg"\n  }\n]', 'screen', 1, 'screen-1'),
+            _b(3, 'pet.name = undefined', 'screen', 1, 'screen-1'),
+            _b(4, '我读的是\nspecies。', 'dialogue', 1),
+            _b(5, '你先别写\nOpenAPI 了。', 'dialogue', 1),
+            _b(6, '先看 JSON\n键名吧。', 'dialogue', 1),
+            _b(7, '这里应该叫\nhelloworld。', 'dialogue', 1),
+        ]
+        rep_ok = text_check.compare_page_text(reqs, blocks_ok)
+        self.assertEqual(rep_ok['decision'], 'pass', rep_ok['issues'])
+        self.assertEqual(text_check.auto_repair_issues(rep_ok), [])
+
+        # 2. Indentation mismatch in code stays strict -> differ
+        blocks_indent = [
+            {**b, 'text': b['text'].replace('    "nickname"', '  "nickname"')} if b['region'] == 'screen' else b
+            for b in blocks_ok
+        ]
+        rep_indent = text_check.compare_page_text(reqs, blocks_indent)
+        self.assertEqual(rep_indent['decision'], 'differ')
+
+        # 3. Real ASCII space error (helloworld -> hello world) stays differ
+        blocks_space = [
+            {**b, 'text': '这里应该叫\nhello world。'} if 'helloworld' in b['text'] else b
+            for b in blocks_ok
+        ]
+        rep_space = text_check.compare_page_text(reqs, blocks_space)
+        self.assertEqual(rep_space['decision'], 'differ')
+
+    def test_craft_rules_validation_resolution_prompt_injection_and_rule_suggestion(self):
+        from comic_workbench import models
+
+        # 1. validate_craft_rules & resolve_craft_rules
+        defaults = models.default_craft_rules()
+        self.assertEqual(len(defaults), 3)
+        custom = models.validate_craft_rules(
+            [*defaults, {'id': 'custom_1', 'title': '自定义分镜规则', 'scope': 'storyboard_draw', 'enabled': True, 'builtin': False, 'source': 'manual', 'content': '每格只表达一个核心动作。'}],
+            max_items=models.MAX_GLOBAL_CRAFT_RULES,
+            allow_builtin=True,
+        )
+        proj_settings = {
+            'disabled_rule_ids': ['builtin_desk_ergonomics_ots'],
+            'craft_rules': [
+                {'id': 'proj_rev_1', 'title': '系列复核重点', 'scope': 'review', 'enabled': True, 'builtin': False, 'source': 'distilled', 'content': '检查猫耳朵配色一致。'},
+            ],
+        }
+        draw_rules = models.resolve_craft_rules(custom, proj_settings, stage='storyboard_draw')
+        draw_ids = {r['id'] for r in draw_rules}
+        self.assertIn('builtin_panel_density_aspect', draw_ids)
+        self.assertIn('custom_1', draw_ids)
+        self.assertNotIn('builtin_desk_ergonomics_ots', draw_ids)
+        self.assertNotIn('proj_rev_1', draw_ids)
+
+        rev_rules = models.resolve_craft_rules(custom, proj_settings, stage='review')
+        rev_ids = {r['id'] for r in rev_rules}
+        self.assertIn('proj_rev_1', rev_ids)
+        self.assertNotIn('custom_1', rev_ids)
+        self.assertNotIn('builtin_desk_ergonomics_ots', rev_ids)
+
+        with self.assertRaises(ValueError):
+            models.validate_craft_rules([{'title': '坏 scope', 'scope': 'invalid', 'content': '内容'}], max_items=5, allow_builtin=False)
+
+        # 2. craft_rules injected across storyboard / rewrite / draw / review prompts + parity
+        spec = _sample_storyboard()
+        sb_p = prompts.storyboard_prompt('素材', [], '说明', current_storyboard=spec, craft_rules=draw_rules)
+        self.assertIn('自定义分镜规则', sb_p)
+        self.assertIn('共性问题跨页同步更新要求', sb_p)
+        rw_p = prompts.page_rewrite_prompt(spec, 'p1', '改写', craft_rules=draw_rules)
+        self.assertIn('自定义分镜规则', rw_p)
+        dr_p = prompts.full_page_draw_prompt(spec, 'p1', craft_rules=draw_rules)
+        self.assertIn('自定义分镜规则', dr_p)
+        vr_p = prompts.visual_review_prompt(spec, 'p1', craft_rules=rev_rules)
+        self.assertIn('系列复核重点', vr_p)
+        wr_p = prompts.work_finished_review_prompt(spec, [{'page_key': 'p1', 'display_mark': '1/2', 'title': '', 'purpose': '', 'adopted': True, 'stale': False}], [], [], craft_rules=rev_rules)
+        self.assertIn('系列复核重点', wr_p)
+        for dim in ('meaning', 'reference', 'composition', 'intent'):
+            self.assertEqual(prompts._REVIEW_DIMENSIONS[dim], text_check.REVIEW_CRITERIA[dim])
+        self.assertIn('空间拼接错位', text_check.REVIEW_CRITERIA['composition'])
+        self.assertIn('严重拉伸变形', text_check.REVIEW_CRITERIA['composition'])
+
+        # 3. extract_stream_rule_suggestion standalone, coexisting with TITLE & ACTION, mid-text untouched, malformed fail-closed
+        rs_json = '{"title":"避免反手抓椅背","content":"单格只写静态定格姿势。","scope":"all"}'
+        act_json = '{"recommended_mode":"rewrite_and_redraw","positive_instruction":"正面向屏幕"}'
+        combined = f'诊断完毕。\n[[TITLE: 工位修复]]\n[[ACTION: {act_json}]]\n[[RULE_SUGGESTION: {rs_json}]]\n'
+        c1, rs1 = prompts.extract_stream_rule_suggestion(combined)
+        c2, act1 = prompts.extract_stream_action(c1)
+        c3, title1 = prompts.extract_stream_title(c2)
+        self.assertEqual(c3, '诊断完毕。')
+        self.assertEqual(title1, '工位修复')
+        self.assertEqual(act1['recommended_mode'], 'rewrite_and_redraw')
+        self.assertEqual(rs1, {'title': '避免反手抓椅背', 'content': '单格只写静态定格姿势。', 'scope': 'all'})
+
+        mid = '示例 [[RULE_SUGGESTION: {"title":"保留","content":"保留","scope":"all"}]]\n\n后续正文。'
+        self.assertEqual(prompts.extract_stream_rule_suggestion(mid), (mid, None))
+
+        for bad in (
+            '正文。\n[[RULE_SUGGESTION: {bad json}]]',
+            '正文。\n[[RULE_SUGGESTION: {"title":"缺内容","content":"   ","scope":"all"}]]',
+            '正文。\n[[RULE_SUGGESTION: {"title":"截断","content":"未闭合',
+        ):
+            clean_b, parsed_b = prompts.extract_stream_rule_suggestion(bad)
+            self.assertIsNone(parsed_b)
+            self.assertEqual(clean_b, '正文。')
+            self.assertNotIn('[[RULE_SUGGESTION:', clean_b)
+        clean_s, parsed_s = prompts.extract_stream_rule_suggestion('正文。\n[[RULE_SUGGESTION: {"title":"未知scope回落","content":"内容","scope":"nope"}]]')
+        self.assertEqual(clean_s, '正文。')
+        self.assertEqual(parsed_s, {'title': '未知scope回落', 'scope': 'all', 'content': '内容'})
+
     def test_module_import_boundaries_are_pure(self):
         forbidden = {'os', 'pathlib', 'sqlite3', 'subprocess', 'urllib', 'http', 'creative', 'assessment', 'production', 'execution', 'contracts', 'store'}
         for rel, allowed_local in (('text_check.py', {'backend', 'models'}), ('prompts.py', {'models'})):

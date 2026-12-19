@@ -16,9 +16,12 @@ from typing import Any, NoReturn
 
 from .models import (
     DEFAULT_SETTINGS,
+    MAX_GLOBAL_CRAFT_RULES,
     REASONING_EFFORTS,
     SUBTITLE_DISPLAY_MODES,
     TITLE_DISPLAY_MODES,
+    default_craft_rules,
+    validate_craft_rules,
 )
 
 
@@ -65,9 +68,22 @@ def atomic_write_text(path: Path, text: str) -> None:
     atomic_write_bytes(path, text.encode("utf-8"))
 
 
+def _fresh_default_settings() -> dict[str, Any]:
+    return {**DEFAULT_SETTINGS, "craft_rules": default_craft_rules()}
+
+
 def _normalize_settings_data(raw_json: str | None) -> dict[str, Any]:
     parsed = json.loads(raw_json) if raw_json else {}
-    data = {**DEFAULT_SETTINGS, **(parsed if isinstance(parsed, dict) else {})}
+    data = _fresh_default_settings()
+    if isinstance(parsed, dict):
+        data.update({k: v for k, v in parsed.items() if k != "craft_rules"})
+        if "craft_rules" in parsed:
+            try:
+                data["craft_rules"] = validate_craft_rules(
+                    parsed["craft_rules"], max_items=MAX_GLOBAL_CRAFT_RULES
+                )
+            except ValueError:
+                data["craft_rules"] = default_craft_rules()
     if not isinstance(data.get("reasoning_effort"), str) or data["reasoning_effort"] not in REASONING_EFFORTS:
         data["reasoning_effort"] = DEFAULT_SETTINGS["reasoning_effort"]
     if not isinstance(data.get("default_title_display"), str) or data["default_title_display"] not in TITLE_DISPLAY_MODES:
@@ -384,7 +400,7 @@ class Database:
     def get_settings(self) -> dict[str, Any]:
         row = self.query_one("SELECT revision, value_json FROM settings WHERE key = 'app'")
         if row is None:
-            return {**DEFAULT_SETTINGS, "revision": 1}
+            return {**_fresh_default_settings(), "revision": 1}
         return {**_normalize_settings_data(row["value_json"]), "revision": int(row["revision"])}
 
     def update_settings(
@@ -392,7 +408,7 @@ class Database:
     ) -> dict[str, Any]:
         if not isinstance(patch, dict):
             _bad("设置内容必须是对象。")
-        allowed = set(DEFAULT_SETTINGS) | {"reset_system", "revision"}
+        allowed = set(DEFAULT_SETTINGS) | {"reset_system", "reset_craft_rules", "revision"}
         unknown = [k for k in patch if k not in allowed]
         if unknown:
             _bad(f"不支持的设置项：{unknown[0]}")
@@ -438,11 +454,27 @@ class Database:
                 if not isinstance(val, str) or val not in SUBTITLE_DISPLAY_MODES:
                     _bad("默认副标题显示方式只能是 page_override、first_both、global_only 或 none。")
                 data["default_subtitle_display"] = val
+            if "craft_rules" in patch:
+                data["craft_rules"] = validate_craft_rules(
+                    patch["craft_rules"], max_items=MAX_GLOBAL_CRAFT_RULES
+                )
             if "reset_system" in patch:
                 if not isinstance(patch["reset_system"], bool):
                     _bad("reset_system 必须是布尔值。")
                 if patch["reset_system"]:
                     data["system_prompt"] = DEFAULT_SETTINGS["system_prompt"]
+            if "reset_craft_rules" in patch:
+                if not isinstance(patch["reset_craft_rules"], bool):
+                    _bad("reset_craft_rules 必须是布尔值。")
+                if patch["reset_craft_rules"]:
+                    builtins = default_craft_rules()
+                    builtin_ids = {r["id"] for r in builtins}
+                    custom = [
+                        dict(r)
+                        for r in data.get("craft_rules", [])
+                        if isinstance(r, dict) and not r.get("builtin") and r.get("id") not in builtin_ids
+                    ]
+                    data["craft_rules"] = (builtins + custom)[:MAX_GLOBAL_CRAFT_RULES]
             new_rev = current_rev + 1
             self.execute(
                 "UPDATE settings SET revision = ?, value_json = ?, updated_at = ? WHERE key = 'app'",

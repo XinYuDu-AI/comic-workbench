@@ -7,6 +7,7 @@ import hashlib
 import json
 import re
 from difflib import SequenceMatcher
+from itertools import pairwise
 from typing import Any
 
 from .backend import ExecutionError, validate_json_output
@@ -91,9 +92,9 @@ BLIND_READ_SCHEMA: dict[str, Any] = _obj({
 
 REVIEW_CRITERIA: dict[str, str] = {
     'copy': '准确文案：标题、对白、界面文字、代码和数据完整、清晰、准确。说明实际看到的内容。',
-    'meaning': '事实与叙事：动作、发言归属、对白阅读顺序和机制符合分镜与事实边界；重点核查明显破坏物理与人体解剖常识的实质问题（如断手/异常拉长手臂/手指器物穿模、双屏/顶盖反面显示、接口错插掌托前缘、明显不合场景的跨格服饰道具泄漏如深夜在家背通勤双肩包）；忽略不影响语义的细微瑕疵（如进度条填充比例 1%～10% 肉眼微差、非关键手部握点或角度微偏、次要装饰贴纸或缩略图标/背景小物件上的极微局部配色偏差如小贴纸爪尖色块，除非分镜或修订说明中明确强调该装饰细节），严禁为此判 change。',
+    'meaning': '事实与叙事：动作、发言归属、对白阅读顺序和机制符合分镜与事实边界；重点核查明显破坏物理与人体解剖常识的实质问题（如断手/异常拉长手臂/手指器物穿模、双屏/顶盖反面显示、接口错插掌托前缘、明显不合场景的跨格服饰道具泄漏如深夜在家背通勤双肩包、人体与动作手归属脱节或反人体工学扭曲（如仅露边缘半个头却伸出正中完整双手、身体前倾却反手拧抓椅背、手肘手腕异常折断）、工位键鼠明显物理错位（如右手鼠标错放键盘左侧、键盘摆在显示器侧面、人贴边侧坐而屏幕正对读者）、普通显示器被压成约 2.5:1 以上畸形超宽条）；忽略不影响语义的细微瑕疵（如进度条填充比例 1%～10% 肉眼微差、非关键手部握点或角度微偏、次要装饰贴纸或缩略图标/背景小物件上的极微局部配色偏差如小贴纸爪尖色块，除非分镜或修订说明中明确强调该装饰细节），严禁为此判 change。',
     'reference': '人物与美术：有参考图时对照参考图与角色设定（不继承旧剧情）；未附参考图时仅对照分镜角色与场景设定，不得仅因缺少参考图判为 uncertain。仅对角色年龄段、成年人头身比或核心外观明显突变（如成人画成小孩、换错发型/服饰），以及未经作者要求却整页误画成真人实拍照片偏离漫画插画媒介的实质画风问题判 change，不纠结细微画风或线条抖动；忽略次要装饰贴纸、缩略图标或背景小物件上的极微局部配色偏差（如小贴纸爪尖色块），除非分镜或修订说明中明确强调该装饰细节。',
-    'composition': '画面可读：文字与环境融合，气泡、界面、人物和关键手势没有不当遮挡。严禁对次要装饰物的前后叠放或压角次序（如便签与杯垫谁压谁）、未要求精确对齐的细微背景偏移判 change。',
+    'composition': '画面可读：文字与环境融合，气泡、界面、人物和关键手势没有不当遮挡。对普通显示器随扁格严重拉伸变形或人物贴边而屏幕正对读者的空间拼接错位判 change；严禁对次要装饰物的前后叠放或压角次序（如便签与杯垫谁压谁）、未要求精确对齐的细微背景偏移判 change。',
     'intent': '本篇要求与修订意图：仅围绕作者明确要求与明显破坏阅读/常识的实质问题判断是否达成目标；若有修改前图片，检查是否产生破坏语义或结构的非目标改动，忽略主标题或分页副标题末尾句号等轻微标点省略，不因吹毛求疵的细枝末节判 change。',
 }
 
@@ -156,6 +157,44 @@ def _normalize(kind: str, text: str) -> str:
     return text.replace('\r\n', '\n').replace('\r', '\n').replace('\n', '') if kind == 'prose' else text
 
 
+def _is_cjk_char(ch: str) -> bool:
+    return bool(ch) and ('\u4e00' <= ch <= '\u9fff' or '\u3400' <= ch <= '\u4dbf')
+
+
+def _is_ascii_tok_char(ch: str) -> bool:
+    return bool(ch) and (ch.isascii() and (ch.isalnum() or ch in '_/`'))
+
+
+def _is_ascii_alnum(ch: str) -> bool:
+    return bool(ch) and ch.isascii() and ch.isalnum()
+
+
+def _prose_wrap_equal(obs_raw: str, exp_raw: str) -> bool:
+    """Allow visual line breaks in prose bubbles at CJK/ASCII boundaries to match single spaces."""
+    if not isinstance(obs_raw, str) or not isinstance(exp_raw, str):
+        return False
+    if '\n' not in obs_raw and '\r' not in obs_raw:
+        return False
+    lines = [ln for ln in obs_raw.replace('\r\n', '\n').replace('\r', '\n').split('\n') if ln]
+    if len(lines) < 2 or len(lines) > 20:
+        return False
+    target = _normalize('prose', exp_raw)
+    parts: list[str] = [re.escape(lines[0])]
+    for prev_ln, cur_ln in pairwise(lines):
+        lc, rc = prev_ln[-1], cur_ln[0]
+        if lc.isspace() or rc.isspace():
+            sep = r'\s*'
+        elif _is_ascii_alnum(lc) and _is_ascii_alnum(rc):
+            sep = r'\s+'
+        elif (_is_cjk_char(lc) and _is_ascii_tok_char(rc)) or (_is_ascii_tok_char(lc) and _is_cjk_char(rc)):
+            sep = r'\s?'
+        else:
+            sep = ''
+        parts.append(sep)
+        parts.append(re.escape(cur_ln))
+    return re.fullmatch(''.join(parts), target) is not None
+
+
 def _valid_block(block: Any) -> bool:
     return isinstance(block, dict) and block.get('readable') in ('readable', 'uncertain') and isinstance(block.get('text'), str)
 
@@ -216,14 +255,20 @@ def _strip_dialogue_wrapper(text: str, expected_speaker: str = '') -> tuple[str,
     return s, ''
 
 
-def _matches_dialogue_text(norm_text: str, expected: str, expected_speaker: str) -> tuple[bool, str]:
+def _matches_dialogue_text(norm_text: str, expected: str, expected_speaker: str, raw_text: str = '') -> tuple[bool, str]:
     if norm_text == expected:
+        return True, ''
+    if raw_text and _prose_wrap_equal(raw_text, expected):
         return True, ''
     if _strip_outer_quotes(norm_text) == expected:
         return True, ''
     inner, inline_spk = _strip_dialogue_wrapper(norm_text, expected_speaker)
     if inner == expected:
         return True, inline_spk
+    if raw_text and ('\n' in raw_text or '\r' in raw_text):
+        raw_inner, raw_spk = _strip_dialogue_wrapper(raw_text.replace('\r\n', '\n').replace('\r', '\n'), expected_speaker)
+        if _prose_wrap_equal(raw_inner, expected):
+            return True, raw_spk
     return False, ''
 
 
@@ -258,7 +303,11 @@ def _matches_any_prose(text: str, prose_reqs: list[dict[str, Any]], prose_texts:
     if norm in prose_texts or _strip_outer_quotes(norm) in prose_texts:
         return True
     for req in prose_reqs:
-        if req.get('role') == 'dialogue' and _matches_dialogue_text(norm, _normalize('prose', req['text']), req.get('speaker') or '')[0]:
+        exp_norm = _normalize('prose', req['text'])
+        if req.get('role') == 'dialogue':
+            if _matches_dialogue_text(norm, exp_norm, req.get('speaker') or '', raw_text=text)[0]:
+                return True
+        elif _prose_wrap_equal(text, exp_norm):
             return True
     return False
 
@@ -388,8 +437,8 @@ def _matches_req_strict(blk: dict[str, Any], req: dict[str, Any]) -> bool:
         return False
     obs_norm, exp_norm = _normalize(kind, blk['text']), _normalize(kind, req['text'])
     if req.get('role') == 'dialogue':
-        return _matches_dialogue_text(obs_norm, exp_norm, req.get('speaker') or '')[0]
-    return obs_norm == exp_norm
+        return _matches_dialogue_text(obs_norm, exp_norm, req.get('speaker') or '', raw_text=blk['text'])[0]
+    return obs_norm == exp_norm or (kind == 'prose' and _prose_wrap_equal(blk['text'], exp_norm))
 
 
 def _is_protected_obs(blk: dict[str, Any], reqs: list[dict[str, Any]]) -> bool:
@@ -403,7 +452,7 @@ def _has_exact_obs(item: dict[str, Any], obs: list[Any], region_fn: Any) -> bool
         if not _valid_block(blk) or not region_fn(item, blk):
             continue
         blk_norm = _normalize('prose', blk['text'])
-        if _matches_dialogue_text(blk_norm, expected, exp_spk)[0] if is_dlg else (blk_norm == expected):
+        if _matches_dialogue_text(blk_norm, expected, exp_spk, raw_text=blk['text'])[0] if is_dlg else (blk_norm == expected or _prose_wrap_equal(blk['text'], expected)):
             return True
     return False
 
@@ -529,6 +578,45 @@ def _fuzzy_score(item: dict[str, Any], blk: dict[str, Any]) -> float:
     return best
 
 
+def _merge_code_runs(
+    item: dict[str, Any],
+    obs: list[Any],
+    region_fn: Any,
+    reqs: list[dict[str, Any]],
+) -> None:
+    """Re-assemble split multi-line code blocks only when every non-empty line matches verbatim (with indentation)."""
+    exp_lines = [ln for ln in item['text'].replace('\r\n', '\n').replace('\r', '\n').splitlines() if ln.strip()]
+    if len(exp_lines) < 2:
+        return
+    need = len(exp_lines)
+    start = 0
+    while start + need <= len(obs):
+        first = obs[start]
+        if not _valid_block(first) or not region_fn(item, first) or first['text'] != exp_lines[0]:
+            start += 1
+            continue
+        if _is_protected_obs(first, reqs):
+            start += 1
+            continue
+        ok = True
+        for offset in range(1, need):
+            cur = obs[start + offset]
+            if (not _valid_block(cur) or not _can_join_blocks(obs[start + offset - 1], cur, item)
+                    or _is_protected_obs(cur, reqs) or cur['text'] != exp_lines[offset]):
+                ok = False
+                break
+        if ok:
+            span = obs[start:start + need]
+            merged_readable = 'uncertain' if any(x.get('readable') == 'uncertain' for x in span) else 'readable'
+            obs[start:start + need] = [{
+                **first,
+                'text': item['text'],
+                'readable': merged_readable,
+                'joined_observations': [x.get('id') for x in span],
+            }]
+        start += 1
+
+
 def _expand_and_merge(requirements: list[dict[str, Any]], observations: list[Any]) -> tuple[list[dict[str, Any]], list[Any]]:
     reqs: list[dict[str, Any]] = []
     for item in requirements:
@@ -563,6 +651,9 @@ def _expand_and_merge(requirements: list[dict[str, Any]], observations: list[Any
     for item in mergeable_reqs:
         if (item.get('panel') or 0) > 0 and not _has_exact_obs(item, obs, _same_region):
             _merge_item_runs(item, obs, _same_region_ignore_panel, reqs, cross_panel=True)
+    for item in reqs:
+        if isinstance(item, dict) and item.get('kind') == 'code' and isinstance(item.get('text'), str) and '\n' in item['text']:
+            _merge_code_runs(item, obs, _same_region, reqs)
     # Merge remaining consecutive blocks of the exact same physical dialogue bubble (matching non-empty object_id)
     idx = 0
     while idx < len(obs):
@@ -600,9 +691,9 @@ def _match_block_candidate(
 ) -> tuple[str, str] | None:
     observed = _normalize(kind, blk['text'])
     if is_dlg:
-        matched, inline_spk = _matches_dialogue_text(observed, expected, speaker)
+        matched, inline_spk = _matches_dialogue_text(observed, expected, speaker, raw_text=blk['text'])
     else:
-        matched, inline_spk = (observed == expected), ''
+        matched, inline_spk = (observed == expected or (kind == 'prose' and _prose_wrap_equal(blk['text'], expected))), ''
     if matched:
         blk_spk = (blk.get('speaker') or '').strip()
         wrong_spk = (inline_spk if (speaker and inline_spk and inline_spk != speaker) else

@@ -6,8 +6,14 @@ export function createSidebar(cb) {
   const nav = $('libraryNav'), trashBtn = $('trashBtn'), connEl = $('connectionStatus'), menu = $('actionMenu');
   const projDlg = $('projectDialog'), workDlg = $('workDialog'), trashDlg = $('trashDialog');
   const openProjects = new Set();
+  const RULE_SCOPE_OPTS = [
+    ['all', '全流程'],
+    ['storyboard_draw', '仅分镜与绘制'],
+    ['review', '仅视觉复核'],
+  ];
   let library = { projects: [], standalone_works: [], trash_count: 0 };
   let activeWorkId = null, editingProjectId = null, editingWork = null, menuAnchor = null;
+  let projDisabledIds = new Set(), projRules = [];
 
   function closeMenu(restore = false) {
     if (menu.hidden) return;
@@ -119,6 +125,73 @@ export function createSidebar(cb) {
     }, cb.onOpenLightbox);
   }
 
+  function renderProjectRulesBox() {
+    const box = $('projectRulesBox');
+    if (!box) return;
+    clear(box);
+    const globalRules = Array.isArray(cb.getGlobalSettings?.()?.craft_rules) ? cb.getGlobalSettings().craft_rules : [];
+    const globalBox = el('div', { className: 'craft-rules-list' });
+    if (globalRules.length) {
+      box.append(el('label', { text: '继承的全局规则（取消勾选可仅在本系列关闭）' }));
+      for (const gr of globalRules) {
+        if (!gr?.id) continue;
+        const chk = el('input', {
+          type: 'checkbox', checked: gr.enabled !== false && !projDisabledIds.has(gr.id),
+          disabled: gr.enabled === false, dataset: { projGlobalRule: gr.id },
+          onChange: (e) => { if (e.target.checked) projDisabledIds.delete(gr.id); else projDisabledIds.add(gr.id); },
+        });
+        globalBox.append(el('label', { className: 'check-inline' }, chk, gr.enabled === false ? `${gr.title}（全局已关闭）` : gr.title));
+      }
+      box.append(globalBox);
+    }
+    box.append(el('div', { className: 'row-between' },
+      el('label', { text: '本系列专属规则' }),
+      el('button', {
+        type: 'button', className: 'sm', text: '+ 新增系列规则', disabled: projRules.length >= 10,
+        dataset: { projAddRule: '1' },
+        onClick: () => {
+          projRules.push({
+            id: `prule_${Date.now().toString(36)}_${projRules.length}`,
+            title: '', scope: 'all', enabled: true, builtin: false, source: 'manual', content: '',
+          });
+          renderProjectRulesBox();
+        },
+      }),
+    ));
+    const listEl = el('div', { className: 'craft-rules-list' });
+    if (!projRules.length) {
+      listEl.append(el('p', { className: 'hint', text: '暂无本系列专属规则。' }));
+    } else {
+      projRules.forEach((rule, idx) => {
+        const enableChk = el('input', {
+          type: 'checkbox', checked: rule.enabled !== false,
+          onChange: (e) => { projRules[idx].enabled = e.target.checked; },
+        });
+        const titleInp = el('input', {
+          type: 'text', className: 'field', maxlength: 40, placeholder: '规则标题（不超过 40 字）',
+          value: rule.title || '', onInput: (e) => { projRules[idx].title = e.target.value; },
+        });
+        const scopeSel = el('select', {
+          className: 'field', onChange: (e) => { projRules[idx].scope = e.target.value; },
+        }, ...RULE_SCOPE_OPTS.map(([v, text]) => el('option', { value: v, text })));
+        scopeSel.value = RULE_SCOPE_OPTS.some(([v]) => v === rule.scope) ? rule.scope : 'all';
+        const contentInp = el('textarea', {
+          rows: 2, className: 'field', maxlength: 400, placeholder: '填写本系列专属规则内容…',
+          value: rule.content || '', onInput: (e) => { projRules[idx].content = e.target.value; },
+        });
+        listEl.append(el('div', { className: 'craft-rule-item' },
+          el('div', { className: 'craft-rule-head' },
+            el('label', { className: 'check-inline' }, enableChk, '启用'),
+            el('button', { type: 'button', className: 'sm quiet danger', text: '删除', onClick: () => { projRules.splice(idx, 1); renderProjectRulesBox(); } }),
+          ),
+          el('div', { className: 'craft-rule-meta' }, titleInp, scopeSel),
+          contentInp,
+        ));
+      });
+    }
+    box.append(listEl);
+  }
+
   function openProjectDialog(proj = null) {
     editingProjectId = proj ? proj.id : null;
     $('projectDialogTitle').textContent = proj ? '项目设置' : '新建项目';
@@ -135,6 +208,9 @@ export function createSidebar(cb) {
     $('projectTitlesCount').value = String(c.titles ?? 3);
     $('projectBodiesCount').value = String(c.bodies ?? 3);
     $('projectTagsCount').value = String(c.hashtags ?? 3);
+    projDisabledIds = new Set(Array.isArray(s.disabled_rule_ids) ? s.disabled_rule_ids : []);
+    projRules = Array.isArray(s.craft_rules) ? s.craft_rules.map((r) => ({ ...r })) : [];
+    renderProjectRulesBox();
     $('projectRefsFieldset').hidden = !proj;
     if (proj) refreshProjRefs(proj.id);
     projDlg.showModal();
@@ -231,6 +307,8 @@ export function createSidebar(cb) {
         default_title_display: $('projectTitleDisplay')?.value || '',
         default_subtitle_display: $('projectSubtitleDisplay')?.value || '',
         publication_counts: { titles: clamp('projectTitlesCount'), bodies: clamp('projectBodiesCount'), hashtags: clamp('projectTagsCount') },
+        disabled_rule_ids: [...projDisabledIds],
+        craft_rules: projRules.filter((r) => String(r.title || '').trim() || String(r.content || '').trim()),
       },
     };
     try {

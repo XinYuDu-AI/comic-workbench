@@ -15,8 +15,61 @@ TITLE_DISPLAY_MODES = ("first_page", "every_page", "none")
 SUBTITLE_DISPLAY_MODES = ("page_override", "first_both", "global_only", "none")
 DISCUSSION_FOCUS_MODES: tuple[str, ...] = ("auto", "topic", "research", "structure")
 REASONING_EFFORTS: tuple[str, ...] = ("low", "medium", "high", "xhigh")
+CRAFT_RULE_SCOPES: tuple[str, ...] = ("all", "storyboard_draw", "review")
+CRAFT_RULE_SOURCES: tuple[str, ...] = ("builtin", "manual", "distilled")
+MAX_GLOBAL_CRAFT_RULES = 20
+MAX_PROJECT_CRAFT_RULES = 10
+MAX_DISABLED_RULE_IDS = 40
+_CRAFT_RULE_ID_RE = re.compile(r"\A[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}\Z")
 LEGACY_TITLE_DISPLAY = "every_page"
 LEGACY_SUBTITLE_DISPLAY = "page_override"
+
+DEFAULT_CRAFT_RULES: tuple[dict[str, Any], ...] = (
+    {
+        "id": "builtin_panel_density_aspect",
+        "title": "竖版 3～4 格与设备比例防拉伸",
+        "scope": "all",
+        "enabled": True,
+        "builtin": True,
+        "source": "builtin",
+        "content": (
+            "竖版整页优先安排 3～4 格（最多 5 格时避免连续扁长横格硬塞人物+完整显示器+代码）；"
+            "外接显示器保持约 16:9 正常比例，横向分格通过环境或人物填充两侧，"
+            "或改用正对屏幕的无边框局部特写，严禁把显示器压扁拉长成超宽条。"
+        ),
+    },
+    {
+        "id": "builtin_desk_ergonomics_ots",
+        "title": "电脑工位纵深与越肩不硬画手",
+        "scope": "all",
+        "enabled": True,
+        "builtin": True,
+        "source": "builtin",
+        "content": (
+            "展示电脑或屏幕内容时二选一：①真肩后视角（人坐屏幕正前方，桌面纵深依次为显示器→居中键盘→右侧鼠标）；"
+            "②屏幕局部特写（边框自然出画）。近距离越肩看代码默认将双手与键盘留在画外；"
+            "严禁人贴边侧坐却屏幕正对读者、鼠标放键盘左侧、键盘放屏幕侧面，或只露边缘半个头却伸出正中完整双手。"
+        ),
+    },
+    {
+        "id": "builtin_static_pose_gesture",
+        "title": "单格静态定格与无遮挡互动手势",
+        "scope": "all",
+        "enabled": True,
+        "builtin": True,
+        "source": "builtin",
+        "content": (
+            "单格只写已完成态静态姿势，严禁写「拉椅子坐下」「边打字边转身」等跨瞬间连贯词，"
+            "避免反手拧抓椅背等扭曲姿态；碰拳、击掌、递物等双人互动镜头拉远中景并让前景设备低位避让，"
+            "确保肩、上臂、手肘与手腕连续可见。"
+        ),
+    },
+)
+
+
+def default_craft_rules() -> list[dict[str, Any]]:
+    return [dict(r) for r in DEFAULT_CRAFT_RULES]
+
 
 DEFAULT_SYSTEM_PROMPT = (
     "你是知识漫画创作伙伴，只走原生整页绘制路线。"
@@ -33,12 +86,15 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "draw_concurrency": 3,
     "default_title_display": "first_page",
     "default_subtitle_display": "page_override",
+    "craft_rules": default_craft_rules(),
 }
 
 DEFAULT_PROJECT_SETTINGS: dict[str, Any] = {
     "characters": "", "palette": "", "text_style": "", "default_appendix": False,
     "default_title_display": "", "default_subtitle_display": "",
     "publication_counts": {"titles": 3, "bodies": 3, "hashtags": 3},
+    "disabled_rule_ids": [],
+    "craft_rules": [],
 }
 
 EMPTY_CREATIVE_INTENT: dict[str, Any] = {
@@ -494,3 +550,177 @@ def adopted_pages_fingerprint(adopted_items: list[dict[str, Any]]) -> str:
         for item in adopted_items
     ]
     return sha256_text(stable_json(rows))
+
+
+def validate_craft_rules(
+    raw: Any,
+    *,
+    max_items: int = MAX_GLOBAL_CRAFT_RULES,
+    allow_builtin: bool = True,
+) -> list[dict[str, Any]]:
+    if not isinstance(raw, list):
+        _bad("规则清单必须是列表。")
+    if len(raw) > max_items:
+        _bad(f"规则数量不能超过 {max_items} 条。")
+    out: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for item in raw:
+        if not isinstance(item, dict):
+            _bad("每条规则必须是对象。")
+        title = _str(item, "title", 40, "规则标题", req=True)
+        content = _str(item, "content", 400, "规则内容", req=True)
+        raw_scope = item.get("scope", "all")
+        if not isinstance(raw_scope, str) or raw_scope.strip() not in CRAFT_RULE_SCOPES:
+            _bad("规则适用阶段只能是 all、storyboard_draw 或 review。")
+        scope = raw_scope.strip()
+        enabled = item.get("enabled", True)
+        if not isinstance(enabled, bool):
+            _bad("规则开关必须是布尔值。")
+        builtin_raw = item.get("builtin", False)
+        if not isinstance(builtin_raw, bool):
+            _bad("规则 builtin 标记必须是布尔值。")
+        builtin = builtin_raw if allow_builtin else False
+        raw_source = item.get("source", "builtin" if builtin else "manual")
+        if not isinstance(raw_source, str) or raw_source.strip() not in CRAFT_RULE_SOURCES:
+            _bad("规则来源只能是 builtin、manual 或 distilled。")
+        source = raw_source.strip()
+        if not allow_builtin and source == "builtin":
+            source = "manual"
+        raw_id = item.get("id", "")
+        if not isinstance(raw_id, str):
+            _bad("规则编号必须是文字。")
+        rid = raw_id.strip()
+        if not rid:
+            rid = f"rule_{sha256_text(f'{title}|{content}')[:12]}"
+        elif not _CRAFT_RULE_ID_RE.fullmatch(rid):
+            _bad("规则编号格式无效。")
+        if rid in seen_ids:
+            _bad(f"规则编号「{rid}」重复。")
+        seen_ids.add(rid)
+        out.append({
+            "id": rid,
+            "title": title,
+            "scope": scope,
+            "enabled": enabled,
+            "builtin": builtin,
+            "source": source,
+            "content": content,
+        })
+    return out
+
+
+def validate_disabled_rule_ids(raw: Any) -> list[str]:
+    if not isinstance(raw, list):
+        _bad("项目禁用规则列表必须是数组。")
+    if len(raw) > MAX_DISABLED_RULE_IDS:
+        _bad(f"项目禁用规则不能超过 {MAX_DISABLED_RULE_IDS} 条。")
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str):
+            _bad("项目禁用规则编号必须是文字。")
+        rid = item.strip()
+        if not rid:
+            continue
+        if not _CRAFT_RULE_ID_RE.fullmatch(rid):
+            _bad("项目禁用规则编号格式无效。")
+        if rid not in seen:
+            seen.add(rid)
+            out.append(rid)
+    return out
+
+
+def normalize_project_settings(raw: Any) -> dict[str, Any]:
+    """Safely parse project settings JSON string or dict into a fresh normalized dict."""
+    base: dict[str, Any] = {
+        **DEFAULT_PROJECT_SETTINGS,
+        "publication_counts": dict(DEFAULT_PROJECT_SETTINGS["publication_counts"]),
+        "disabled_rule_ids": [],
+        "craft_rules": [],
+    }
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw) if raw else {}
+        except (TypeError, ValueError):
+            parsed = {}
+    elif isinstance(raw, dict):
+        parsed = raw
+    else:
+        parsed = {}
+    if not isinstance(parsed, dict):
+        return base
+    out: dict[str, Any] = {
+        **base,
+        **{
+            k: v
+            for k, v in parsed.items()
+            if k in base and k not in ("publication_counts", "disabled_rule_ids", "craft_rules")
+        },
+    }
+    if not isinstance(out.get("default_title_display"), str) or out["default_title_display"] not in ("", *TITLE_DISPLAY_MODES):
+        out["default_title_display"] = ""
+    if not isinstance(out.get("default_subtitle_display"), str) or out["default_subtitle_display"] not in ("", *SUBTITLE_DISPLAY_MODES):
+        out["default_subtitle_display"] = ""
+    if isinstance(counts := parsed.get("publication_counts"), dict):
+        out["publication_counts"] = {
+            k: counts[k] if type(counts.get(k)) is int and 1 <= counts[k] <= 6 else base["publication_counts"][k]
+            for k in ("titles", "bodies", "hashtags")
+        }
+    if "disabled_rule_ids" in parsed:
+        try:
+            out["disabled_rule_ids"] = validate_disabled_rule_ids(parsed["disabled_rule_ids"])
+        except ValueError:
+            out["disabled_rule_ids"] = []
+    if "craft_rules" in parsed:
+        try:
+            out["craft_rules"] = validate_craft_rules(
+                parsed["craft_rules"], max_items=MAX_PROJECT_CRAFT_RULES, allow_builtin=False
+            )
+        except ValueError:
+            out["craft_rules"] = []
+    return out
+
+
+def _rule_matches_stage(scope: str, stage: str) -> bool:
+    if stage == "all":
+        return True
+    if stage in ("storyboard", "image", "storyboard_draw"):
+        return scope in ("all", "storyboard_draw")
+    if stage == "review":
+        return scope in ("all", "review")
+    return True
+
+
+def resolve_craft_rules(
+    global_rules: Any,
+    project_settings: dict[str, Any] | None = None,
+    *,
+    stage: str = "all",
+) -> list[dict[str, Any]]:
+    """Merge enabled global rules (excluding project-disabled IDs) with enabled project rules for one stage."""
+    ps = project_settings if isinstance(project_settings, dict) else {}
+    disabled = {
+        str(x).strip()
+        for x in (ps.get("disabled_rule_ids") or ())
+        if isinstance(x, str) and x.strip()
+    }
+    out: list[dict[str, Any]] = []
+    if isinstance(global_rules, (list, tuple)):
+        for rule in global_rules:
+            if not isinstance(rule, dict) or not rule.get("enabled", True):
+                continue
+            rid = str(rule.get("id") or "").strip()
+            if rid and rid in disabled:
+                continue
+            scope = str(rule.get("scope") or "all").strip() or "all"
+            if _rule_matches_stage(scope, stage):
+                out.append(dict(rule))
+    proj_rules = ps.get("craft_rules") or ()
+    if isinstance(proj_rules, (list, tuple)):
+        for rule in proj_rules:
+            if not isinstance(rule, dict) or not rule.get("enabled", True):
+                continue
+            scope = str(rule.get("scope") or "all").strip() or "all"
+            if _rule_matches_stage(scope, stage):
+                out.append(dict(rule))
+    return out

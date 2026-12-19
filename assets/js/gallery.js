@@ -621,8 +621,24 @@ export function createGallery(cb) {
     const bar = findWorkReviewLive();
     if (!bar) return;
     const msgEl = findDesc(bar, (n) => hasCls(n, 'page-live-msg')), secEl = findDesc(bar, (n) => hasCls(n, 'chat-activity-elapsed'));
+    const stopBtn = findDesc(bar, (n) => n.dataset?.stopWorkReview === '1');
     if (msgEl) msgEl.textContent = `整篇成稿复核：${workReviewState.message}`;
     if (secEl) secEl.textContent = `已用 ${Math.max(0, Math.floor((Date.now() - workReviewState.startedAt) / 1000))}s`;
+    if (stopBtn) {
+      stopBtn.disabled = Boolean(workReviewState.stopping);
+      stopBtn.textContent = workReviewState.stopping ? '停止中…' : '停止';
+    }
+  }
+  async function handleStopWorkReview() {
+    if (!workId || !workReviewState || workReviewState.stopping) return;
+    const boundWorkId = workId;
+    workReviewState.stopping = true; syncWorkReviewBar();
+    try {
+      await api('POST', `/api/works/${encodeURIComponent(boundWorkId)}/chat-ops/cancel`, { kind: 'work_review' });
+    } catch (err) {
+      if (workReviewState?.workId === boundWorkId) { workReviewState.stopping = false; syncWorkReviewBar(); }
+      cb.onNotify(err.message, 'error');
+    }
   }
   function updateChatProgress(payload) {
     if (!payload || payload.kind !== 'work_review' || !workReviewState) return;
@@ -643,14 +659,16 @@ export function createGallery(cb) {
     if (!workId || reviewingWorks.has(workId) || !pages.some((p) => p.adopted_candidate_id)) return;
     const boundWorkId = workId, adoptedCount = pages.filter((p) => p.adopted_candidate_id).length;
     workReviewDismissed = false; reviewingWorks.add(boundWorkId); stopWorkReview();
-    workReviewState = { workId: boundWorkId, message: `正在审阅 ${adoptedCount} 张已采用成稿并核对整篇一致性…`, startedAt: Date.now() };
+    workReviewState = { workId: boundWorkId, message: `正在审阅 ${adoptedCount} 张已采用成稿并核对整篇一致性…`, startedAt: Date.now(), stopping: false, restored: false };
     workReviewTimer = setInterval(syncWorkReviewBar, 1000);
     workReviewTimer?.unref?.();
     drawUI();
     try {
       const res = await api('POST', `/api/works/${encodeURIComponent(boundWorkId)}/work-review/run`, { force: Boolean(force) });
       if (workId !== boundWorkId) return;
-      workReview = res; lastWorkReviewId = res?.id || ''; workReviewDismissed = false; stopWorkReview();
+      stopWorkReview();
+      if (res?.stopped) { cb.onNotify('已停止整篇成稿复核。', 'info'); return; }
+      workReview = res; lastWorkReviewId = res?.id || ''; workReviewDismissed = false;
       if (res?.reused) cb.onNotify('已复用当前分镜、意图与采用版本对应的有效成稿复核结论（如需重新核查可点「重新复核」）。', 'info');
       else { cb.onNotify('整篇成稿复核已完成。', 'good'); await cb.onRefreshWork(); }
     } catch (err) {
@@ -666,7 +684,13 @@ export function createGallery(cb) {
     if (!workReviewState || workReviewState.workId !== workId) return null;
     return el('div', { className: 'page-live-bar', role: 'status', dataset: { workReviewLive: '1' } },
       el('div', { className: 'page-live-info' }, el('span', { className: 'pulse-dot', 'aria-hidden': 'true' }), el('span', { className: 'page-live-msg', text: `整篇成稿复核：${workReviewState.message}` })),
-      el('span', { className: 'chat-activity-elapsed', text: `已用 ${Math.max(0, Math.floor((Date.now() - workReviewState.startedAt) / 1000))}s` }),
+      el('div', { className: 'page-live-actions' },
+        el('span', { className: 'chat-activity-elapsed', text: `已用 ${Math.max(0, Math.floor((Date.now() - workReviewState.startedAt) / 1000))}s` }),
+        el('button', {
+          type: 'button', className: 'sm danger', text: workReviewState.stopping ? '停止中…' : '停止',
+          disabled: Boolean(workReviewState.stopping), dataset: { stopWorkReview: '1' }, onClick: handleStopWorkReview,
+        }),
+      ),
     );
   }
 
@@ -938,6 +962,22 @@ export function createGallery(cb) {
       }
     }
     for (const pk of [...progressByPage.keys()]) if (!busyPages.has(pk)) progressByPage.delete(pk);
+    const ops = Array.isArray(detail?.active_chat_ops) ? detail.active_chat_ops : [];
+    const wrOp = ops.find((o) => o?.kind === 'work_review');
+    if (wrOp && !reviewingWorks.has(workId)) {
+      const startedMs = Date.parse(wrOp.started_at || '') || Date.now();
+      if (!workReviewState || workReviewState.workId !== workId || !workReviewState.restored) {
+        stopWorkReview();
+        workReviewState = { workId, message: wrOp.message || '正在审阅已采用成稿…', startedAt: startedMs, stopping: Boolean(wrOp.stopping), restored: true };
+        workReviewTimer = setInterval(syncWorkReviewBar, 1000);
+        workReviewTimer?.unref?.();
+      } else {
+        workReviewState.stopping = Boolean(wrOp.stopping);
+        if (wrOp.message) workReviewState.message = wrOp.message;
+      }
+    } else if (!wrOp && workReviewState?.restored) {
+      stopWorkReview();
+    }
     drawUI(switched);
   }
 

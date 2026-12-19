@@ -290,12 +290,18 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                 return (lambda p: app.chat.edit_message(wid, _parse_msg_id(mid), _req_str(p, "text"), discussion_focus=_opt_str(p, "discussion_focus", ""))), MAX_BODY, False
             case ["api", "works", wid, "discussion", "cancel"]:
                 return (lambda _p: app.chat.cancel_discussion(wid)), MAX_BODY, True
+            case ["api", "works", wid, "chat-ops", "cancel"]:
+                return (lambda p: app.chat.cancel_operation(wid, kind=_opt_str(p, "kind", ""))), MAX_BODY, True
+            case ["api", "craft-rules"]:
+                return (lambda p: app.library.add_craft_rule(_opt_str(p, "target", "global"), _req_str(p, "title"), _req_str(p, "content"), scope=_opt_str(p, "scope", "all"), project_id=_opt_str(p, "project_id", None), source=_opt_str(p, "source", "distilled"))), MAX_BODY, False
             case ["api", "works", wid, "intent", "extract"]:
                 return (lambda p: app.chat.extract_intent(wid, _opt_str(p, "instruction", ""))), MAX_BODY, True
             case ["api", "works", wid, "intent", "restore"]:
                 return (lambda p: app.chat.restore_intent(wid, p["revision"] if "revision" in p and type(p["revision"]) is int else _bad("参数 revision 必须是整数。"))), MAX_BODY, False
             case ["api", "works", wid, "storyboard", "generate"]:
                 return (lambda p: app.chat.generate_storyboard(wid, _opt_str(p, "instruction", ""))), MAX_BODY, True
+            case ["api", "works", wid, "storyboard", "restore"]:
+                return (lambda p: app.chat.restore_storyboard(wid, p["revision"] if "revision" in p and type(p["revision"]) is int else _bad("参数 revision 必须是整数。"))), MAX_BODY, False
             case ["api", "works", wid, "storyboard", "pages", pk, "rewrite"]:
                 return (lambda p: app.chat.rewrite_page(wid, pk, _req_str(p, "instruction"))), MAX_BODY, False
             case ["api", "works", wid, "narrative-review", "run"]:

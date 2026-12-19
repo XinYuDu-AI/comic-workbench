@@ -2470,6 +2470,80 @@ class TestV1PipelineAndApp(unittest.TestCase):
         finally:
             app.close()
 
+    def test_snapshot_freezes_craft_rules_across_mid_flight_settings_edit(self) -> None:
+        spec = _sample_spec()
+        draw_prompts: list[str] = []
+        review_prompts: list[str] = []
+        img_started = threading.Event()
+        img_gate = threading.Event()
+
+        def handler(req: ExecutionRequest, _on_event: Callable[[dict[str, Any]], None]) -> ExecutionResult:
+            if req.operation == "image":
+                draw_prompts.append(req.prompt)
+                img_started.set()
+                img_gate.wait(timeout=5.0)
+                out = req.work_dir / "frozen.png"
+                out.write_bytes(_png_bytes((60, 120, 180)))
+                return ExecutionResult(text="ok", artifacts=[out], capabilities={"image"}, image_attempts=1)
+            if req.operation == "text_read":
+                return ExecutionResult(text=_blind_blocks_from_spec(spec, req.work_dir.name))
+            if req.operation == "review":
+                review_prompts.append(req.prompt)
+                return ExecutionResult(text=json.dumps({
+                    "verdict": "pass",
+                    "summary": "ok",
+                    "dimensions": {
+                        "meaning": {"status": "pass", "detail": "ok"},
+                        "reference": {"status": "pass", "detail": "ok"},
+                        "composition": {"status": "pass", "detail": "ok"},
+                        "intent": {"status": "pass", "detail": "ok"},
+                        "clarity": {"status": "pass", "detail": "ok"},
+                    },
+                    "issues": [],
+                }, ensure_ascii=False))
+            raise AssertionError(f"Unexpected op: {req.operation}")
+
+        app = WorkbenchApp(self.root / "data_craft_snapshot", backend=ScriptedBackend(handler))
+        try:
+            s0 = app.library.get_settings()
+            app.library.update_settings({
+                "revision": s0["revision"],
+                "enable_visual_review": True,
+                "craft_rules": [
+                    *s0["craft_rules"],
+                    {"id": "snap_draw_rule", "title": "快照绘图规则A", "scope": "storyboard_draw", "enabled": True, "builtin": False, "source": "manual", "content": "必须保留最初的绘图标注。"},
+                    {"id": "snap_rev_rule", "title": "快照复核规则A", "scope": "review", "enabled": True, "builtin": False, "source": "manual", "content": "必须保留最初的复核标注。"},
+                ],
+            })
+            work = app.library.create_work("规则快照冻结")
+            wid = work["id"]
+            app.chat.save_storyboard(wid, spec)
+            job = app.pipeline.start_draw(wid, page_keys=["p1"], request_id="snap-rule-1")
+            self.assertTrue(img_started.wait(timeout=3.0))
+            # Mutate global rules mid-flight while image drawing is running
+            s1 = app.library.get_settings()
+            app.library.update_settings({
+                "revision": s1["revision"],
+                "craft_rules": [
+                    {"id": "late_rule", "title": "中途新增规则B", "scope": "all", "enabled": True, "builtin": False, "source": "manual", "content": "不应污染已启动任务。"},
+                ],
+            })
+            img_gate.set()
+            self.assertTrue(app.pipeline.wait_active(timeout=5.0))
+            done_job = app.pipeline.get_job(job["id"])
+            self.assertEqual(done_job["status"], "completed")
+            snap = done_job["snapshot"]
+            self.assertIn("snap_draw_rule", {r["id"] for r in snap["craft_rules_draw"]})
+            self.assertIn("snap_rev_rule", {r["id"] for r in snap["craft_rules_review"]})
+            self.assertNotIn("late_rule", {r["id"] for r in snap["craft_rules_review"]})
+            self.assertIn("快照绘图规则A", draw_prompts[0])
+            self.assertNotIn("中途新增规则B", draw_prompts[0])
+            self.assertIn("快照复核规则A", review_prompts[0])
+            self.assertNotIn("中途新增规则B", review_prompts[0])
+        finally:
+            img_gate.set()
+            app.close()
+
     def test_ast_import_dag_and_line_limits(self) -> None:
         pipe_path = PKG_ROOT / "comic_workbench" / "pipeline.py"
         app_path = PKG_ROOT / "comic_workbench" / "app.py"

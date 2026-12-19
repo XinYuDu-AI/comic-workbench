@@ -183,6 +183,7 @@ class WorkbenchApp:
             "export_fingerprint": self.export.export_fingerprint(work_id),
             "active_job": active_job,
             "active_jobs": active_jobs,
+            "active_chat_ops": self.chat.active_ops(work_id),
             "busy_pages": busy_pages,
             "pending_interactions": pending,
         }

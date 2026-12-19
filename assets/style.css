@@ -500,6 +500,13 @@ legend { font-weight: 600; padding: 0 6px; font-size: 13px; }
 .pub-option-text { white-space: pre-wrap; font-size: 13.5px; }
 .pub-preview { white-space: pre-wrap; padding: 12px; border-radius: 8px; background: var(--surface); border: 1px solid var(--line); font-size: 13.5px; line-height: 1.75; }
 
+.craft-rules-list { display: flex; flex-direction: column; gap: 8px; margin: 8px 0; }
+.craft-rule-item { border: 1px solid var(--line); border-radius: 8px; padding: 9px 11px; background: var(--surface); display: flex; flex-direction: column; gap: 6px; }
+.craft-rule-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.craft-rule-meta { display: grid; grid-template-columns: minmax(0, 1fr) 150px; gap: 8px; }
+.rule-suggestion-card { margin-top: 8px; padding: 10px 12px; border-radius: 9px; border: 1px solid #c9d8e8; background: var(--surface); display: flex; flex-direction: column; gap: 7px; font-size: 13px; }
+.rule-suggestion-head, .rule-suggestion-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+
 .check-row { display: flex; align-items: center; gap: 7px; margin: 8px 0; color: var(--ink); cursor: pointer; }
 .check-inline { display: inline-flex; align-items: center; gap: 5px; margin: 0; font-size: 12.5px; color: var(--ink); cursor: pointer; white-space: nowrap; }
 .page-draw-check { padding: 2px 7px; border-radius: 7px; border: 1px solid var(--line); background: var(--surface); }
@@ -554,6 +561,7 @@ dialog.lightbox:not([open]) { display: none; }
   .sb-meta-grid, .sb-page-meta { grid-template-columns: minmax(0, 1fr); }
   .dialogue-row, .char-row { grid-template-columns: minmax(0, 1fr); }
   .counts-row { grid-template-columns: minmax(0, 1fr); }
+  .craft-rule-meta { grid-template-columns: minmax(0, 1fr); }
   .compose-controls select { max-width: min(170px, 100%); }
   .msg-img-thumb { width: 104px; height: 84px; }
   .reader-stream { max-width: 100%; gap: 12px; }

@@ -1171,7 +1171,7 @@ class TestChatAndExportServices(BaseServiceTest):
         chat.send_message(wid, "聊聊三次握手", task_id="task-disc-plain")
         self.assertEqual(
             [ev for ev, _ in self.events],
-            ["chat.progress", "chat.delta", "chat.progress", "chat.delta", "chat.done"],
+            ["chat.op.started", "chat.progress", "chat.delta", "chat.progress", "chat.delta", "chat.done", "chat.op.finished"],
         )
         disc_prog = [pl for ev, pl in self.events if ev == "chat.progress"]
         self.assertEqual(disc_prog, [
@@ -1188,7 +1188,7 @@ class TestChatAndExportServices(BaseServiceTest):
         # 2. generate_storyboard emits backend progress + phase="saving" BEFORE storyboard.updated
         self.events.clear()
         sb = chat.generate_storyboard(wid, "生成两页分镜", task_id="task-sb-1")
-        self.assertEqual([ev for ev, _ in self.events], ["chat.progress", "chat.progress", "storyboard.updated"])
+        self.assertEqual([ev for ev, _ in self.events], ["chat.op.started", "chat.progress", "chat.progress", "storyboard.updated", "chat.op.finished"])
         sb_prog = [pl for ev, pl in self.events if ev == "chat.progress"]
         self.assertEqual(sb_prog, [
             {
@@ -1207,9 +1207,9 @@ class TestChatAndExportServices(BaseServiceTest):
         with self.assertRaises(ExecutionError):
             chat.generate_storyboard(wid, "触发校验失败")
         fail_tid = backend.requests[-1].task_id
-        self.assertEqual([ev for ev, _ in self.events], ["chat.progress"])
-        self.assertEqual(self.events[0][1]["task_id"], fail_tid)
-        self.assertEqual(self.events[0][1]["phase"], "tool")
+        self.assertEqual([ev for ev, _ in self.events], ["chat.op.started", "chat.progress", "chat.op.finished"])
+        self.assertEqual(self.events[1][1]["task_id"], fail_tid)
+        self.assertEqual(self.events[1][1]["phase"], "tool")
         fail_next_storyboard = False
 
         # 1b. Attached-candidate send_message resolves attached page_key (even when page_key arg omitted)
@@ -1228,7 +1228,7 @@ class TestChatAndExportServices(BaseServiceTest):
         self.events.clear()
         rw = chat.rewrite_page(wid, "p2", "精简第2页台词", task_id="task-rw-p2")
         self.assertEqual(rw["summary"], "精简了第2页台词")
-        self.assertEqual([ev for ev, _ in self.events], ["chat.progress", "chat.progress", "storyboard.updated"])
+        self.assertEqual([ev for ev, _ in self.events], ["chat.op.started", "chat.progress", "chat.progress", "storyboard.updated", "chat.op.finished"])
         rw_prog = [pl for ev, pl in self.events if ev == "chat.progress"]
         self.assertEqual(rw_prog, [
             {
@@ -1244,7 +1244,7 @@ class TestChatAndExportServices(BaseServiceTest):
         # 4. generate_publication emits backend progress + phase="saving" BEFORE publication.updated
         self.events.clear()
         chat.generate_publication(wid, requirements="简短有力", task_id="task-pub-1")
-        self.assertEqual([ev for ev, _ in self.events], ["chat.progress", "chat.progress", "publication.updated"])
+        self.assertEqual([ev for ev, _ in self.events], ["chat.op.started", "chat.progress", "chat.progress", "publication.updated", "chat.op.finished"])
         pub_prog = [pl for ev, pl in self.events if ev == "chat.progress"]
         self.assertEqual(pub_prog, [
             {
@@ -1263,10 +1263,10 @@ class TestChatAndExportServices(BaseServiceTest):
         with self.assertRaises(ExecutionError):
             chat.generate_publication(wid, requirements="触发校验失败")
         fail_pub_tid = backend.requests[-1].task_id
-        self.assertEqual([ev for ev, _ in self.events], ["chat.progress"])
-        self.assertEqual(self.events[0][1]["task_id"], fail_pub_tid)
-        self.assertEqual(self.events[0][1]["kind"], "publication")
-        self.assertEqual(self.events[0][1]["phase"], "thinking")
+        self.assertEqual([ev for ev, _ in self.events], ["chat.op.started", "chat.progress", "chat.op.finished"])
+        self.assertEqual(self.events[1][1]["task_id"], fail_pub_tid)
+        self.assertEqual(self.events[1][1]["kind"], "publication")
+        self.assertEqual(self.events[1][1]["phase"], "thinking")
         fail_next_publication = False
 
     def test_publication_context_history_filtering_anti_ai_and_title_angle(self) -> None:
@@ -1839,9 +1839,9 @@ class TestChatAndExportServices(BaseServiceTest):
         # Zero DB mutation & zero intent.updated event
         self.assertEqual(chat.get_intent(wid_a)["revision"], 3)
         self.assertEqual(chat.get_intent(wid_a)["intent"], v1["intent"])
-        self.assertEqual([ev for ev, _ in self.events], ["chat.progress"])
-        self.assertEqual(self.events[0][1]["kind"], "intent")
-        self.assertEqual(self.events[0][1]["task_id"], "task-intent-1")
+        self.assertEqual([ev for ev, _ in self.events], ["chat.op.started", "chat.progress", "chat.op.finished"])
+        self.assertEqual(self.events[1][1]["kind"], "intent")
+        self.assertEqual(self.events[1][1]["task_id"], "task-intent-1")
 
         # 6. Full-flow prompt anchoring: discussion, storyboard, page_rewrite, publication
         backend.requests.clear()
@@ -2694,6 +2694,164 @@ class TestChatAndExportServices(BaseServiceTest):
         self.assertTrue(box["res"]["stopped"])
         self.assertIsNone(box["res"]["assistant_message"])
         self.assertEqual(chat.cancel_discussion(wid), {"cancelled": False, "task_id": ""})
+
+    def test_unified_chat_op_cancel_across_lifecycle_storyboard_restore_and_craft_rules(self) -> None:
+        proj = self.library.create_project("规则测试系列")
+        work = self.library.create_work("全链路取消与回滚", proj["id"])
+        wid = work["id"]
+        spec_v1 = _sample_spec()
+        spec_v2 = {
+            **spec_v1,
+            "subtitle": "第二版副标题",
+            "pages": [
+                {**spec_v1["pages"][0], "purpose": "改写后的第1页目标"},
+                spec_v1["pages"][1],
+            ],
+        }
+        png_bytes = _make_img(color=(40, 90, 140))
+
+        block_ev = threading.Event()
+        started_ev = threading.Event()
+        gate_target: dict[str, str] = {"match": ""}
+        cancelled_ids: set[str] = set()
+
+        def maybe_block(label: str, req: ExecutionRequest) -> None:
+            if gate_target["match"] == label:
+                started_ev.set()
+                block_ev.wait(timeout=5.0)
+                if req.task_id in cancelled_ids:
+                    raise InterruptedError()
+
+        def handle(req: ExecutionRequest, _on_event: Callable[[dict], None]) -> ExecutionResult:
+            op = req.operation
+            props = (req.output_schema or {}).get("properties") or {}
+            if op == "storyboard":
+                if "intent" in props:
+                    maybe_block("intent", req)
+                    return ExecutionResult(text=json.dumps({"intent": {"thesis": "新观点"}, "note": "ok"}, ensure_ascii=False))
+                if "summary" in props:
+                    maybe_block("rewrite", req)
+                    return ExecutionResult(text=json.dumps({"page": spec_v2["pages"][0], "summary": "改写完成"}, ensure_ascii=False))
+                maybe_block("storyboard", req)
+                return ExecutionResult(text=json.dumps(spec_v1, ensure_ascii=False))
+            if op == "publication":
+                maybe_block("publication", req)
+                return ExecutionResult(text=json.dumps({
+                    "titles": [{"angle": "实操", "text": "标题"}],
+                    "bodies": [{"angle": "实操", "text": "正文"}],
+                    "hashtags": [{"text": "#漫画"}],
+                }, ensure_ascii=False))
+            if op == "review":
+                if "perceived_story" in props:
+                    maybe_block("narrative_blind", req)
+                    return ExecutionResult(text=json.dumps({
+                        "perceived_story": "故事概要", "opening_question": "问题", "question_answered": "yes",
+                        "answer_evidence": "证据", "confusing_jumps": [], "missing_links": [],
+                        "without_slogan_clear": "yes", "without_slogan_note": "清晰",
+                        "reader_takeaway": "收获", "drop_off_pages": [],
+                    }, ensure_ascii=False))
+                if "narrative_coherence_summary" in props:
+                    maybe_block("narrative_editorial", req)
+                    return ExecutionResult(text=json.dumps({
+                        "verdict": "pass", "narrative_coherence": "pass", "narrative_coherence_summary": "连贯",
+                        "intent_alignment": "pass", "intent_alignment_summary": "一致",
+                        "summary": "通过", "strengths": ["清晰"], "issues": [],
+                    }, ensure_ascii=False))
+                if "visual_consistency" in props:
+                    maybe_block("work_review", req)
+                    return ExecutionResult(text=json.dumps({
+                        "verdict": "pass", "summary": "整篇通过", "visual_consistency": "pass",
+                        "visual_consistency_summary": "一致", "text_readability": "pass",
+                        "text_readability_summary": "清晰", "narrative_flow": "pass",
+                        "narrative_flow_summary": "流畅", "issues": [],
+                    }, ensure_ascii=False))
+            raise AssertionError(f"Unexpected op: {op}")
+
+        backend = FakeBackend(handle)
+        orig_cancel = backend.cancel
+
+        def tracked_cancel(tid: str) -> None:
+            cancelled_ids.add(tid)
+            orig_cancel(tid)
+            block_ev.set()
+
+        backend.cancel = tracked_cancel  # type: ignore[method-assign]
+        chat = ChatService(self.db, backend, emit=self.emit)
+
+        # Save initial storyboard rev 1, insert adopted candidate on p1, then save rev 2
+        sb1 = chat.save_storyboard(wid, spec_v1)
+        cid_p1 = _insert_candidate(self.db, wid, "p1", png_bytes, page_manuscript_sha256(sb1["spec"], "p1"))
+        with self.db.transaction():
+            self.db.execute(
+                "UPDATE pages SET adopted_candidate_id = ?, adopted_at = ? WHERE work_id = ? AND page_key = 'p1'",
+                (cid_p1, now_iso(), wid),
+            )
+        sb2 = chat.save_storyboard(wid, spec_v2)
+        self.assertEqual(sb2["revision"], 2)
+        self.assertEqual([h["revision"] for h in chat.get_storyboard(wid)["history"]], [2, 1])
+
+        # Helper to run one op in background and cancel it cleanly
+        def assert_cancels(label: str, expected_kind: str, fn: Callable[[], dict[str, Any]]) -> None:
+            block_ev.clear()
+            started_ev.clear()
+            gate_target["match"] = label
+            out: dict[str, Any] = {}
+            th = threading.Thread(target=lambda: out.update(res=fn()))
+            th.start()
+            self.assertTrue(started_ev.wait(timeout=3.0), f"{label} did not start")
+            ops_now = chat.active_ops(wid)
+            self.assertTrue(any(o["kind"] == expected_kind for o in ops_now), ops_now)
+            cancel_res = chat.cancel_operation(wid, kind=expected_kind)
+            self.assertTrue(cancel_res["cancelled"], f"cancel failed for {label}")
+            th.join(timeout=5.0)
+            self.assertFalse(th.is_alive(), f"{label} hung on cancel")
+            self.assertEqual(out["res"].get("stopped"), True)
+            self.assertEqual(out["res"].get("kind"), expected_kind)
+            self.assertEqual(chat.active_ops(wid), [])
+
+        assert_cancels("storyboard", "storyboard", lambda: chat.generate_storyboard(wid, "重生成"))
+        self.assertEqual(chat.get_storyboard(wid)["revision"], 2)
+        assert_cancels("rewrite", "rewrite", lambda: chat.rewrite_page(wid, "p1", "再改"))
+        self.assertEqual(chat.get_storyboard(wid)["revision"], 2)
+        assert_cancels("intent", "intent", lambda: chat.extract_intent(wid, "提炼"))
+        self.assertEqual(chat.get_intent(wid)["revision"], 0)
+        assert_cancels("publication", "publication", lambda: chat.generate_publication(wid, requirements="写文案"))
+        self.assertEqual(self.db.query_all("SELECT work_id FROM publications WHERE work_id = ?", (wid,)), [])
+        assert_cancels("narrative_blind", "narrative_review", lambda: chat.run_narrative_review(wid, force=True))
+        assert_cancels("narrative_editorial", "narrative_review", lambda: chat.run_narrative_review(wid, force=True))
+        assert_cancels("work_review", "work_review", lambda: chat.run_work_review(wid, force=True))
+        self.assertEqual(chat.cancel_operation(wid), {"cancelled": False, "kinds": [], "task_ids": []})
+
+        # Restore storyboard rev 1 -> creates rev 3, keeps adopted candidate row intact
+        restored = chat.restore_storyboard(wid, 1)
+        self.assertEqual(restored["revision"], 3)
+        self.assertEqual(restored["spec"]["subtitle"], spec_v1["subtitle"])
+        adopted_rows = self.db.query_all("SELECT adopted_candidate_id FROM pages WHERE work_id = ? AND page_key = 'p1'", (wid,))
+        self.assertEqual(adopted_rows[0]["adopted_candidate_id"], cid_p1)
+
+        # Craft rules: add global, dedup + re-enable, add project, reset built-ins preserving custom
+        g1 = self.library.add_craft_rule("global", "避免超宽屏幕", "显示器保持 16:9 正常比例。", scope="storyboard_draw", source="distilled")
+        self.assertTrue(g1["added"])
+        self.assertFalse(g1["duplicate"])
+        g_dup = self.library.add_craft_rule("global", "避免超宽屏幕", "显示器保持 16:9 正常比例。", scope="storyboard_draw", source="distilled")
+        self.assertFalse(g_dup["added"])
+        self.assertTrue(g_dup["duplicate"])
+        s_now = self.library.get_settings()
+        disabled_list = [{**r, "enabled": False} if r["id"] == g1["rule"]["id"] else r for r in s_now["craft_rules"]]
+        s_upd = self.library.update_settings({"revision": s_now["revision"], "craft_rules": disabled_list})
+        g_re = self.library.add_craft_rule("global", "避免超宽屏幕", "显示器保持 16:9 正常比例。", scope="storyboard_draw", source="distilled")
+        self.assertTrue(g_re["duplicate"])
+        self.assertTrue(g_re["rule"]["enabled"])
+        s_now = self.library.get_settings()
+        s_reset = self.library.update_settings({"revision": s_now["revision"], "reset_craft_rules": True})
+        reset_ids = {r["id"] for r in s_reset["craft_rules"]}
+        self.assertTrue({"builtin_panel_density_aspect", "builtin_desk_ergonomics_ots", "builtin_static_pose_gesture"} <= reset_ids)
+        self.assertIn(g1["rule"]["id"], reset_ids)
+        self.assertGreater(s_reset["revision"], s_upd["revision"])
+
+        p_add = self.library.add_craft_rule("project", "猫咪配色", "白袜保持橘白条纹。", scope="review", project_id=proj["id"], source="distilled")
+        self.assertTrue(p_add["added"])
+        self.assertEqual(len(self.library.get_project(proj["id"])["settings"]["craft_rules"]), 1)
 
 
 class TestImportDAG(unittest.TestCase):

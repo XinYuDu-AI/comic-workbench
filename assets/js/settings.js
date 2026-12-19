@@ -17,12 +17,26 @@ const SUBTITLE_OPTS = [
   ['global_only', '每页只印整篇副标题'],
   ['none', '不印副标题'],
 ];
+const RULE_SCOPE_OPTS = [
+  ['all', '全流程（分镜+绘制+复核）'],
+  ['storyboard_draw', '仅分镜与绘制'],
+  ['review', '仅视觉复核'],
+];
+const cloneRules = (list) => (Array.isArray(list) ? list.map((r) => ({
+  id: String(r?.id || ''),
+  title: String(r?.title || ''),
+  scope: RULE_SCOPE_OPTS.some(([v]) => v === r?.scope) ? r.scope : 'all',
+  enabled: r?.enabled !== false,
+  builtin: Boolean(r?.builtin),
+  source: String(r?.source || (r?.builtin ? 'builtin' : 'manual')),
+  content: String(r?.content || ''),
+})) : []);
 const normOpt = (val, opts, fallback) => (opts.some(([v]) => v === val) ? val : fallback);
 
 export function createSettings(cb) {
   const dlg = document.getElementById('settingsDialog');
   let currentSettings = null, draft = null, currentConn = null, currentRuntime = null;
-  let models = [], probing = false, saving = false, errMsg = '';
+  let models = [], probing = false, saving = false, errMsg = '', rulesOpen = false;
 
   const toDraft = (s = {}) => {
     const rawConc = Number(s.draw_concurrency);
@@ -34,6 +48,7 @@ export function createSettings(cb) {
       default_title_display: normOpt(s.default_title_display, TITLE_OPTS, 'first_page'),
       default_subtitle_display: normOpt(s.default_subtitle_display, SUBTITLE_OPTS, 'page_override'),
       codex_path: s.codex_path || '',
+      craft_rules: cloneRules(s.craft_rules),
     };
   };
 
@@ -117,10 +132,98 @@ export function createSettings(cb) {
       currentConn?.message ? `连接说明：${currentConn.message}` : '',
     ].filter(Boolean).join('\n');
 
+    const rulesList = el('div', { className: 'craft-rules-list', dataset: { settingsRulesList: '1' } });
+    const ruleItems = Array.isArray(s.craft_rules) ? s.craft_rules : [];
+    if (!draft) draft = toDraft(s);
+    if (!ruleItems.length) {
+      rulesList.append(el('p', { className: 'hint', text: '当前暂无全局规则，可点击「+ 新增规则」或「恢复内置默认规则」。' }));
+    } else {
+      ruleItems.forEach((rule, idx) => {
+        const enableChk = el('input', {
+          type: 'checkbox', checked: rule.enabled !== false, 'aria-label': `启用规则 ${rule.title || idx + 1}`,
+          dataset: { ruleEnabled: rule.id || String(idx) },
+          onChange: (e) => { draft.craft_rules[idx].enabled = e.target.checked; },
+        });
+        const titleInp = el('input', {
+          type: 'text', className: 'field', maxlength: 40, placeholder: '规则标题（不超过 40 字）',
+          value: rule.title || '', 'aria-label': `规则标题 ${idx + 1}`,
+          dataset: { ruleTitle: rule.id || String(idx) },
+          onInput: (e) => { draft.craft_rules[idx].title = e.target.value; },
+        });
+        const scopeSel = el('select', {
+          className: 'field', 'aria-label': `规则适用阶段 ${idx + 1}`,
+          dataset: { ruleScope: rule.id || String(idx) },
+          onChange: (e) => { draft.craft_rules[idx].scope = e.target.value; },
+        }, ...RULE_SCOPE_OPTS.map(([v, text]) => el('option', { value: v, text })));
+        scopeSel.value = normOpt(rule.scope, RULE_SCOPE_OPTS, 'all');
+        const contentInp = el('textarea', {
+          rows: 2, className: 'field', maxlength: 400, placeholder: '用正向白话写出希望 AI 遵守的可复用规则…',
+          value: rule.content || '', 'aria-label': `规则内容 ${idx + 1}`,
+          dataset: { ruleContent: rule.id || String(idx) },
+          onInput: (e) => { draft.craft_rules[idx].content = e.target.value; },
+        });
+        const delBtn = !rule.builtin ? el('button', {
+          type: 'button', className: 'sm quiet danger', text: '删除',
+          dataset: { ruleDelete: rule.id || String(idx) },
+          onClick: () => { draft.craft_rules.splice(idx, 1); rulesOpen = true; draw(); },
+        }) : null;
+        rulesList.append(el('div', { className: 'craft-rule-item', dataset: { ruleId: rule.id || '' } },
+          el('div', { className: 'craft-rule-head' },
+            el('label', { className: 'check-inline' }, enableChk, rule.builtin ? '内置规则' : (rule.source === 'distilled' ? '诊断沉淀' : '自定义规则')),
+            el('div', { className: 'row-wrap' },
+              rule.builtin ? el('span', { className: 'pill', text: '内置' }) : null,
+              delBtn,
+            ),
+          ),
+          el('div', { className: 'craft-rule-meta' }, titleInp, scopeSel),
+          contentInp,
+        ));
+      });
+    }
+    const rulesDrawer = el('details', { className: 'sb-sub-drawer', open: rulesOpen, dataset: { settingsRulesDrawer: '1' } },
+      el('summary', { text: `创作与画面避坑规则（共 ${ruleItems.length} 条，按题材随时开关与演进）` }),
+      el('div', { className: 'review-drawer-body' },
+        el('p', { className: 'hint', text: '每条规则可随时关闭或在「项目设置」里按系列覆盖。修改规则无需重打包软件。' }),
+        rulesList,
+        el('div', { className: 'row-wrap' },
+          el('button', {
+            type: 'button', className: 'sm', text: '+ 新增规则', disabled: saving || ruleItems.length >= 20,
+            dataset: { addCraftRule: '1' },
+            onClick: () => {
+              draft.craft_rules.push({
+                id: `rule_${Date.now().toString(36)}_${draft.craft_rules.length}`,
+                title: '', scope: 'all', enabled: true, builtin: false, source: 'manual', content: '',
+              });
+              rulesOpen = true; draw();
+            },
+          }),
+          el('button', {
+            type: 'button', className: 'sm', text: '恢复内置默认规则', disabled: saving,
+            dataset: { resetCraftRules: '1' },
+            onClick: async () => {
+              if (saving) return;
+              saving = true; errMsg = ''; draw();
+              try {
+                currentSettings = await api('PUT', '/api/settings', { revision: currentSettings?.revision, reset_craft_rules: true });
+                if (draft) draft.craft_rules = cloneRules(currentSettings.craft_rules);
+                else draft = toDraft(currentSettings);
+                rulesOpen = true;
+                cb.onSettingsLoaded?.(currentSettings);
+                cb.onNotify('已恢复内置默认避坑规则（自定义规则已保留）。', 'good');
+              } catch (err) { errMsg = err.message; }
+              finally { saving = false; if (dlg.open) draw(); }
+            },
+          }),
+        ),
+      ),
+    );
+    rulesDrawer.addEventListener('toggle', () => { rulesOpen = rulesDrawer.open; });
+
     const form = el('form', {
       onSubmit: async (e) => {
         e.preventDefault();
         if (saving) return;
+        const cleanRules = cloneRules(draft?.craft_rules).filter((r) => r.title.trim() || r.content.trim());
         const payload = {
           revision: currentSettings?.revision,
           model: modelSel.value, reasoning_effort: normOpt(effortSel.value, EFFORT_OPTS, 'high'),
@@ -130,6 +233,7 @@ export function createSettings(cb) {
           default_title_display: normOpt(titleSel.value, TITLE_OPTS, 'first_page'),
           default_subtitle_display: normOpt(subtitleSel.value, SUBTITLE_OPTS, 'page_override'),
           codex_path: pathInput.value.trim(),
+          ...(cleanRules.length || Array.isArray(currentSettings?.craft_rules) ? { craft_rules: cleanRules } : {}),
         };
         draft = { ...payload };
         saving = true; errMsg = ''; draw();
@@ -209,6 +313,7 @@ export function createSettings(cb) {
         sysInput,
         el('label', { for: 'settingsPersonalPrompt', text: '我的创作默认（个人风格与常驻偏好）' }),
         perInput,
+        rulesDrawer,
       ),
 
       el('fieldset', null,
