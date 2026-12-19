@@ -35,6 +35,7 @@ from comic_workbench.codex import (
     _policy_violation,
     _readonly_prep,
     default_registry,
+    runtime_environment,
 )
 
 FAKE_CODEX_BODY = '''#!{python}
@@ -65,12 +66,19 @@ def read_msg():
     record(msg)
     return msg
 
+counts = {{}}
+
 for raw in sys.stdin:
     msg = json.loads(raw)
     record(msg)
     method = msg.get('method')
     ident = msg.get('id')
     params = msg.get('params') or {{}}
+    counts[method] = counts.get(method, 0) + 1
+    fail_spec = (cfg.get('fail_methods') or {{}}).get(method)
+    if isinstance(fail_spec, dict) and counts[method] <= int(fail_spec.get('times', 0)):
+        emit({{'id': ident, 'error': {{'code': -32000, 'message': fail_spec.get('message', 'protocol failure')}}}})
+        continue
 
     if method == 'initialize':
         emit({{'id': ident, 'result': {{'serverInfo': {{'name': 'fake-codex'}}}}}})
@@ -709,6 +717,155 @@ class CodexBackendTest(unittest.TestCase):
         with self.assertRaises(ExecutionError) as ctx:
             backend.respond('no-such-task', 'req-1', {'decision': 'accept'})
         self.assertEqual(ctx.exception.category, 'stale')
+
+    def test_handshake_retries_transient_workspace_routing_timeout_and_recovers(self) -> None:
+        # 1. account/read fails once then succeeds; thread/start fails twice then succeeds; turn/start runs once
+        self._set_scenario({
+            'account': {'type': 'chatgpt'},
+            'fail_methods': {
+                'account/read': {'times': 1, 'message': 'workspace routing discovery timed out'},
+                'thread/start': {'times': 2, 'message': 'workspace routing discovery timed out'},
+            },
+            'steps': [
+                {'action': 'emit', 'msg': {'method': 'item/agentMessage/delta', 'params': {'itemId': 'm1', 'delta': '恢复成功'}}},
+                {'action': 'emit', 'msg': {'method': 'turn/completed', 'params': {'turn': {'id': 'tu-1', 'status': 'completed'}}}},
+            ],
+        })
+        events: list[dict] = []
+        backend = CodexBackend(executable=str(self.fake_codex))
+        backend.handshake_retry_delays = (0.01, 0.01)
+        res = backend.start(self._req('discussion'), events.append)
+        self.assertEqual(res.text, '恢复成功')
+        logged_methods = [e.get('method') for e in self._rpc_log()]
+        self.assertEqual(logged_methods.count('account/read'), 2)
+        self.assertEqual(logged_methods.count('thread/start'), 3)
+        self.assertEqual(logged_methods.count('turn/start'), 1)
+        self.assertTrue(any('重连' in str(e.get('message') or '') for e in events if e.get('type') == 'progress'))
+
+        # 2. probe() also tolerates one transient workspace routing discovery timeout
+        self._set_scenario({
+            'account': {'type': 'chatgpt'},
+            'models': [{'id': 'gpt-test', 'displayName': 'GPT Test'}],
+            'fail_methods': {'account/read': {'times': 1, 'message': 'workspace routing discovery timed out'}},
+        })
+        probed = backend.probe()
+        self.assertTrue(probed['ready'])
+        self.assertEqual(probed['models'][0]['id'], 'gpt-test')
+
+    def test_handshake_routing_timeout_exhausted_returns_plain_chinese_and_honors_cancel(self) -> None:
+        self._set_scenario({
+            'account': {'type': 'chatgpt'},
+            'fail_methods': {'thread/start': {'times': 5, 'message': 'workspace routing discovery timed out'}},
+        })
+        backend = CodexBackend(executable=str(self.fake_codex))
+        backend.handshake_retry_delays = (0.01, 0.01)
+        with self.assertRaises(ExecutionError) as ctx:
+            backend.start(self._req('image'), lambda _: None)
+        exc = ctx.exception
+        self.assertEqual(exc.category, 'timeout')
+        self.assertFalse(exc.uncertain)
+        self.assertEqual(exc.image_attempts, 0)
+        self.assertIn('连接 Codex 账号路由超时', str(exc))
+        self.assertIn('代理', str(exc))
+
+        # Cancel during retry backoff exits promptly with InterruptedError
+        backend_slow = CodexBackend(executable=str(self.fake_codex))
+        backend_slow.handshake_retry_delays = (5.0, 5.0)
+        req = self._req('image', task_id='cancel-backoff')
+        retrying = threading.Event()
+        err_box: dict[str, BaseException] = {}
+
+        def on_ev(ev: dict) -> None:
+            if '重连' in str(ev.get('message') or ''):
+                retrying.set()
+
+        def run() -> None:
+            try:
+                backend_slow.start(req, on_ev)
+            except BaseException as e:  # noqa: BLE001
+                err_box['exc'] = e
+
+        t = threading.Thread(target=run)
+        t.start()
+        self.assertTrue(retrying.wait(timeout=3.0))
+        backend_slow.cancel('cancel-backoff')
+        t.join(timeout=3.0)
+        self.assertFalse(t.is_alive())
+        self.assertIsInstance(err_box.get('exc'), InterruptedError)
+
+    def test_runtime_environment_proxy_fallback_from_shell_rc_and_scutil(self) -> None:
+        from comic_workbench.codex import _parse_scutil_proxy, _read_shell_proxy_vars
+
+        # 1. Parses safe proxy exports from zshrc, ignores comments/unset/unsafe values
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            (home / '.zprofile').write_text(
+                '# export http_proxy=http://ignored:1\n'
+                'export HTTP_PROXY="http://127.0.0.1:7890"\n'
+                'export ALL_PROXY=$DYNAMIC_UNSAFE\n',
+                encoding='utf-8',
+            )
+            (home / '.zshrc').write_text(
+                'export http_proxy=http://127.0.0.1:1082\n'
+                'export https_proxy=\'http://127.0.0.1:1082\'\n'
+                'export all_proxy=socks5://127.0.0.1:1080\n'
+                'unset all_proxy\n'
+                'export no_proxy=localhost,127.0.0.1,.internal\n',
+                encoding='utf-8',
+            )
+            parsed = _read_shell_proxy_vars(home)
+            self.assertEqual(parsed['http_proxy'], 'http://127.0.0.1:1082')
+            self.assertEqual(parsed['https_proxy'], 'http://127.0.0.1:1082')
+            self.assertNotIn('all_proxy', parsed)
+            self.assertNotIn('ALL_PROXY', parsed)
+            self.assertEqual(parsed['no_proxy'], 'localhost,127.0.0.1,.internal')
+
+            # Existing explicit proxy in base_env is preserved and not overridden
+            kept = runtime_environment(
+                str(self.fake_codex),
+                base_env={'PATH': '/usr/bin', 'HTTPS_PROXY': 'http://127.0.0.1:9999'},
+                home_dir=home,
+                scutil_output='',
+            )
+            self.assertEqual(kept['HTTPS_PROXY'], 'http://127.0.0.1:9999')
+            self.assertNotIn('http_proxy', kept)
+
+            # Empty proxy env (double-click .app) inherits shell proxy in both cases + loopback NO_PROXY
+            inherited = runtime_environment(
+                str(self.fake_codex),
+                base_env={'PATH': '/usr/bin'},
+                home_dir=home,
+                scutil_output='<dictionary> {\n}\n',
+            )
+            self.assertEqual(inherited['http_proxy'], 'http://127.0.0.1:1082')
+            self.assertEqual(inherited['HTTP_PROXY'], 'http://127.0.0.1:1082')
+            self.assertEqual(inherited['https_proxy'], 'http://127.0.0.1:1082')
+            self.assertEqual(inherited['HTTPS_PROXY'], 'http://127.0.0.1:1082')
+            self.assertIn('127.0.0.1', inherited['NO_PROXY'])
+            self.assertIn('localhost', inherited['no_proxy'])
+
+            # macOS scutil system proxy takes precedence when enabled
+            scutil_sample = (
+                '<dictionary> {\n'
+                '  HTTPEnable : 1\n'
+                '  HTTPPort : 7897\n'
+                '  HTTPProxy : 127.0.0.1\n'
+                '  HTTPSEnable : 1\n'
+                '  HTTPSPort : 7897\n'
+                '  HTTPSProxy : 127.0.0.1\n'
+                '}\n'
+            )
+            self.assertEqual(
+                _parse_scutil_proxy(scutil_sample),
+                {'http_proxy': 'http://127.0.0.1:7897', 'https_proxy': 'http://127.0.0.1:7897'},
+            )
+            from_sys = runtime_environment(
+                str(self.fake_codex),
+                base_env={'PATH': '/usr/bin'},
+                home_dir=home,
+                scutil_output=scutil_sample,
+            )
+            self.assertEqual(from_sys['HTTPS_PROXY'], 'http://127.0.0.1:7897')
 
     def test_module_import_boundaries(self) -> None:
         import ast

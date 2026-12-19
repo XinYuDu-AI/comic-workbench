@@ -10,6 +10,7 @@ import secrets
 import shlex
 import shutil
 import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -45,13 +46,124 @@ _APPROVAL_META = {
     'item/permissions/requestApproval': ('助手请求本次权限', '允许只作用于这一轮，不会永久授权。', ('reason', 'permissions')),
 }
 _SKIP_FIELDS = frozenset({'output', 'stdout', 'stderr', 'aggregatedOutput', 'aggregated_output', 'content', 'result'})
+_PROXY_KEYS = ('http_proxy', 'https_proxy', 'all_proxy')
+_PROXY_SCHEME_RE = re.compile(r'^(?:https?|socks5h?)://[^\s\'";`$\\]+$', re.IGNORECASE)
+_NO_PROXY_SAFE_RE = re.compile(r'^[A-Za-z0-9_.,:*\[\]-]+$')
+_SHELL_EXPORT_RE = re.compile(r'^\s*(?:export\s+)?(http_proxy|https_proxy|all_proxy|no_proxy)\s*=\s*(.+?)\s*$', re.IGNORECASE)
+_SHELL_UNSET_RE = re.compile(r'^\s*unset\s+(.+)$')
+_ROUTING_DISCOVERY_MARKERS = (
+    'workspace routing discovery timed out',
+    'workspace routing discovery failed',
+    'configuration changed during workspace routing discovery',
+)
+_ROUTING_TIMEOUT_MSG = (
+    '连接 Codex 账号路由超时（workspace routing discovery timed out），尚未开始处理本次任务。'
+    '请检查本机网络或代理设置后重试；批量绘制时也可在「创作设置」中将并行绘制页数暂时调低。'
+)
 
 
-def runtime_environment(executable: str) -> dict[str, str]:
-    env = os.environ.copy()
+def _strip_shell_value(raw: str) -> str:
+    val = raw.strip()
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+        return val[1:-1].strip()
+    if ' #' in val:
+        val = val.split(' #', 1)[0].strip()
+    return val.rstrip(';').strip()
+
+
+def _parse_scutil_proxy(raw: str) -> dict[str, str]:
+    kv: dict[str, str] = {}
+    for line in (raw or '').splitlines():
+        if ':' not in line:
+            continue
+        k, v = line.split(':', 1)
+        kv[k.strip()] = v.strip()
+    out: dict[str, str] = {}
+    for flag, host_k, port_k, target, scheme in (
+        ('HTTPEnable', 'HTTPProxy', 'HTTPPort', 'http_proxy', 'http'),
+        ('HTTPSEnable', 'HTTPSProxy', 'HTTPSPort', 'https_proxy', 'http'),
+        ('SOCKSEnable', 'SOCKSProxy', 'SOCKSPort', 'all_proxy', 'socks5h'),
+    ):
+        host, port = kv.get(host_k, ''), kv.get(port_k, '')
+        if kv.get(flag) == '1' and host and port.isdigit():
+            url = f'{scheme}://{host}:{port}'
+            if _PROXY_SCHEME_RE.fullmatch(url):
+                out[target] = url
+    return out
+
+
+def _read_shell_proxy_vars(home_dir: Path | None = None) -> dict[str, str]:
+    base = Path(home_dir) if home_dir is not None else Path(os.environ.get('ZDOTDIR') or Path.home())
+    out: dict[str, str] = {}
+    for name in ('.zshenv', '.zprofile', '.zshrc'):
+        path = base / name
+        try:
+            if not path.is_file():
+                continue
+            text = path.read_text(encoding='utf-8', errors='ignore')[:65536]
+        except OSError:
+            continue
+        for line in text.splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith('#'):
+                continue
+            if um := _SHELL_UNSET_RE.match(stripped):
+                for tok in um.group(1).split():
+                    out.pop(tok.strip().lower(), None)
+                continue
+            if em := _SHELL_EXPORT_RE.match(stripped):
+                key = em.group(1).lower()
+                val = _strip_shell_value(em.group(2))
+                if key == 'no_proxy':
+                    if val and _NO_PROXY_SAFE_RE.fullmatch(val):
+                        out[key] = val
+                elif val and _PROXY_SCHEME_RE.fullmatch(val):
+                    out[key] = val
+    return out
+
+
+def _has_proxy_env(env: dict[str, str]) -> bool:
+    return any(str(env.get(k) or env.get(k.upper()) or '').strip() for k in _PROXY_KEYS)
+
+
+def _merge_no_proxy(existing: str, extra: str) -> str:
+    items = [p.strip() for raw in (existing, extra, 'localhost,127.0.0.1,::1') for p in raw.split(',') if p.strip()]
+    return ','.join(dict.fromkeys(items))
+
+
+def _is_routing_discovery_error(exc: bk.ExecutionError) -> bool:
+    low = str(exc).lower()
+    return exc.category in ('protocol', 'timeout') and any(m in low for m in _ROUTING_DISCOVERY_MARKERS)
+
+
+def runtime_environment(
+    executable: str,
+    *,
+    base_env: dict[str, str] | None = None,
+    home_dir: Path | None = None,
+    scutil_output: str | None = None,
+) -> dict[str, str]:
+    env = dict(base_env) if base_env is not None else os.environ.copy()
     dirs = [str(Path(executable).parent), '/opt/homebrew/bin', '/usr/local/bin',
             str(Path.home() / '.local/bin'), *env.get('PATH', '').split(os.pathsep), '/usr/bin', '/bin', '/usr/sbin', '/sbin']
     env['PATH'] = os.pathsep.join(dict.fromkeys(p for p in dirs if p))
+    if not _has_proxy_env(env) and env.get('COMIC_NO_AUTO_PROXY') != '1':
+        raw_scutil = scutil_output
+        if raw_scutil is None and sys.platform == 'darwin':
+            with suppress(OSError, subprocess.SubprocessError):
+                proc = subprocess.run(['scutil', '--proxy'], capture_output=True, text=True, timeout=1.0, check=False)
+                raw_scutil = proc.stdout if proc.returncode == 0 else ''
+        proxies = _parse_scutil_proxy(raw_scutil or '')
+        if not any(k in proxies for k in _PROXY_KEYS):
+            proxies = _read_shell_proxy_vars(home_dir)
+        if any(k in proxies for k in _PROXY_KEYS):
+            for k in _PROXY_KEYS:
+                if val := proxies.get(k):
+                    env[k] = val
+                    env[k.upper()] = val
+            merged_np = _merge_no_proxy(env.get('no_proxy') or env.get('NO_PROXY') or '', proxies.get('no_proxy', ''))
+            env['no_proxy'] = merged_np
+            env['NO_PROXY'] = merged_np
     return env
 
 
@@ -291,6 +403,40 @@ class CodexBackend:
         self.executable, self.timeout = find_codex(executable), timeout
         self.active: dict[str, dict] = {}
         self.lock = threading.RLock()
+        self.handshake_retry_delays: tuple[float, ...] = (1.5, 3.0)
+
+    def _call_handshake(
+        self,
+        rpc: RpcClient,
+        method: str,
+        params: dict,
+        *,
+        timeout: float = 30.0,
+        state: dict | None = None,
+        on_event: Callable[[dict], None] | None = None,
+        max_retries: int | None = None,
+    ) -> dict:
+        delays = self.handshake_retry_delays if max_retries is None else self.handshake_retry_delays[:max_retries]
+        for attempt in range(len(delays) + 1):
+            if state and state['cancelled']:
+                raise InterruptedError()
+            try:
+                return rpc.call(method, params, timeout=timeout)
+            except bk.ExecutionError as exc:
+                if not _is_routing_discovery_error(exc):
+                    raise
+                if attempt >= len(delays):
+                    raise bk.ExecutionError(_ROUTING_TIMEOUT_MSG, 'timeout') from exc
+                if on_event:
+                    on_event({'type': 'progress', 'phase': 'connecting', 'message': f'连接账号路由超时，正在进行第 {attempt + 1} 次重连…'})
+                base_wait = max(0.0, float(delays[attempt]))
+                jitter = (secrets.randbelow(1000) / 1000.0) * min(0.4, base_wait * 0.25)
+                until = time.monotonic() + base_wait + jitter
+                while time.monotonic() < until:
+                    if state and state['cancelled']:
+                        raise InterruptedError()
+                    time.sleep(min(0.05, max(0.0, until - time.monotonic())))
+        raise bk.ExecutionError(_ROUTING_TIMEOUT_MSG, 'timeout')
 
     @staticmethod
     def thread_config(rpc: RpcClient, cwd: Path, reasoning_effort: str = 'high') -> dict:
@@ -322,7 +468,7 @@ class CodexBackend:
         rpc = None
         try:
             rpc = RpcClient(self.executable)
-            account = rpc.call('account/read', {'refreshToken': False}).get('account')
+            account = self._call_handshake(rpc, 'account/read', {'refreshToken': False}, max_retries=1).get('account')
             if not account:
                 return {**base, 'category': 'auth', 'message': '本机 Codex 尚未登录，请在 Codex 中登录后重新检查。'}
             if account.get('type') != 'chatgpt':
@@ -362,7 +508,7 @@ class CodexBackend:
         with self.lock:
             self.active[request.task_id] = state
         try:
-            account = rpc.call('account/read', {'refreshToken': False}).get('account')
+            account = self._call_handshake(rpc, 'account/read', {'refreshToken': False}, state=state, on_event=on_event).get('account')
             if not account:
                 raise bk.ExecutionError('本机 Codex 尚未登录，请在 Codex 中登录后重试。', 'auth')
             if account.get('type') != 'chatgpt':
@@ -372,9 +518,17 @@ class CodexBackend:
             effective_effort = 'medium' if request.operation == 'text_read' else (
                 request.reasoning_effort if isinstance(request.reasoning_effort, str) and request.reasoning_effort in bk.REASONING_EFFORTS else 'high'
             )
-            state['thread'] = rpc.call('thread/start', {'cwd': str(cwd), 'ephemeral': True, 'sandbox': sandbox, 'approvalPolicy': 'on-request',
-                                                        'developerInstructions': request.instructions, 'model': request.model,
-                                                        'config': self.thread_config(rpc, cwd, effective_effort)})['thread']['id']
+            state['thread'] = self._call_handshake(
+                rpc,
+                'thread/start',
+                {
+                    'cwd': str(cwd), 'ephemeral': True, 'sandbox': sandbox, 'approvalPolicy': 'on-request',
+                    'developerInstructions': request.instructions, 'model': request.model,
+                    'config': self.thread_config(rpc, cwd, effective_effort),
+                },
+                state=state,
+                on_event=on_event,
+            )['thread']['id']
             result.enforcement, result.thread_id = enforcement, state['thread'] or ''
             if state['cancelled']:
                 raise InterruptedError()
