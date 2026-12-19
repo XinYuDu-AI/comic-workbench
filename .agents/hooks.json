@@ -1,0 +1,16 @@
+{
+  "comic-workbench-safety-guard": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command|write_file|edit_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -B ./hooks/safety_guard.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}
