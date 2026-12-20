@@ -1393,7 +1393,7 @@ class PromptsAndSchemaTests(unittest.TestCase):
         self.assertIn('附页', draw_app)
         self.assertIn('你在项目里怎么设 TTL？', draw_app)
         # Dialogue bubble drawing rules forbid drawing speaker prefix or outer quotes into bubbles
-        self.assertIn('不要把「说话人：」或外层「」画进气泡', draw_p2)
+        self.assertIn('不加「说话人：」或外层「」', draw_p2)
         self.assertIn('对白气泡（说话人：小柚，气泡尾巴指向该角色；气泡内只画下方纯对白，不要把人名、冒号或外层引号画进气泡）：命中直接返回。', draw_p2)
         self.assertNotIn('精确对白：小柚：「命中直接返回。」', draw_p2)
         # Empty speaker dialogue omits speaker attribution while forbidding outer quotes
@@ -1411,7 +1411,7 @@ class PromptsAndSchemaTests(unittest.TestCase):
         self.assertIn('text-difference-p1_d1', rev_p)
         self.assertIn('顺便把气泡留白调大一点', rev_p)
         self.assertIn('第 2 张附图（阿明三视图', rev_p)
-        self.assertIn('不要把「说话人：」或外层「」画进气泡', rev_p)
+        self.assertIn('不加「说话人：」或外层「」', rev_p)
 
         vr_p = prompts.visual_review_prompt(spec, 'p1', {'issues': [{'id': 'copy-1'}]})
         for dim in text_check.REVIEW_CRITERIA:
@@ -1995,7 +1995,91 @@ class PromptsAndSchemaTests(unittest.TestCase):
             self.assertNotIn('[[RULE_SUGGESTION:', clean_b)
         clean_s, parsed_s = prompts.extract_stream_rule_suggestion('正文。\n[[RULE_SUGGESTION: {"title":"未知scope回落","content":"内容","scope":"nope"}]]')
         self.assertEqual(clean_s, '正文。')
-        self.assertEqual(parsed_s, {'title': '未知scope回落', 'scope': 'all', 'content': '内容'})
+        self.assertEqual(parsed_s, {'title': '未知scope回落', 'scope': 'storyboard_review', 'content': '内容'})
+
+    def test_one_contract_split_controls_and_explanatory_screen_punct_denoise(self):
+        spec = models.validate_storyboard({
+            'title': 'OpenAPI 工具生态',
+            'title_display': 'none',
+            'subtitle_display': 'none',
+            'pages': [{
+                'page_key': 'p7',
+                'role': 'main',
+                'panels': [
+                    {
+                        'scene': '白板参数说明。',
+                        'screen_text': 'GET /pets?species=cat\n\nspecies：可选，字符串',
+                        'dialogue': [],
+                    },
+                    {
+                        'scene': 'Swagger UI 操作栏。',
+                        'screen_text': 'GET /pets\nParameters\nspecies\nstring (query)\ncat\nExecute',
+                        'dialogue': [],
+                    },
+                    {
+                        'scene': '前端编辑器与悬浮提示。',
+                        'screen_text': 'api.listPets({ species: "cat" })\n\nspecies?: string',
+                        'dialogue': [],
+                    },
+                    {
+                        'scene': '接口响应校验工具。',
+                        'screen_text': 'GET /pets?species=cat\n200 OK\n\n[\n  {\n    "nickname": "白袜",\n    "photo": "baiwa.jpg"\n  }\n]\n\n响应校验失败\n第 1 项缺少必填字段 name',
+                        'dialogue': [],
+                    },
+                ],
+            }],
+        })
+        reqs = models.extract_page_text_requirements(spec, 'p7')
+
+        def _b(idx: int, text: str, region: str, panel: int, oid: str) -> dict:
+            return {'id': f'b{idx}', 'text': text, 'order': idx, 'readable': 'readable', 'speaker': '', 'object_id': oid, 'panel': panel, 'region': region}
+
+        blocks = [
+            _b(0, '1/1', 'page_mark', 0, 'pm'),
+            _b(1, 'GET /pets?species=cat', 'screen', 1, 'wb'),
+            _b(2, 'species: 可选，字符串', 'screen', 1, 'wb'),
+            _b(3, 'GET', 'interface', 2, 'method_1'),
+            _b(4, '/pets', 'interface', 2, 'endpoint_1'),
+            _b(5, 'Parameters', 'interface', 2, 'param_hdr'),
+            _b(6, 'species\nstring (query)', 'interface', 2, 'param_1'),
+            _b(7, 'cat', 'interface', 2, 'input_1'),
+            _b(8, 'Execute', 'interface', 2, 'btn_1'),
+            _b(9, 'api.listPets({ species: "cat" })', 'screen', 3, 'code_1'),
+            _b(10, 'species?: string', 'interface', 3, 'tooltip_1'),
+            _b(11, 'GET /pets?species=cat\n200 OK', 'screen', 4, 'screen_4'),
+            _b(12, '[\n  {\n    "nickname": "白袜",\n    "photo": "baiwa.jpg"\n  }\n]', 'screen', 4, 'screen_4'),
+            _b(13, '响应校验失败\n第 1 项缺少必填字段 name', 'interface', 4, 'error_1'),
+        ]
+        res = text_check.compare_page_text(reqs, blocks)
+        self.assertEqual(res['decision'], 'uncertain', res['issues'])
+        self.assertEqual(len(res['issues']), 1, res['issues'])
+        self.assertEqual(res['issues'][0]['severity'], 'minor')
+        self.assertEqual(res['issues'][0]['expected'], 'species：可选，字符串')
+        self.assertEqual(text_check.auto_repair_issues(res), [])
+
+        # Code JSON colon mismatch stays major & triggers auto-repair
+        json_spec = models.validate_storyboard({
+            'title': '代码冒号严格校验',
+            'title_display': 'none',
+            'subtitle_display': 'none',
+            'pages': [{'page_key': 'p1', 'role': 'main', 'panels': [{'scene': 's', 'screen_text': '{"name": "白袜"}'}]}],
+        })
+        json_reqs = models.extract_page_text_requirements(json_spec, 'p1')
+        json_obs = [
+            _b(0, '1/1', 'page_mark', 0, 'pm'),
+            _b(1, '{"name"："白袜"}', 'screen', 1, 'code_1'),
+        ]
+        json_res = text_check.compare_page_text(json_reqs, json_obs)
+        self.assertEqual(json_res['decision'], 'differ')
+        self.assertEqual(len(text_check.auto_repair_issues(json_res)), 1)
+
+        # Prompt slimming: default storyboard_review rules NOT injected into full_page_draw_prompt
+        sb_p = prompts.storyboard_prompt('素材', [], '说明')
+        self.assertIn('120～250 字', sb_p)
+        img_rules = models.resolve_craft_rules(models.default_craft_rules(), stage='image')
+        self.assertEqual(img_rules, [])
+        draw_p = prompts.full_page_draw_prompt(spec, 'p7', craft_rules=img_rules)
+        self.assertNotIn('额外绘图硬约束', draw_p)
 
     def test_module_import_boundaries_are_pure(self):
         forbidden = {'os', 'pathlib', 'sqlite3', 'subprocess', 'urllib', 'http', 'creative', 'assessment', 'production', 'execution', 'contracts', 'store'}

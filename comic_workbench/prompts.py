@@ -641,8 +641,8 @@ def discussion_prompt(
         '- positive_instruction 与 storyboard_rewrite_instruction 均遵循人体自然度优先（做减法），严禁堆砌反人体工学绕路微操或塞入 5 维复核中的吹毛求疵细枝末节。'
         '\n规则沉淀（可选）：仅当你发现本次问题属于**跨页或跨篇可复用的通用构图、工位、人体、设备比例或审查规律**（非单页错别字或一次性微调）时，'
         '可在 [[ACTION: ...]] 之后另起一行附上机器可读规则建议（不要放进代码块，供作者确认后一键存入规则库）：\n'
-        '[[RULE_SUGGESTION: {"title":"不超过40字的白话规则名","scope":"all","content":"不超过400字的正向可复用规则"}]]\n'
-        '其中 scope 只能选 "all"（全流程）、"storyboard_draw"（仅分镜与绘制）或 "review"（仅视觉复核）。若是一次性单页小修，切勿附此标记。'
+        '[[RULE_SUGGESTION: {"title":"不超过40字的白话规则名","scope":"storyboard_review","content":"1～2 句简洁、正向、可执行的通用规则（不超过400字）"}]]\n'
+        '其中 scope 默认选 "storyboard_review"（分镜与复核，不占绘图字数），仅极少数无法在分镜里消化的纯画面硬底线才选 "all"（全流程）或 "storyboard_draw"（分镜与绘图），仅审查标准选 "review"。若是一次性单页小修，切勿附此标记。'
     ) if attached_block else ''
     research_notes_hint = (
         (
@@ -765,8 +765,8 @@ def _validate_rule_suggestion(parsed: Any) -> dict[str, str] | None:
         return None
     if not isinstance(raw_content, str) or not (clean_content := raw_content.strip()):
         return None
-    raw_scope = parsed.get('scope', 'all')
-    scope = raw_scope.strip() if isinstance(raw_scope, str) and raw_scope.strip() in _CRAFT_RULE_SCOPES else 'all'
+    raw_scope = parsed.get('scope', 'storyboard_review')
+    scope = raw_scope.strip() if isinstance(raw_scope, str) and raw_scope.strip() in _CRAFT_RULE_SCOPES else 'storyboard_review'
     return {
         'title': clean_title[:40],
         'scope': scope,
@@ -965,7 +965,8 @@ def storyboard_prompt(
          '用具体场景、人物动作、环境和软件界面解释核心机制，不画空洞头像配文字卡片。所有可见文案均为最终入画权威文案，不得占位。'
          '正文页 role 填 "main"（程序按 1/N 编号）；总结或互动附页 role 填 "appendix"（page_label 默认填 "附页"）。'
          'art_direction 开头必须明确写出具体的 2D 漫画插画画风与媒介（如清新日系/国风叙事漫画、手绘墨线淡彩、轻线条知识插画等），'
-         '除非作者明确要求写实摄影风格，否则严禁只写“自然日光 / 温暖木色 / 真实演示”这类易被误解为真人实拍摄影的泛词。'
+         '除非作者明确要求写实摄影风格，否则严禁只写“自然日光 / 温暖木色 / 真实演示”这类易被误解为真人实拍摄影的泛词；'
+         'art_direction 保持精炼（建议 120～250 字，只写画风、配色、氛围与固定空间设定），不要复述通用物理常识、键鼠位置、人体解剖或文字清晰度铁律，这些须直接落实到各格正向 scene 描述中；常规单页优先 3～4 格，避免把多行代码硬塞进 5 格扁条。'
          'characters[].appearance 必须写清角色的年龄段、漫画语境下的成年人物比例（避免写真人写真头身数据诱发照片风，同时避免把成年人画成小孩）与核心外观辨识特征（如发型、眼镜、服饰），避免跨格或跨页人物忽大忽小或身份漂移。'),
         _STORYBOARD_NARRATIVE_RULES,
         intent_block,
@@ -1066,14 +1067,11 @@ def full_page_draw_prompt(
     return _join([
         '第一项动作必须立即调用内置 image_gen 工具绘制这一整页知识漫画并保存图片。不要先输出计划、表格或分镜复述，不要写代码排版替代，没有图像工具时直接说明。',
         _NO_SHELL_RULE,
-        ('【原生整页绘制铁律】\n'
+        ('【原生整页绘制要求】\n'
          f'- {_COMIC_MEDIUM_RULE}\n'
-         '- 所有文字直接画在漫画画面中（页眉、页码、气泡、屏幕界面、代码与示意图），不依赖后期程序叠字。\n'
-         '- 严格按下方精确文案逐字呈现，确保中文、代码、数字与全半角标点清晰可读，绝不擅自增造多余文字或水印。\n'
-         '- 对白气泡内只绘制纯对白文字，靠气泡尾巴指向说话人，不要把「说话人：」或外层「」画进气泡。\n'
-         '- 保持自然人体比例与解剖结构：严格符合角色设定的年龄段与正常人体头身比（不把成年人画成小孩），手臂、手腕、手指连接自然完整，姿态舒展符合人体工学，绝不出现断肢、断手、跨桌异常拉长手臂或怪异扭曲握持。\n'
-         '- 严守物理常识与器物结构：翻盖笔记本仅内侧有单面屏幕、顶盖背面空白无显示，充电/USB 接口位于机身侧边而非掌托前缘，手指与器物不穿模；不跨格误带无关道具（如室内不背通勤双肩包）；对白气泡按从左到右、从上到下的发言顺序排布。'),
-        format_craft_rules(craft_rules, heading='【已启用的创作与画面规则（绘制请严格落实）】'),
+         '- 文字直接画入画面并逐字呈现下方精确文案（中文、代码、数字与标点清晰可读）；对白气泡只画纯对白，靠尾巴指向说话人，按从左到右、从上到下排布，不加「说话人：」或外层「」。\n'
+         '- 保持自然人体比例与解剖结构（正常人体头身比，手臂、手腕、手指连接自然，绝不出现断肢、断手、跨桌异常拉长手臂或怪异扭曲握持）；翻盖笔记本仅内侧有单面屏幕、顶盖空白、接口在机身侧边而非掌托前缘，道具符合场景。'),
+        format_craft_rules(craft_rules, heading='【额外绘图硬约束（仅限以下要点）】'),
         '【本页页眉、页码与页脚】\n' + '\n'.join(header),
         f'【画风与视觉方向】\n{art}' if (art := str(storyboard.get('art_direction') or '').strip()) else '',
         f'【项目风格补充】\n{ps}' if (ps := _format_project_settings(project_settings)) else '',
@@ -1122,13 +1120,12 @@ def targeted_revision_prompt(
         '【本次勾选的定向修订问题】\n' + ('\n'.join(issue_lines) if issue_lines else '（按下方补充要求修订）'),
         f'【作者补充修订说明】\n{n}' if (n := (user_note or '').strip()) else '',
         f'【项目风格保持】\n{ps}' if (ps := _format_project_settings(project_settings)) else '',
-        format_craft_rules(craft_rules, heading='【已启用的创作与画面规则（修订请保持遵守）】'),
-        ('【保留与正向结构替换要求】只修改上面明确列出的问题，尽量保留其余正确文案、人物身份外观、动作与已成立的分格关系；'
+        format_craft_rules(craft_rules, heading='【额外绘图硬约束（仅限以下要点）】'),
+        ('【保留与正向结构替换要求】只修改上面列出的问题，保留其余正确文案与分格关系；'
          f'{_COMIC_MEDIUM_RULE}'
-         '始终保持符合角色设定的年龄与正常人体头身比，手臂、手腕、手指连接自然完整、姿态舒展符合人体工学，绝不出现断肢、跨桌异常拉长手臂或怪异扭曲握持。'
-         '遇到人体姿态畸变或器物结构、透视、物理常识错误（如断手/异常拉长手臂、双屏/顶盖反面显示、充电/USB 接口错插掌托前缘、手指器物穿模、不合场景的多余道具），'
-         '请直接用顺手、自然的正向空间与机位关系彻底重绘该局部结构，不要沿用破损透视；所有中文、代码、数字与标点必须清晰可读，不得新增原稿没有的文字。'
-         '对白气泡内只绘制纯对白文字，靠气泡尾巴指向说话人，不要把「说话人：」或外层「」画进气泡，并保持从左到右、从上到下的发言阅读顺序。\n'
+         '保持正常人体头身比与自然手臂连接，绝不出现断肢、跨桌异常拉长手臂或怪异扭曲握持。'
+         '遇到断手/异常拉长手臂、双屏/顶盖反面显示或接口错位等结构错误时，用顺手、自然的正向空间与机位关系彻底重绘该局部结构。'
+         '所有中文、代码、数字与标点清晰可读，不新增原稿没有的文字；气泡只画纯对白，不加「说话人：」或外层「」，保持从左到右、从上到下的发言阅读顺序。\n'
          '【本页原稿对照】\n' + _format_panels(page)),
     ])
 

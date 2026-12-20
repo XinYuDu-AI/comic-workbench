@@ -20,7 +20,7 @@ const LINE_CAPS = {
   'js/api.js': 240,
   'js/markdown.js': 240,
   'js/sidebar.js': 360,
-  'js/chat.js': 1340,
+  'js/chat.js': 1370,
   'js/storyboard.js': 930,
   'js/gallery.js': 1010,
   'js/publication.js': 400,
@@ -4291,7 +4291,7 @@ test('settings.js renders clean model names without descriptions, English reason
       ['high', 'high (recommended)'],
       ['xhigh', 'xhigh'],
     ]);
-    assert.ok(dlg.textContent.includes('讨论、分镜、绘图与视觉复核使用所选深度；轻量盲读核文字固定保持均衡档兼顾速度。'));
+    assert.ok(dlg.textContent.includes('生图默认 low 可显著提速；讨论、分镜与视觉复核仍使用全局推理深度；轻量盲读固定保持 medium。'));
 
     // Edit model & reasoning_effort -> submit -> persisted, synced via onSettingsSaved(currentSettings), and echoed on reopen
     modelSel.value = 'gpt-6.2-astra';
@@ -8291,20 +8291,61 @@ test('chat.js stops in-flight storyboard generation, restores active_chat_ops, a
     assert.ok(restoredStop, 'activity bar must restore from detail.active_chat_ops');
     assert.ok(els.chatActivityBar.textContent.includes('正在构思分镜结构'));
 
-    // 3. One-click distill rule_suggestion card posts /api/craft-rules and disables buttons after save
-    const card = findElements(els.messages).find((n) => n.dataset.ruleSuggestionCard);
-    assert.ok(card, 'must render rule suggestion card');
-    const saveGlobalBtn = findElements(card, 'button').find((b) => b.dataset.saveRuleGlobal);
-    const saveProjBtn = findElements(card, 'button').find((b) => b.dataset.saveRuleProject);
-    assert.ok(saveGlobalBtn);
-    assert.equal(saveProjBtn, undefined, 'standalone work without project must not show project save button');
-    await saveGlobalBtn.trigger('click');
-    const ruleCall = calls.find((c) => c.method === 'POST' && c.url === '/api/craft-rules');
-    assert.ok(ruleCall);
-    assert.equal(ruleCall.body.target, 'global');
-    assert.equal(ruleCall.body.title, '越肩不硬画手');
-    assert.equal(ruleCall.body.source, 'distilled');
-    assert.equal(saveGlobalBtn.disabled, true);
+    // 3. Rule suggestion card defaults to full read mode, message actions sit ABOVE card, edit + independent copy rule + save
+    const copiedTexts = [];
+    const prevNav = globalThis.navigator;
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: { clipboard: { writeText: async (t) => { copiedTexts.push(t); } } },
+    });
+    try {
+      const msgArticle = findElements(els.messages, 'article').find((n) => n.dataset.msgId === '11');
+      assert.ok(msgArticle);
+      const bodyIdx = msgArticle.childNodes.findIndex((c) => c.className && c.className.includes('body'));
+      const actionsIdx = msgArticle.childNodes.findIndex((c) => c.className && c.className.includes('msg-actions'));
+      const cardIdx = msgArticle.childNodes.findIndex((c) => c.dataset?.ruleSuggestionCard);
+      assert.ok(bodyIdx >= 0 && actionsIdx > bodyIdx && cardIdx > actionsIdx, 'message actions must render between body and rule card');
+
+      const card = msgArticle.childNodes[cardIdx];
+      assert.equal(findElements(card, 'textarea').length, 0, 'read mode must not render clipped textarea');
+      assert.ok(findElements(card).some((n) => n.dataset?.ruleSuggestTitleView === '11' && n.textContent === '越肩不硬画手'));
+      assert.ok(findElements(card).some((n) => n.dataset?.ruleSuggestContentView === '11' && n.textContent === '近距离越肩默认不画双手。'));
+
+      // Toggle edit mode, modify title/content/scope, copy rule independently, then save edited content
+      await findElements(card, 'button').find((b) => b.dataset.editRuleSuggestion === '11').trigger('click');
+      const cardEdit = findElements(els.messages).find((n) => n.dataset.ruleSuggestionCard === '11');
+      const titleInp = findElements(cardEdit, 'input').find((n) => n.dataset.ruleSuggestTitle === '11');
+      const scopeSel = findElements(cardEdit, 'select').find((n) => n.dataset.ruleSuggestScope === '11');
+      const contentTa = findElements(cardEdit, 'textarea').find((n) => n.dataset.ruleSuggestContent === '11');
+      assert.ok(titleInp && scopeSel && contentTa);
+      titleInp.value = '越肩镜头留白';
+      await titleInp.trigger('input');
+      scopeSel.value = 'storyboard_review';
+      await scopeSel.trigger('change');
+      contentTa.value = '近距离越肩默认把双手留在画外。';
+      await contentTa.trigger('input');
+
+      const copyRuleBtn = findElements(cardEdit, 'button').find((b) => b.dataset.copyRuleSuggestion === '11');
+      await copyRuleBtn.trigger('click');
+      assert.equal(copyRuleBtn.textContent, '已复制规则');
+      assert.deepEqual(copiedTexts, ['【越肩镜头留白】（分镜与复核）\n近距离越肩默认把双手留在画外。']);
+
+      const saveGlobalBtn = findElements(cardEdit, 'button').find((b) => b.dataset.saveRuleGlobal);
+      const saveProjBtn = findElements(cardEdit, 'button').find((b) => b.dataset.saveRuleProject);
+      assert.ok(saveGlobalBtn);
+      assert.equal(saveProjBtn, undefined, 'standalone work without project must not show project save button');
+      await saveGlobalBtn.trigger('click');
+      const ruleCall = calls.find((c) => c.method === 'POST' && c.url === '/api/craft-rules');
+      assert.ok(ruleCall);
+      assert.equal(ruleCall.body.target, 'global');
+      assert.equal(ruleCall.body.title, '越肩镜头留白');
+      assert.equal(ruleCall.body.content, '近距离越肩默认把双手留在画外。');
+      assert.equal(ruleCall.body.scope, 'storyboard_review');
+      assert.equal(ruleCall.body.source, 'distilled');
+      assert.equal(saveGlobalBtn.disabled, true);
+    } finally {
+      Object.defineProperty(globalThis, 'navigator', { configurable: true, value: prevNav });
+    }
     chat.render({
       work: { id: 'w1', title: '分镜停止测试', materials: '资料', composer_draft: '保留草稿' },
       messages: [],
@@ -8628,7 +8669,12 @@ test('settings.js renders craft_rules drawer, saves edited/added rules, and rese
     });
     await settings.open();
 
-    // 1. Add custom rule & save -> payload carries craft_rules
+    // 1. Verify draw_reasoning_effort defaults to low, add custom rule (default storyboard_review) & save
+    const drawEffortSel = findElements(dlg, 'select').find((s) => s.attrs.id === 'settingsDrawReasoningEffort');
+    assert.ok(drawEffortSel, 'settings must expose draw reasoning effort select');
+    assert.equal(drawEffortSel.value, 'low');
+    drawEffortSel.value = 'medium';
+    await drawEffortSel.trigger('change');
     const addBtn = findElements(dlg, 'button').find((b) => b.textContent.includes('新增规则'));
     assert.ok(addBtn);
     await addBtn.trigger('click');
@@ -8641,8 +8687,10 @@ test('settings.js renders craft_rules drawer, saves edited/added rules, and rese
     await contentInputs[1].trigger('input');
     await findElements(dlg, 'form')[0].trigger('submit');
     assert.equal(putPayloads.length, 1);
+    assert.equal(putPayloads[0].draw_reasoning_effort, 'medium');
     assert.equal(putPayloads[0].craft_rules.length, 2);
     assert.equal(putPayloads[0].craft_rules[1].title, '自定义避坑');
+    assert.equal(putPayloads[0].craft_rules[1].scope, 'storyboard_review');
 
     // 2. Reset built-in defaults button sends reset_craft_rules: true
     await settings.open();

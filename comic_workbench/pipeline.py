@@ -197,7 +197,7 @@ class ProductionPipeline:
                 frozen_refs.append({**{k: ref[k] for k in ("id", "name", "use_mode", "sha256")}, "frozen_rel_path": rel})
         return {
             "storyboard_rev": sb_rev, "storyboard_sha256": sb_sha, "spec": spec, "project_settings": ps, "references": frozen_refs,
-            "settings": {k: app_s[k] for k in ("model", "reasoning_effort", "system_prompt", "personal_prompt")} | {"enable_visual_review": bool(app_s["enable_visual_review"]), "enable_auto_repair": bool(app_s["enable_auto_repair"]), "draw_concurrency": self._current_concurrency(app_s)},
+            "settings": {k: app_s[k] for k in ("model", "reasoning_effort", "draw_reasoning_effort", "system_prompt", "personal_prompt")} | {"enable_visual_review": bool(app_s["enable_visual_review"]), "enable_auto_repair": bool(app_s["enable_auto_repair"]), "draw_concurrency": self._current_concurrency(app_s)},
             "craft_rules_draw": models.resolve_craft_rules(app_s.get("craft_rules"), ps, stage="image"),
             "craft_rules_review": models.resolve_craft_rules(app_s.get("craft_rules"), ps, stage="review"),
             **merged_extra,
@@ -261,7 +261,7 @@ class ProductionPipeline:
             if conflicts := [pk for pk in target_pages if (work_id, pk) in self._busy_pages]:
                 raise dbm.ConflictError(f"页面 {'、'.join(conflicts)} 当前已有任务正在进行，请等待完成或先停止该页。")
             snap = self._freeze_snapshot(jid, work, sb_rev, spec, sb_sha, copy_refs=copy_refs, source_copy=source_copy, extra=extra)
-            init_status = "queued" if (not sync and self._running_page_slots >= self._current_concurrency()) else "running"
+            init_status = "queued" if (not sync and kind != "check" and self._running_page_slots >= self._current_concurrency()) else "running"
             with self.db.transaction():
                 self.db.execute("INSERT INTO jobs(id, work_id, kind, status, request_id, snapshot_json, error, created_at, updated_at) VALUES(?,?,?,?,?,?,'',?,?)",
                                 (jid, work_id, kind, init_status, req_id, json.dumps(snap, ensure_ascii=False), ts, ts))
@@ -468,27 +468,29 @@ class ProductionPipeline:
         instr = prompts.compose_instructions(settings["system_prompt"], settings["personal_prompt"], ps)
         refs = tuple(self.db.safe_path(r["frozen_rel_path"]) for r in snap["references"])
 
-        def draw_step(p: str, imgs: tuple[Path, ...]) -> dict[str, Any]:
+        draw_effort = settings.get("draw_reasoning_effort") or settings.get("reasoning_effort")
+
+        def draw_step(p: str, imgs: tuple[Path, ...], msg: str) -> dict[str, Any]:
             psha = models.sha256_text(p)
-            res = self._run_call(job_id, work_id, page_key, "image", p, instr, work_dir=page_dir, images=imgs, model=settings["model"], reasoning_effort=settings.get("reasoning_effort"), fingerprint=msha,
-                                 on_artifact=lambda path: self._save_candidate(work_id, page_key, job_id, sb_rev, msha, psha, path))
-            return self._save_candidate(work_id, page_key, job_id, sb_rev, msha, psha, res.artifacts[0])
+            with self._page_slot(job_id, work_id, page_key):
+                self._set_page_progress(job_id, work_id, page_key, "repair" if msg.startswith("发现") else "image", "repairing" if msg.startswith("发现") else "drawing", msg)
+                res = self._run_call(job_id, work_id, page_key, "image", p, instr, work_dir=page_dir, images=imgs, model=settings["model"], reasoning_effort=draw_effort, fingerprint=msha,
+                                     on_artifact=lambda path: self._save_candidate(work_id, page_key, job_id, sb_rev, msha, psha, path))
+                return self._save_candidate(work_id, page_key, job_id, sb_rev, msha, psha, res.artifacts[0])
 
         def review_step(msg: str, ctx: dict[str, Any] | None) -> dict[str, Any] | None:
             if not settings["enable_visual_review"]:
                 return None
             self._set_page_progress(job_id, work_id, page_key, "review", "reviewing", msg)
             return self._run_visual_review(job_id, work_id, cand, spec, settings, ps, refs, page_dir, ctx, craft_rules=snap.get("craft_rules_review"))
-        self._set_page_progress(job_id, work_id, page_key, "image", "drawing", "正在按修订要求重绘页面…" if rev_ctx else "正在绘制整页画稿…")
-        cand = draw_step(prompt, images)
+        cand = draw_step(prompt, images, "正在按修订要求重绘页面…" if rev_ctx else "正在绘制整页画稿…")
         self._set_page_progress(job_id, work_id, page_key, "text_read", "checking", "画稿已出，正在独立盲读核对文字…")
         tc = self._run_text_check(job_id, work_id, cand, spec, settings["model"], page_dir)
         review = review_step("文字核对完成，正在进行 5 维视觉复核…", rev_ctx)
         att_row = self.db.query_one("SELECT COALESCE(SUM(CASE WHEN image_attempts>0 THEN image_attempts WHEN uncertain=1 OR status IN ('completed','pending','uncertain') THEN 1 ELSE 0 END),0) AS n FROM calls WHERE work_id=? AND page_key=? AND stage='image' AND fingerprint=?", (work_id, page_key, msha))
         if auto_repair and settings["enable_auto_repair"] and int(att_row["n"] if att_row else 0) < AUTO_REPAIR_BUDGET and (issues := text_check.auto_repair_issues(tc)):
             prior_id = cand["id"]
-            self._set_page_progress(job_id, work_id, page_key, "repair", "repairing", "发现明确文字差异，正在自动定向修复…")
-            cand = draw_step(prompts.targeted_revision_prompt(spec, page_key, issues, project_settings=ps, references_meta=tuple(snap["references"]), craft_rules=snap.get("craft_rules_draw")), (self.db.safe_path(cand["image_path"]), *refs))
+            cand = draw_step(prompts.targeted_revision_prompt(spec, page_key, issues, project_settings=ps, references_meta=tuple(snap["references"]), craft_rules=snap.get("craft_rules_draw")), (self.db.safe_path(cand["image_path"]), *refs), "发现明确文字差异，正在自动定向修复…")
             self._set_page_progress(job_id, work_id, page_key, "text_read", "checking", "自动修复画稿已出，正在重新核对文字…")
             tc = self._run_text_check(job_id, work_id, cand, spec, settings["model"], page_dir)
             review = review_step("正在复核自动修复后的画面…", {"prior_candidate_id": prior_id, "issues": issues})
@@ -530,8 +532,7 @@ class ProductionPipeline:
                 return "；".join(warnings)
             def draw_one(pk: str) -> None:
                 try:
-                    with self._page_slot(jid, work_id, pk):
-                        self._draw_and_check_one(jid, work_id, pk, s, prompts.full_page_draw_prompt(s["spec"], pk, s["project_settings"], tuple(s["references"]), craft_rules=s.get("craft_rules_draw")), refs, auto_repair=True, auto_adopt=True)
+                    self._draw_and_check_one(jid, work_id, pk, s, prompts.full_page_draw_prompt(s["spec"], pk, s["project_settings"], tuple(s["references"]), craft_rules=s.get("craft_rules_draw")), refs, auto_repair=True, auto_adopt=True)
                 finally:
                     self._release_page(jid, work_id, pk)
 
@@ -556,7 +557,7 @@ class ProductionPipeline:
                     return pk, exc
                 self._emit("job.progress", {"job_id": jid, "work_id": work_id, "page_key": pk, "stage": "done", "phase": "page_done", "message": "本页已完成"})
                 return pk, None
-            with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(runnable), 4)) as pool:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(runnable), 8)) as pool:
                 results = [f.result() for f in [pool.submit(run_page, pk) for pk in runnable]]
             if self._is_cancelled(jid):
                 raise InterruptedError()
@@ -585,11 +586,10 @@ class ProductionPipeline:
             _bad("请至少勾选一个待修问题，或填写补充修订说明。")
 
         def worker(jid: str, s: dict[str, Any]) -> str:
-            with self._page_slot(jid, work_id, page_key):
-                refs, src_path = tuple(self.db.safe_path(r["frozen_rel_path"]) for r in s["references"]), self.db.safe_path(s["source_rel_path"])
-                eff_note = self._refine_revision_note(jid, work_id, page_key, s, src_path, s["selected_issues"], s["note"], "revise") if s.get("refine_prompt") else s["note"]
-                p = prompts.targeted_revision_prompt(s["spec"], page_key, s["selected_issues"], user_note=eff_note, project_settings=s["project_settings"], references_meta=tuple(s["references"]), craft_rules=s.get("craft_rules_draw"))
-                self._draw_and_check_one(jid, work_id, page_key, s, p, (src_path, *refs), rev_ctx={"prior_candidate_id": candidate_id, "issues": s["selected_issues"], "user_note": eff_note})
+            refs, src_path = tuple(self.db.safe_path(r["frozen_rel_path"]) for r in s["references"]), self.db.safe_path(s["source_rel_path"])
+            eff_note = self._refine_revision_note(jid, work_id, page_key, s, src_path, s["selected_issues"], s["note"], "revise") if s.get("refine_prompt") else s["note"]
+            p = prompts.targeted_revision_prompt(s["spec"], page_key, s["selected_issues"], user_note=eff_note, project_settings=s["project_settings"], references_meta=tuple(s["references"]), craft_rules=s.get("craft_rules_draw"))
+            self._draw_and_check_one(jid, work_id, page_key, s, p, (src_path, *refs), rev_ctx={"prior_candidate_id": candidate_id, "issues": s["selected_issues"], "user_note": eff_note})
             return ""
 
         return self._submit_job(work, sb_rev, spec, sb_sha, "revise", req_id, worker, sync=sync, source_copy=(candidate_id, cand_path),
@@ -609,12 +609,11 @@ class ProductionPipeline:
         source_copy = (src_cid, self._require_cand(work_id, src_cid, page_key)[1]) if src_cid else None
 
         def worker(jid: str, s: dict[str, Any]) -> str:
-            with self._page_slot(jid, work_id, page_key):
-                refs, eff_note = tuple(self.db.safe_path(r["frozen_rel_path"]) for r in s["references"]), s.get("note", "")
-                if s.get("refine_prompt") and s.get("source_rel_path"):
-                    eff_note = self._refine_revision_note(jid, work_id, page_key, s, self.db.safe_path(s["source_rel_path"]), [], eff_note, "clean_redraw")
-                p = prompts.full_page_draw_prompt(s["spec"], page_key, s["project_settings"], tuple(s["references"]), user_note=eff_note, craft_rules=s.get("craft_rules_draw"))
-                self._draw_and_check_one(jid, work_id, page_key, s, p, refs)
+            refs, eff_note = tuple(self.db.safe_path(r["frozen_rel_path"]) for r in s["references"]), s.get("note", "")
+            if s.get("refine_prompt") and s.get("source_rel_path"):
+                eff_note = self._refine_revision_note(jid, work_id, page_key, s, self.db.safe_path(s["source_rel_path"]), [], eff_note, "clean_redraw")
+            p = prompts.full_page_draw_prompt(s["spec"], page_key, s["project_settings"], tuple(s["references"]), user_note=eff_note, craft_rules=s.get("craft_rules_draw"))
+            self._draw_and_check_one(jid, work_id, page_key, s, p, refs)
             return ""
 
         return self._submit_job(work, sb_rev, spec, sb_sha, "redraw", req_id, worker, sync=sync, source_copy=source_copy,
@@ -629,13 +628,12 @@ class ProductionPipeline:
             _bad(f"分镜中找不到页面「{cand['page_key']}」。")
 
         def worker(jid: str, s: dict[str, Any]) -> str:
-            with self._page_slot(jid, work_id, cand["page_key"]):
-                (jdir := self.db.safe_path(f"works/{work_id}/jobs/{jid}")).mkdir(parents=True, exist_ok=True)
-                self._set_page_progress(jid, work_id, cand["page_key"], "text_read", "checking", "正在独立盲读核对文字…")
-                self._run_text_check(jid, work_id, cand, s["spec"], s["settings"]["model"], jdir, reuse=True)
-                if s["deep_review"]:
-                    self._set_page_progress(jid, work_id, cand["page_key"], "review", "reviewing", "正在进行 5 维视觉复核…")
-                    self._run_visual_review(jid, work_id, cand, s["spec"], s["settings"], s["project_settings"], tuple(self.db.safe_path(r["frozen_rel_path"]) for r in s["references"]), jdir, craft_rules=s.get("craft_rules_review"))
+            (jdir := self.db.safe_path(f"works/{work_id}/jobs/{jid}")).mkdir(parents=True, exist_ok=True)
+            self._set_page_progress(jid, work_id, cand["page_key"], "text_read", "checking", "正在独立盲读核对文字…")
+            self._run_text_check(jid, work_id, cand, s["spec"], s["settings"]["model"], jdir, reuse=True)
+            if s["deep_review"]:
+                self._set_page_progress(jid, work_id, cand["page_key"], "review", "reviewing", "正在进行 5 维视觉复核…")
+                self._run_visual_review(jid, work_id, cand, s["spec"], s["settings"], s["project_settings"], tuple(self.db.safe_path(r["frozen_rel_path"]) for r in s["references"]), jdir, craft_rules=s.get("craft_rules_review"))
             return ""
 
         return self._submit_job(work, sb_rev, spec, sb_sha, "check", req_id, worker, sync=sync, copy_refs=bool(deep_review),

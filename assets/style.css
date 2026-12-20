@@ -503,9 +503,11 @@ legend { font-weight: 600; padding: 0 6px; font-size: 13px; }
 .craft-rules-list { display: flex; flex-direction: column; gap: 8px; margin: 8px 0; }
 .craft-rule-item { border: 1px solid var(--line); border-radius: 8px; padding: 9px 11px; background: var(--surface); display: flex; flex-direction: column; gap: 6px; }
 .craft-rule-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
-.craft-rule-meta { display: grid; grid-template-columns: minmax(0, 1fr) 150px; gap: 8px; }
-.rule-suggestion-card { margin-top: 8px; padding: 10px 12px; border-radius: 9px; border: 1px solid #c9d8e8; background: var(--surface); display: flex; flex-direction: column; gap: 7px; font-size: 13px; }
+.craft-rule-meta { display: flex; flex-direction: column; gap: 6px; }
+.rule-suggestion-card { width: 100%; max-width: 92%; margin-top: 8px; padding: 11px 13px; border-radius: 9px; border: 1px solid #c9d8e8; background: var(--surface); display: flex; flex-direction: column; gap: 7px; font-size: 13px; }
 .rule-suggestion-head, .rule-suggestion-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.rule-suggestion-title { font-weight: 600; color: var(--ink); line-height: 1.45; overflow-wrap: anywhere; }
+.rule-suggestion-body { color: var(--ink); white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.6; padding: 8px 10px; border-radius: 7px; background: var(--paper); border: 1px solid var(--line); }
 
 .check-row { display: flex; align-items: center; gap: 7px; margin: 8px 0; color: var(--ink); cursor: pointer; }
 .check-inline { display: inline-flex; align-items: center; gap: 5px; margin: 0; font-size: 12.5px; color: var(--ink); cursor: pointer; white-space: nowrap; }

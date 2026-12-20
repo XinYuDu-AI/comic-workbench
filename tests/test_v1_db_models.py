@@ -1354,6 +1354,59 @@ class TestDatabase(unittest.TestCase):
         finally:
             db.close()
 
+    def test_draw_reasoning_effort_and_craft_rule_image_priority_cap(self) -> None:
+        from comic_workbench.models import (
+            DEFAULT_SETTINGS,
+            MAX_DRAW_INJECTED_RULES,
+            default_craft_rules,
+            resolve_craft_rules,
+        )
+
+        self.assertEqual(DEFAULT_SETTINGS["draw_reasoning_effort"], "low")
+        self.assertEqual(MAX_DRAW_INJECTED_RULES, 3)
+        self.assertTrue(all(r["scope"] == "storyboard_review" for r in default_craft_rules()))
+
+        with tempfile.TemporaryDirectory(prefix="cw-v1-draw-effort-") as td:
+            db = Database(td)
+            try:
+                # 1. Default & validation
+                s0 = db.get_settings()
+                self.assertEqual(s0["draw_reasoning_effort"], "low")
+                s1 = db.update_settings({"draw_reasoning_effort": ""}, expected_revision=s0["revision"])
+                self.assertEqual(s1["draw_reasoning_effort"], "")
+                s2 = db.update_settings({"draw_reasoning_effort": "medium"}, expected_revision=s1["revision"])
+                self.assertEqual(s2["draw_reasoning_effort"], "medium")
+                for bad in ("xhigh", "ultra", 123, None):
+                    with self.assertRaises(ValueError):
+                        db.update_settings({"draw_reasoning_effort": bad}, expected_revision=s2["revision"])
+            finally:
+                db.close()
+
+        # 2. Image stage excludes storyboard_review, prioritizes project rules, caps at 3
+        g_rules = [
+            *default_craft_rules(),
+            {"id": "g_draw_1", "title": "全局绘图1", "scope": "all", "enabled": True, "builtin": False, "source": "manual", "content": "c1"},
+            {"id": "g_draw_2", "title": "全局绘图2", "scope": "storyboard_draw", "enabled": True, "builtin": False, "source": "manual", "content": "c2"},
+            {"id": "g_draw_3", "title": "全局绘图3", "scope": "all", "enabled": True, "builtin": False, "source": "manual", "content": "c3"},
+        ]
+        ps = {
+            "disabled_rule_ids": ["g_draw_2"],
+            "craft_rules": [
+                {"id": "p_draw_1", "title": "项目绘图1", "scope": "all", "enabled": True, "builtin": False, "source": "manual", "content": "p1"},
+                {"id": "p_draw_2", "title": "项目绘图2", "scope": "storyboard_draw", "enabled": True, "builtin": False, "source": "manual", "content": "p2"},
+                {"id": "p_sb_only", "title": "项目分镜复核", "scope": "storyboard_review", "enabled": True, "builtin": False, "source": "manual", "content": "p3"},
+            ],
+        }
+        img_rules = resolve_craft_rules(g_rules, ps, stage="image")
+        self.assertEqual([r["id"] for r in img_rules], ["p_draw_1", "p_draw_2", "g_draw_1"])
+        sb_rules = resolve_craft_rules(g_rules, ps, stage="storyboard")
+        self.assertIn("builtin_panel_density_aspect", {r["id"] for r in sb_rules})
+        self.assertIn("p_sb_only", {r["id"] for r in sb_rules})
+        self.assertNotIn("g_draw_2", {r["id"] for r in sb_rules})
+        rev_rules = resolve_craft_rules(g_rules, ps, stage="review")
+        self.assertIn("builtin_panel_density_aspect", {r["id"] for r in rev_rules})
+        self.assertNotIn("p_draw_2", {r["id"] for r in rev_rules})
+
 
 if __name__ == "__main__":
     unittest.main()

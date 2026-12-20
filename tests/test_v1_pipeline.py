@@ -1863,34 +1863,37 @@ class TestV1PipelineAndApp(unittest.TestCase):
             work = app.library.create_work("流水线推理深度")
             app.chat.save_storyboard(work["id"], spec)
 
-            # 1. Default reasoning_effort='high': image & review get 'high', text_read gets 'medium'
+            # 1. Default reasoning_effort='high', draw_reasoning_effort='low': image gets 'low', review gets 'high', text_read gets 'medium'
             j1 = app.pipeline.start_draw(work["id"], page_keys=["p1"], sync=True)
             self.assertEqual(j1["status"], "completed")
             self.assertEqual(j1["snapshot"]["settings"]["reasoning_effort"], "high")
+            self.assertEqual(j1["snapshot"]["settings"]["draw_reasoning_effort"], "low")
             self.assertEqual(
                 [(r.operation, r.reasoning_effort) for r in backend.requests],
-                [("image", "high"), ("text_read", "medium"), ("review", "high")],
+                [("image", "low"), ("text_read", "medium"), ("review", "high")],
             )
 
-            # 2. Switch to 'xhigh': revise with refine_prompt forwards 'xhigh' to refine, image & review, while text_read stays 'medium'
+            # 2. Switch global to 'xhigh' and draw_reasoning_effort='' (follow global): image follows 'xhigh', refine & review get 'xhigh', text_read stays 'medium'
             cand_id = app.get_work_detail(work["id"])["pages"][0]["candidates"][0]["id"]
-            app.library.update_settings({"reasoning_effort": "xhigh"})
+            app.library.update_settings({"reasoning_effort": "xhigh", "draw_reasoning_effort": ""})
             backend.requests.clear()
             j2 = app.pipeline.revise_page(work["id"], "p1", cand_id, note="把屏幕字放大", refine_prompt=True, sync=True)
             self.assertEqual(j2["status"], "completed")
             self.assertEqual(j2["snapshot"]["settings"]["reasoning_effort"], "xhigh")
+            self.assertEqual(j2["snapshot"]["settings"]["draw_reasoning_effort"], "")
             self.assertEqual(
                 [(r.operation, r.reasoning_effort) for r in backend.requests],
                 [("review", "xhigh"), ("image", "xhigh"), ("text_read", "medium"), ("review", "xhigh")],
             )
 
-            # 3. Switch to 'low' and invalidate text_check via storyboard edit: check_candidate sends 'medium' for text_read and 'low' for deep review
-            app.library.update_settings({"reasoning_effort": "low"})
+            # 3. Switch global to 'low' and draw_reasoning_effort='medium'; invalidate text_check via storyboard edit: check_candidate sends 'medium' for text_read and 'low' for deep review
+            app.library.update_settings({"reasoning_effort": "low", "draw_reasoning_effort": "medium"})
             app.chat.save_storyboard(work["id"], _sample_spec("变更后文案触发重检"))
             backend.requests.clear()
             j3 = app.pipeline.check_candidate(work["id"], cand_id, deep_review=True, sync=True)
             self.assertEqual(j3["status"], "completed")
             self.assertEqual(j3["snapshot"]["settings"]["reasoning_effort"], "low")
+            self.assertEqual(j3["snapshot"]["settings"]["draw_reasoning_effort"], "medium")
             self.assertEqual(
                 [(r.operation, r.reasoning_effort) for r in backend.requests],
                 [("text_read", "medium"), ("review", "low")],
@@ -2542,6 +2545,42 @@ class TestV1PipelineAndApp(unittest.TestCase):
             self.assertNotIn("中途新增规则B", review_prompts[0])
         finally:
             img_gate.set()
+            app.close()
+
+    def test_concurrency_slot_decoupled_image_releases_before_text_check(self) -> None:
+        spec = _sample_spec("槽位解耦")
+        p1_checking = threading.Event()
+        p2_drawing = threading.Event()
+        release_p1_check = threading.Event()
+
+        def handler(req: ExecutionRequest, _on_event: Callable[[dict[str, Any]], None]) -> ExecutionResult:
+            pk = req.work_dir.name
+            if req.operation == "image":
+                if pk == "p2":
+                    p2_drawing.set()
+                out = req.work_dir / f"{pk}.png"
+                out.write_bytes(_png_bytes((90, 140, 200)))
+                return ExecutionResult(text="ok", artifacts=[out], capabilities={"image"}, image_attempts=1)
+            if req.operation == "text_read":
+                if pk == "p1":
+                    p1_checking.set()
+                    release_p1_check.wait(timeout=5.0)
+                return ExecutionResult(text=_blind_blocks_from_spec(spec, pk))
+            raise AssertionError(req.operation)
+
+        app = WorkbenchApp(self.root / "data_slot_decouple", backend=ScriptedBackend(handler))
+        try:
+            app.library.update_settings({"draw_concurrency": 1})
+            work = app.library.create_work("槽位解耦测试")
+            app.chat.save_storyboard(work["id"], spec)
+            app.pipeline.start_draw(work["id"], page_keys=["p1", "p2"], sync=False)
+            self.assertTrue(p1_checking.wait(timeout=3.0), "p1 never entered text_read")
+            # With concurrency=1, p2 MUST enter image while p1 is still blocked inside text_read!
+            self.assertTrue(p2_drawing.wait(timeout=3.0), "p2 waited behind p1 text_read instead of reusing freed image slot")
+            release_p1_check.set()
+            self.assertTrue(app.pipeline.wait_active(timeout=5.0))
+        finally:
+            release_p1_check.set()
             app.close()
 
     def test_ast_import_dag_and_line_limits(self) -> None:

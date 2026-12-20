@@ -15,10 +15,12 @@ TITLE_DISPLAY_MODES = ("first_page", "every_page", "none")
 SUBTITLE_DISPLAY_MODES = ("page_override", "first_both", "global_only", "none")
 DISCUSSION_FOCUS_MODES: tuple[str, ...] = ("auto", "topic", "research", "structure")
 REASONING_EFFORTS: tuple[str, ...] = ("low", "medium", "high", "xhigh")
-CRAFT_RULE_SCOPES: tuple[str, ...] = ("all", "storyboard_draw", "review")
+DRAW_REASONING_EFFORTS: tuple[str, ...] = ("", "low", "medium", "high")
+CRAFT_RULE_SCOPES: tuple[str, ...] = ("storyboard_review", "all", "storyboard_draw", "review")
 CRAFT_RULE_SOURCES: tuple[str, ...] = ("builtin", "manual", "distilled")
 MAX_GLOBAL_CRAFT_RULES = 20
 MAX_PROJECT_CRAFT_RULES = 10
+MAX_DRAW_INJECTED_RULES = 3
 MAX_DISABLED_RULE_IDS = 40
 _CRAFT_RULE_ID_RE = re.compile(r"\A[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}\Z")
 LEGACY_TITLE_DISPLAY = "every_page"
@@ -28,7 +30,7 @@ DEFAULT_CRAFT_RULES: tuple[dict[str, Any], ...] = (
     {
         "id": "builtin_panel_density_aspect",
         "title": "竖版 3～4 格与设备比例防拉伸",
-        "scope": "all",
+        "scope": "storyboard_review",
         "enabled": True,
         "builtin": True,
         "source": "builtin",
@@ -41,7 +43,7 @@ DEFAULT_CRAFT_RULES: tuple[dict[str, Any], ...] = (
     {
         "id": "builtin_desk_ergonomics_ots",
         "title": "电脑工位纵深与越肩不硬画手",
-        "scope": "all",
+        "scope": "storyboard_review",
         "enabled": True,
         "builtin": True,
         "source": "builtin",
@@ -54,7 +56,7 @@ DEFAULT_CRAFT_RULES: tuple[dict[str, Any], ...] = (
     {
         "id": "builtin_static_pose_gesture",
         "title": "单格静态定格与无遮挡互动手势",
-        "scope": "all",
+        "scope": "storyboard_review",
         "enabled": True,
         "builtin": True,
         "source": "builtin",
@@ -81,6 +83,7 @@ DEFAULT_SYSTEM_PROMPT = (
 
 DEFAULT_SETTINGS: dict[str, Any] = {
     "codex_path": "", "model": "", "reasoning_effort": "high",
+    "draw_reasoning_effort": "low",
     "system_prompt": DEFAULT_SYSTEM_PROMPT,
     "personal_prompt": "", "enable_visual_review": False, "enable_auto_repair": False,
     "draw_concurrency": 3,
@@ -569,9 +572,9 @@ def validate_craft_rules(
             _bad("每条规则必须是对象。")
         title = _str(item, "title", 40, "规则标题", req=True)
         content = _str(item, "content", 400, "规则内容", req=True)
-        raw_scope = item.get("scope", "all")
+        raw_scope = item.get("scope", "storyboard_review")
         if not isinstance(raw_scope, str) or raw_scope.strip() not in CRAFT_RULE_SCOPES:
-            _bad("规则适用阶段只能是 all、storyboard_draw 或 review。")
+            _bad("规则适用阶段只能是 storyboard_review、all、storyboard_draw 或 review。")
         scope = raw_scope.strip()
         enabled = item.get("enabled", True)
         if not isinstance(enabled, bool):
@@ -684,10 +687,12 @@ def normalize_project_settings(raw: Any) -> dict[str, Any]:
 def _rule_matches_stage(scope: str, stage: str) -> bool:
     if stage == "all":
         return True
-    if stage in ("storyboard", "image", "storyboard_draw"):
+    if stage == "image":
         return scope in ("all", "storyboard_draw")
+    if stage in ("storyboard", "storyboard_draw"):
+        return scope in ("storyboard_review", "all", "storyboard_draw")
     if stage == "review":
-        return scope in ("all", "review")
+        return scope in ("storyboard_review", "all", "review")
     return True
 
 
@@ -696,6 +701,7 @@ def resolve_craft_rules(
     project_settings: dict[str, Any] | None = None,
     *,
     stage: str = "all",
+    max_items: int | None = None,
 ) -> list[dict[str, Any]]:
     """Merge enabled global rules (excluding project-disabled IDs) with enabled project rules for one stage."""
     ps = project_settings if isinstance(project_settings, dict) else {}
@@ -704,23 +710,27 @@ def resolve_craft_rules(
         for x in (ps.get("disabled_rule_ids") or ())
         if isinstance(x, str) and x.strip()
     }
-    out: list[dict[str, Any]] = []
-    if isinstance(global_rules, (list, tuple)):
-        for rule in global_rules:
+    def _pick(src: Any, *, skip_disabled: bool) -> list[dict[str, Any]]:
+        if not isinstance(src, (list, tuple)):
+            return []
+        picked: list[dict[str, Any]] = []
+        for rule in src:
             if not isinstance(rule, dict) or not rule.get("enabled", True):
                 continue
             rid = str(rule.get("id") or "").strip()
-            if rid and rid in disabled:
+            if skip_disabled and rid and rid in disabled:
                 continue
-            scope = str(rule.get("scope") or "all").strip() or "all"
+            scope = str(rule.get("scope") or "storyboard_review").strip() or "storyboard_review"
             if _rule_matches_stage(scope, stage):
-                out.append(dict(rule))
-    proj_rules = ps.get("craft_rules") or ()
-    if isinstance(proj_rules, (list, tuple)):
-        for rule in proj_rules:
-            if not isinstance(rule, dict) or not rule.get("enabled", True):
-                continue
-            scope = str(rule.get("scope") or "all").strip() or "all"
-            if _rule_matches_stage(scope, stage):
-                out.append(dict(rule))
-    return out
+                picked.append(dict(rule))
+        return picked
+
+    g_picked = _pick(global_rules, skip_disabled=True)
+    p_picked = _pick(ps.get("craft_rules") or (), skip_disabled=False)
+    # For native image drawing, prioritize explicit project hard constraints and cap count to avoid prompt bloat
+    if stage == "image":
+        out = p_picked + g_picked
+        cap = MAX_DRAW_INJECTED_RULES if max_items is None else max_items
+        return out[: max(0, cap)]
+    out = g_picked + p_picked
+    return out[: max(0, max_items)] if max_items is not None else out

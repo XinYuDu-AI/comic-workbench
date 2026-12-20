@@ -358,7 +358,7 @@ class LibraryService:
         title: str,
         content: str,
         *,
-        scope: str = "all",
+        scope: str = "storyboard_review",
         project_id: str | None = None,
         source: str = "distilled",
     ) -> dict[str, Any]:

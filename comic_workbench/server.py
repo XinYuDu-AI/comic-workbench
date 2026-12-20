@@ -293,7 +293,7 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
             case ["api", "works", wid, "chat-ops", "cancel"]:
                 return (lambda p: app.chat.cancel_operation(wid, kind=_opt_str(p, "kind", ""))), MAX_BODY, True
             case ["api", "craft-rules"]:
-                return (lambda p: app.library.add_craft_rule(_opt_str(p, "target", "global"), _req_str(p, "title"), _req_str(p, "content"), scope=_opt_str(p, "scope", "all"), project_id=_opt_str(p, "project_id", None), source=_opt_str(p, "source", "distilled"))), MAX_BODY, False
+                return (lambda p: app.library.add_craft_rule(_opt_str(p, "target", "global"), _req_str(p, "title"), _req_str(p, "content"), scope=_opt_str(p, "scope", "storyboard_review"), project_id=_opt_str(p, "project_id", None), source=_opt_str(p, "source", "distilled"))), MAX_BODY, False
             case ["api", "works", wid, "intent", "extract"]:
                 return (lambda p: app.chat.extract_intent(wid, _opt_str(p, "instruction", ""))), MAX_BODY, True
             case ["api", "works", wid, "intent", "restore"]:

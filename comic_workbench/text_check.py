@@ -426,6 +426,8 @@ def _can_join_blocks(prev: dict[str, Any], cur: dict[str, Any], item: dict[str, 
     p_ord, c_ord = prev.get('order'), cur.get('order')
     if role in _HEADER_REGIONS or is_caption:
         return bool(p_oid and p_oid == c_oid and type(p_ord) is int and type(c_ord) is int and c_ord == p_ord + 1)
+    if role in _SCREEN_REGIONS:
+        return type(p_ord) is int and type(c_ord) is int and c_ord == p_ord + 1
     return p_oid == c_oid and type(p_ord) is int and type(c_ord) is int and c_ord == p_ord + 1
 
 
@@ -531,12 +533,28 @@ def _is_minor_prose_punct_diff(expected: str, observed: str) -> bool:
     return bool(norm_exp) and norm_exp == norm_obs and any(ch.isalnum() for ch in norm_exp)
 
 
+_CODE_SYNTAX_TOKENS = ('{', '}', '[', ']', '=>', 'def ', 'class ', 'function ', 'http://', 'https://', '//', '=', ';', '"', "'", '`')
+
+
+def _is_explanatory_screen_text(text: str) -> bool:
+    if not isinstance(text, str) or not any('\u4e00' <= ch <= '\u9fff' for ch in text):
+        return False
+    if any(tok in text for tok in _CODE_SYNTAX_TOKENS):
+        return False
+    return not any(w in text for w in STATUS_WORDS)
+
+
 def _matches_minor_prose_punct(
     item: dict[str, Any],
     blk: dict[str, Any],
     known_speakers: set[str] | frozenset[str] = frozenset(),
 ) -> bool:
-    if item.get('kind') != 'prose':
+    kind = item.get('kind')
+    if kind == 'screen' and item.get('role') == 'screen' and _is_explanatory_screen_text(item['text']):
+        exp_norm = _normalize('screen', item['text'])
+        obs_norm = _normalize('screen', blk['text'])
+        return not _near_symbol(exp_norm, obs_norm) and _is_minor_prose_punct_diff(exp_norm, obs_norm)
+    if kind != 'prose':
         return False
     exp_norm = _normalize('prose', item['text'])
     obs_norm = _normalize('prose', blk['text'])
@@ -584,31 +602,68 @@ def _merge_code_runs(
     region_fn: Any,
     reqs: list[dict[str, Any]],
 ) -> None:
-    """Re-assemble split multi-line code blocks only when every non-empty line matches verbatim (with indentation)."""
+    """Re-assemble split multi-line code blocks (and inline space-split lines like GET + /pets) verbatim."""
     exp_lines = [ln for ln in item['text'].replace('\r\n', '\n').replace('\r', '\n').splitlines() if ln.strip()]
     if len(exp_lines) < 2:
         return
     need = len(exp_lines)
     start = 0
-    while start + need <= len(obs):
+    while start < len(obs):
         first = obs[start]
-        if not _valid_block(first) or not region_fn(item, first) or first['text'] != exp_lines[0]:
+        if not _valid_block(first) or not region_fn(item, first) or _is_protected_obs(first, reqs):
             start += 1
             continue
-        if _is_protected_obs(first, reqs):
+        acc_lines: list[str] = []
+        partial = ''
+        f_lines = [ln for ln in first['text'].replace('\r\n', '\n').replace('\r', '\n').splitlines() if ln.strip()]
+        if not f_lines or len(f_lines) > need:
             start += 1
             continue
+        if f_lines == exp_lines[:len(f_lines)]:
+            acc_lines.extend(f_lines)
+        elif len(f_lines) == 1 and exp_lines[0].startswith(f_lines[0] + ' '):
+            partial = f_lines[0]
+        else:
+            start += 1
+            continue
+        end = start
         ok = True
-        for offset in range(1, need):
-            cur = obs[start + offset]
-            if (not _valid_block(cur) or not _can_join_blocks(obs[start + offset - 1], cur, item)
-                    or _is_protected_obs(cur, reqs) or cur['text'] != exp_lines[offset]):
+        while ok and (partial or len(acc_lines) < need) and end + 1 < len(obs):
+            end += 1
+            cur = obs[end]
+            if (not _valid_block(cur) or not _can_join_blocks(obs[end - 1], cur, item)
+                    or _is_protected_obs(cur, reqs)):
                 ok = False
                 break
-        if ok:
-            span = obs[start:start + need]
+            cur_lines = [ln for ln in cur['text'].replace('\r\n', '\n').replace('\r', '\n').splitlines() if ln.strip()]
+            if not cur_lines:
+                ok = False
+                break
+            idx = len(acc_lines)
+            if partial:
+                if len(cur_lines) != 1 or idx >= need:
+                    ok = False
+                    break
+                joined = partial + ' ' + cur_lines[0]
+                if joined == exp_lines[idx]:
+                    acc_lines.append(joined)
+                    partial = ''
+                elif exp_lines[idx].startswith(joined + ' '):
+                    partial = joined
+                else:
+                    ok = False
+                    break
+            elif idx + len(cur_lines) <= need and cur_lines == exp_lines[idx:idx + len(cur_lines)]:
+                acc_lines.extend(cur_lines)
+            elif len(cur_lines) == 1 and idx < need and exp_lines[idx].startswith(cur_lines[0] + ' '):
+                partial = cur_lines[0]
+            else:
+                ok = False
+                break
+        if ok and not partial and end > start and acc_lines == exp_lines:
+            span = obs[start:end + 1]
             merged_readable = 'uncertain' if any(x.get('readable') == 'uncertain' for x in span) else 'readable'
-            obs[start:start + need] = [{
+            obs[start:end + 1] = [{
                 **first,
                 'text': item['text'],
                 'readable': merged_readable,

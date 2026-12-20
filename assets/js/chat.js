@@ -32,10 +32,18 @@ const ACTIVITY_OP_PREFIX = {
   publication: '正在整理发布文案',
 };
 const RULE_SCOPE_OPTS = [
-  ['all', '全流程'],
-  ['storyboard_draw', '仅分镜与绘制'],
+  ['storyboard_review', '分镜与复核（推荐，不占绘图字数）'],
   ['review', '仅视觉复核'],
+  ['all', '全流程（含绘图硬约束，最多 3 条）'],
+  ['storyboard_draw', '分镜与绘图硬约束'],
 ];
+const RULE_SCOPE_SHORT = {
+  storyboard_review: '分镜与复核',
+  review: '仅视觉复核',
+  all: '全流程·含绘图',
+  storyboard_draw: '分镜与绘图',
+};
+const ruleScopeLabel = (scope) => RULE_SCOPE_SHORT[scope] || '分镜与复核';
 const INTENT_SRC_LABELS = { manual: '手动编辑', extract: '模型提炼', extract_confirmed: '提炼确认', restore: '历史恢复' };
 const INTENT_FIELDS = [
   ['core_question', '核心问题', '这篇漫画最想帮读者搞懂的具体问题…', 'text'],
@@ -118,6 +126,8 @@ export function createChat(cb) {
   let intentServer = null, intentDraft = cloneIntent(), intentDirty = false, intentSource = 'manual';
   let intentCandidate = null, intentBusyMode = '', intentHistoryOpen = false, intentCtrls = null;
   const savedRuleMsgs = new Map();
+  const editingRuleMsgs = new Set();
+  const ruleDrafts = new Map();
   const busyPages = new Set(), busyPagesByJob = new Map(), progressByJob = new Map(), extPubBusyWorks = new Set(), pubGenWorks = new Set(), actionButtons = [], researchAppendBtns = [], msgActionButtons = [];
   const isPageBusy = (pk) => allPagesBusy || (pk ? busyPages.has(pk) : activeJobs.length > 0);
   const isExtPubBusy = () => Boolean(workId && extPubBusyWorks.has(workId));
@@ -431,28 +441,31 @@ export function createChat(cb) {
     if (!rs || typeof rs !== 'object' || !String(rs.content || '').trim()) return null;
     const msgKey = msg.id != null ? String(msg.id) : `${rs.title}:${rs.content}`;
     const savedTarget = savedRuleMsgs.get(msgKey) || '';
-    const titleInp = el('input', {
-      type: 'text', className: 'field', maxlength: 40, value: String(rs.title || '').trim(),
-      'aria-label': '沉淀规则标题', dataset: { ruleSuggestTitle: msgKey }, disabled: Boolean(savedTarget),
-    });
-    const scopeSel = el('select', {
-      className: 'field', 'aria-label': '沉淀规则适用阶段', dataset: { ruleSuggestScope: msgKey }, disabled: Boolean(savedTarget),
-    }, ...RULE_SCOPE_OPTS.map(([v, text]) => el('option', { value: v, text })));
-    scopeSel.value = RULE_SCOPE_OPTS.some(([v]) => v === rs.scope) ? rs.scope : 'all';
-    const contentInp = el('textarea', {
-      rows: 2, className: 'field', maxlength: 400, value: String(rs.content || '').trim(),
-      'aria-label': '沉淀规则内容', dataset: { ruleSuggestContent: msgKey }, disabled: Boolean(savedTarget),
+    const initScope = RULE_SCOPE_OPTS.some(([v]) => v === rs.scope) ? rs.scope : 'storyboard_review';
+    const cur = ruleDrafts.get(msgKey) || { title: String(rs.title || '').trim(), scope: initScope, content: String(rs.content || '').trim() };
+    const isEditing = !savedTarget && editingRuleMsgs.has(msgKey);
+    const saveDraft = (patch) => { ruleDrafts.set(msgKey, { ...cur, ...patch }); };
+    const copyRuleBtn = el('button', {
+      type: 'button', className: 'sm quiet', text: '复制规则',
+      dataset: { copyRuleSuggestion: msgKey },
+      onClick: () => {
+        const d = ruleDrafts.get(msgKey) || cur;
+        const formatted = `【${d.title.trim() || '创作规则'}】（${ruleScopeLabel(d.scope)}）\n${d.content.trim()}`;
+        copyMessageText(formatted, copyRuleBtn, '复制规则', '已复制规则');
+      },
     });
     const saveBtns = [];
     const doSave = async (target) => {
-      const title = titleInp.value.trim(), content = contentInp.value.trim();
+      const d = ruleDrafts.get(msgKey) || cur;
+      const title = d.title.trim(), content = d.content.trim();
       if (!title || !content) { cb.onNotify('请先填写规则标题和内容。', 'info'); return; }
       for (const b of saveBtns) b.disabled = true;
       try {
-        const body = { target, title, content, scope: scopeSel.value, source: 'distilled' };
+        const body = { target, title, content, scope: d.scope, source: 'distilled' };
         if (target === 'project') body.project_id = projectId;
         const res = await api('POST', '/api/craft-rules', body);
         savedRuleMsgs.set(msgKey, target);
+        editingRuleMsgs.delete(msgKey);
         if (res?.settings) { currentSettings = res.settings; cb.onSettingsUpdated?.(res.settings); }
         else if (target === 'project') await cb.onRefreshLibrary?.();
         cb.onNotify(
@@ -481,14 +494,48 @@ export function createChat(cb) {
       onClick: () => doSave('project'),
     }) : null;
     if (projBtn) saveBtns.push(projBtn);
+    const editToggleBtn = !savedTarget ? el('button', {
+      type: 'button', className: 'sm', text: isEditing ? '完成编辑' : '编辑',
+      dataset: { editRuleSuggestion: msgKey },
+      onClick: () => {
+        if (isEditing) editingRuleMsgs.delete(msgKey);
+        else { if (!ruleDrafts.has(msgKey)) ruleDrafts.set(msgKey, { ...cur }); editingRuleMsgs.add(msgKey); }
+        renderMessages(lastMessages, false);
+      },
+    }) : null;
+    const bodyNodes = isEditing ? [
+      el('div', { className: 'craft-rule-meta' },
+        el('input', {
+          type: 'text', className: 'field', maxlength: 40, value: cur.title, placeholder: '规则标题（不超过 40 字）',
+          'aria-label': '沉淀规则标题', dataset: { ruleSuggestTitle: msgKey },
+          onInput: (e) => { cur.title = e.target.value; saveDraft({ title: cur.title }); },
+        }),
+        (() => {
+          const sel = el('select', {
+            className: 'field', 'aria-label': '沉淀规则适用阶段', dataset: { ruleSuggestScope: msgKey },
+            onChange: (e) => { cur.scope = e.target.value; saveDraft({ scope: cur.scope }); },
+          }, ...RULE_SCOPE_OPTS.map(([v, text]) => el('option', { value: v, text })));
+          sel.value = cur.scope;
+          return sel;
+        })(),
+      ),
+      el('textarea', {
+        rows: 5, className: 'field', maxlength: 400, value: cur.content,
+        'aria-label': '沉淀规则内容', dataset: { ruleSuggestContent: msgKey },
+        onInput: (e) => { cur.content = e.target.value; saveDraft({ content: cur.content }); },
+      }),
+    ] : [
+      el('div', { className: 'rule-suggestion-title', text: cur.title || '（未命名规则）', dataset: { ruleSuggestTitleView: msgKey } }),
+      el('div', { className: 'rule-suggestion-body', text: cur.content, dataset: { ruleSuggestContentView: msgKey } }),
+    ];
     return el('div', { className: 'rule-suggestion-card', dataset: { ruleSuggestionCard: msgKey } },
       el('div', { className: 'rule-suggestion-head' },
         el('strong', { text: '可沉淀为长期规则' }),
+        el('span', { className: 'pill', text: ruleScopeLabel(cur.scope), dataset: { ruleSuggestScopeView: msgKey } }),
         el('span', { className: 'pill accent', text: savedTarget ? '已沉淀' : '建议核对后保存' }),
       ),
-      el('div', { className: 'craft-rule-meta' }, titleInp, scopeSel),
-      contentInp,
-      el('div', { className: 'rule-suggestion-actions' }, globalBtn, projBtn),
+      ...bodyNodes,
+      el('div', { className: 'rule-suggestion-actions' }, globalBtn, projBtn, editToggleBtn, copyRuleBtn),
     );
   }
 
@@ -515,7 +562,7 @@ export function createChat(cb) {
     return null;
   }
 
-  async function copyMessageText(text, btn) {
+  async function copyMessageText(text, btn, idleLabel = '复制', doneLabel = '已复制') {
     const content = String(text || '');
     try {
       if (globalThis.navigator?.clipboard?.writeText) await globalThis.navigator.clipboard.writeText(content);
@@ -526,8 +573,8 @@ export function createChat(cb) {
         if (!ok) throw new Error('copy unsupported');
       }
       if (btn) {
-        btn.textContent = '已复制';
-        const t = setTimeout(() => { if (btn.textContent === '已复制') btn.textContent = '复制'; }, 1500);
+        btn.textContent = doneLabel;
+        const t = setTimeout(() => { if (btn.textContent === doneLabel) btn.textContent = idleLabel; }, 1500);
         t?.unref?.();
       }
     } catch { cb.onNotify('复制失败，请手动选中文字复制。', 'error'); }
@@ -548,7 +595,7 @@ export function createChat(cb) {
   function renderMessageActions(m, messages, idx) {
     if (m?.id == null) return null;
     const mid = String(m.id), locked = Boolean(sending || acting || appendingMat || isPubGenBusy());
-    const copyBtn = el('button', { type: 'button', className: 'sm quiet', text: '复制', dataset: { msgCopy: mid }, onClick: () => copyMessageText(m.content, copyBtn) });
+    const copyBtn = el('button', { type: 'button', className: 'sm quiet', text: '复制', title: m.role === 'assistant' ? '复制助手回复正文' : '复制消息内容', dataset: { msgCopy: mid }, onClick: () => copyMessageText(m.content, copyBtn) });
     const btns = [copyBtn];
     const anchor = findReplayAnchor(messages, idx);
     if (m.role === 'user' && anchor) {
@@ -639,7 +686,7 @@ export function createChat(cb) {
         ].filter(Boolean);
         const author = badges.length ? el('div', { className: 'author row-wrap' }, el('span', { text: '创作助手' }), ...badges) : el('div', { className: 'author', text: '创作助手' });
         const attrs = { className: `message ${m.role}`, ...(m.id != null ? { dataset: { msgId: String(m.id) } } : {}) };
-        messagesEl.append(el('article', attrs, author, body, m.meta?.action ? renderActionProposal(m.meta.action) : renderResearchBlock(m), m.meta?.rule_suggestion ? renderRuleSuggestionCard(m) : null, replayMessages ? null : renderMessageActions(m, displayList, idx)));
+        messagesEl.append(el('article', attrs, author, body, replayMessages ? null : renderMessageActions(m, displayList, idx), m.meta?.action ? renderActionProposal(m.meta.action) : renderResearchBlock(m), m.meta?.rule_suggestion ? renderRuleSuggestionCard(m) : null));
       }
     });
     if (hasPending) messagesEl.append(userBubble(pendingUserText, pendingAttachment, pendingPubFocus, pendingSentImages, workId, cb.onOpenLightbox, pendingFocus));
@@ -916,6 +963,7 @@ export function createChat(cb) {
       pendingUserText = ''; pendingAttachment = null; pendingPubFocus = null; pendingFocus = 'auto'; pendingImages = []; pendingSentImages = []; attachedCand = null; pubContext = null; discussionFocus = 'auto'; lastMsgCount = 0;
       editingMsgId = null; editingText = ''; editingFocus = 'auto'; lastMessages = []; replayMessages = null;
       progressByJob.clear(); busyPagesByJob.clear(); activeJobs = [];
+      editingRuleMsgs.clear(); ruleDrafts.clear();
       intentServer = null; intentDraft = cloneIntent(); intentDirty = false; intentSource = 'manual'; intentCandidate = null; intentBusyMode = ''; intentHistoryOpen = false;
       if (refFile) refFile.value = ''; if (chatImgFile) chatImgFile.value = '';
     }

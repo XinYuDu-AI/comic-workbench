@@ -7,9 +7,10 @@ export function createSidebar(cb) {
   const projDlg = $('projectDialog'), workDlg = $('workDialog'), trashDlg = $('trashDialog');
   const openProjects = new Set();
   const RULE_SCOPE_OPTS = [
-    ['all', '全流程'],
-    ['storyboard_draw', '仅分镜与绘制'],
+    ['storyboard_review', '分镜与复核（推荐，不占绘图字数）'],
     ['review', '仅视觉复核'],
+    ['all', '全流程（含绘图硬约束，最多 3 条）'],
+    ['storyboard_draw', '分镜与绘图硬约束'],
   ];
   let library = { projects: [], standalone_works: [], trash_count: 0 };
   let activeWorkId = null, editingProjectId = null, editingWork = null, menuAnchor = null;
@@ -152,7 +153,7 @@ export function createSidebar(cb) {
         onClick: () => {
           projRules.push({
             id: `prule_${Date.now().toString(36)}_${projRules.length}`,
-            title: '', scope: 'all', enabled: true, builtin: false, source: 'manual', content: '',
+            title: '', scope: 'storyboard_review', enabled: true, builtin: false, source: 'manual', content: '',
           });
           renderProjectRulesBox();
         },
@@ -174,9 +175,9 @@ export function createSidebar(cb) {
         const scopeSel = el('select', {
           className: 'field', onChange: (e) => { projRules[idx].scope = e.target.value; },
         }, ...RULE_SCOPE_OPTS.map(([v, text]) => el('option', { value: v, text })));
-        scopeSel.value = RULE_SCOPE_OPTS.some(([v]) => v === rule.scope) ? rule.scope : 'all';
+        scopeSel.value = RULE_SCOPE_OPTS.some(([v]) => v === rule.scope) ? rule.scope : 'storyboard_review';
         const contentInp = el('textarea', {
-          rows: 2, className: 'field', maxlength: 400, placeholder: '填写本系列专属规则内容…',
+          rows: 3, className: 'field', maxlength: 400, placeholder: '填写本系列专属规则内容…',
           value: rule.content || '', onInput: (e) => { projRules[idx].content = e.target.value; },
         });
         listEl.append(el('div', { className: 'craft-rule-item' },

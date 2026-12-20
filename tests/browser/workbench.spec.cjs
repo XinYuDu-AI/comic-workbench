@@ -260,9 +260,11 @@ test('desktop projects, trash restore, and settings persistence', async ({ page 
   await expect(dlg.locator('#settingsPersonalPrompt')).toHaveAttribute('placeholder', /画风/);
   await dlg.getByLabel('Codex 模型').selectOption('fixture-b');
   await expect(dlg.locator('#settingsReasoningEffort option')).toHaveText(['low', 'medium', 'high (recommended)', 'xhigh']);
-  await expect(dlg.getByLabel('推理深度')).toHaveValue('high');
-  await expect(dlg).toContainText('讨论、分镜、绘图与视觉复核使用所选深度；轻量盲读核文字固定保持均衡档兼顾速度。');
-  await dlg.getByLabel('推理深度').selectOption('xhigh');
+  await expect(dlg.getByLabel('推理深度', { exact: true })).toHaveValue('high');
+  await expect(dlg.getByLabel('绘图推理深度', { exact: true })).toHaveValue('low');
+  await expect(dlg).toContainText('生图默认 low 可显著提速；讨论、分镜与视觉复核仍使用全局推理深度；轻量盲读固定保持 medium。');
+  await dlg.getByLabel('推理深度', { exact: true }).selectOption('xhigh');
+  await dlg.getByLabel('绘图推理深度', { exact: true }).selectOption('medium');
   await expect(dlg.getByLabel('多页并行绘制数量')).toHaveValue('3');
   await dlg.getByLabel('多页并行绘制数量').selectOption('2');
   await expect(dlg).toContainText('发现明确文字差异时自动发起一次定向修复（视觉复核建议留待人工审阅）');
@@ -274,6 +276,7 @@ test('desktop projects, trash restore, and settings persistence', async ({ page 
   const saved = await (await page.request.get(`${session.base}/api/settings`, { headers })).json();
   expect(saved.model).toBe('fixture-b');
   expect(saved.reasoning_effort).toBe('xhigh');
+  expect(saved.draw_reasoning_effort).toBe('medium');
   expect(saved.draw_concurrency).toBe(2);
 
   // Settings dialog -> composer dropdowns sync immediately with clean names & English effort options
@@ -302,7 +305,7 @@ test('desktop projects, trash restore, and settings persistence', async ({ page 
   await page.locator('#settingsBtn').click();
   await expect(dlg).toBeVisible();
   await expect(dlg.getByLabel('Codex 模型')).toHaveValue('fixture-a');
-  await expect(dlg.getByLabel('推理深度')).toHaveValue('medium');
+  await expect(dlg.getByLabel('推理深度', { exact: true })).toHaveValue('medium');
   await dlg.getByRole('button', { name: '取消' }).click();
   await expect(dlg).toBeHidden();
 

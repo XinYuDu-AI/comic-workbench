@@ -6,6 +6,12 @@ const EFFORT_OPTS = [
   ['high', 'high (recommended)'],
   ['xhigh', 'xhigh'],
 ];
+const DRAW_EFFORT_OPTS = [
+  ['low', 'low（推荐，出图最快）'],
+  ['medium', 'medium'],
+  ['high', 'high'],
+  ['', '跟随全局推理深度'],
+];
 const TITLE_OPTS = [
   ['first_page', '仅第 1 页印主标题（推荐）'],
   ['every_page', '每页都印主标题'],
@@ -18,14 +24,15 @@ const SUBTITLE_OPTS = [
   ['none', '不印副标题'],
 ];
 const RULE_SCOPE_OPTS = [
-  ['all', '全流程（分镜+绘制+复核）'],
-  ['storyboard_draw', '仅分镜与绘制'],
+  ['storyboard_review', '分镜与复核（推荐，不占绘图字数）'],
   ['review', '仅视觉复核'],
+  ['all', '全流程（含绘图硬约束，最多 3 条）'],
+  ['storyboard_draw', '分镜与绘图硬约束'],
 ];
 const cloneRules = (list) => (Array.isArray(list) ? list.map((r) => ({
   id: String(r?.id || ''),
   title: String(r?.title || ''),
-  scope: RULE_SCOPE_OPTS.some(([v]) => v === r?.scope) ? r.scope : 'all',
+  scope: RULE_SCOPE_OPTS.some(([v]) => v === r?.scope) ? r.scope : 'storyboard_review',
   enabled: r?.enabled !== false,
   builtin: Boolean(r?.builtin),
   source: String(r?.source || (r?.builtin ? 'builtin' : 'manual')),
@@ -42,6 +49,7 @@ export function createSettings(cb) {
     const rawConc = Number(s.draw_concurrency);
     return {
       model: s.model || '', reasoning_effort: normOpt(s.reasoning_effort, EFFORT_OPTS, 'high'),
+      draw_reasoning_effort: normOpt(s.draw_reasoning_effort, DRAW_EFFORT_OPTS, 'low'),
       system_prompt: s.system_prompt || '', personal_prompt: s.personal_prompt || '',
       enable_visual_review: Boolean(s.enable_visual_review), enable_auto_repair: Boolean(s.enable_auto_repair),
       draw_concurrency: Number.isInteger(rawConc) && rawConc >= 1 && rawConc <= 4 ? rawConc : 3,
@@ -80,6 +88,11 @@ export function createSettings(cb) {
       onChange: (e) => { if (draft) draft.reasoning_effort = e.target.value; },
     }, ...EFFORT_OPTS.map(([v, text]) => el('option', { value: v, text })));
     effortSel.value = normOpt(s.reasoning_effort, EFFORT_OPTS, 'high');
+    const drawEffortSel = el('select', {
+      id: 'settingsDrawReasoningEffort', className: 'field', 'aria-label': '绘图推理深度',
+      onChange: (e) => { if (draft) draft.draw_reasoning_effort = e.target.value; },
+    }, ...DRAW_EFFORT_OPTS.map(([v, text]) => el('option', { value: v, text })));
+    drawEffortSel.value = normOpt(s.draw_reasoning_effort, DRAW_EFFORT_OPTS, 'low');
     const sysInput = el('textarea', {
       id: 'settingsSystemPrompt', rows: 4, className: 'field', value: s.system_prompt, 'aria-label': '系统创作默认',
       onInput: (e) => { if (draft) draft.system_prompt = e.target.value; },
@@ -155,9 +168,9 @@ export function createSettings(cb) {
           dataset: { ruleScope: rule.id || String(idx) },
           onChange: (e) => { draft.craft_rules[idx].scope = e.target.value; },
         }, ...RULE_SCOPE_OPTS.map(([v, text]) => el('option', { value: v, text })));
-        scopeSel.value = normOpt(rule.scope, RULE_SCOPE_OPTS, 'all');
+        scopeSel.value = normOpt(rule.scope, RULE_SCOPE_OPTS, 'storyboard_review');
         const contentInp = el('textarea', {
-          rows: 2, className: 'field', maxlength: 400, placeholder: '用正向白话写出希望 AI 遵守的可复用规则…',
+          rows: 3, className: 'field', maxlength: 400, placeholder: '用正向白话写出希望 AI 遵守的可复用规则…',
           value: rule.content || '', 'aria-label': `规则内容 ${idx + 1}`,
           dataset: { ruleContent: rule.id || String(idx) },
           onInput: (e) => { draft.craft_rules[idx].content = e.target.value; },
@@ -183,7 +196,7 @@ export function createSettings(cb) {
     const rulesDrawer = el('details', { className: 'sb-sub-drawer', open: rulesOpen, dataset: { settingsRulesDrawer: '1' } },
       el('summary', { text: `创作与画面避坑规则（共 ${ruleItems.length} 条，按题材随时开关与演进）` }),
       el('div', { className: 'review-drawer-body' },
-        el('p', { className: 'hint', text: '每条规则可随时关闭或在「项目设置」里按系列覆盖。修改规则无需重打包软件。' }),
+        el('p', { className: 'hint', text: '默认仅在分镜与复核生效，避免拖慢生图；显式勾选含绘图硬约束的规则最多注入 3 条。可在「项目设置」里按系列覆盖。' }),
         rulesList,
         el('div', { className: 'row-wrap' },
           el('button', {
@@ -192,7 +205,7 @@ export function createSettings(cb) {
             onClick: () => {
               draft.craft_rules.push({
                 id: `rule_${Date.now().toString(36)}_${draft.craft_rules.length}`,
-                title: '', scope: 'all', enabled: true, builtin: false, source: 'manual', content: '',
+                title: '', scope: 'storyboard_review', enabled: true, builtin: false, source: 'manual', content: '',
               });
               rulesOpen = true; draw();
             },
@@ -227,6 +240,7 @@ export function createSettings(cb) {
         const payload = {
           revision: currentSettings?.revision,
           model: modelSel.value, reasoning_effort: normOpt(effortSel.value, EFFORT_OPTS, 'high'),
+          draw_reasoning_effort: normOpt(drawEffortSel.value, DRAW_EFFORT_OPTS, 'low'),
           system_prompt: sysInput.value, personal_prompt: perInput.value,
           enable_visual_review: reviewChk.checked, enable_auto_repair: repairChk.checked,
           draw_concurrency: Number(concSel.value) || 3,
@@ -273,9 +287,11 @@ export function createSettings(cb) {
         ),
         el('label', { for: 'settingsModelSelect', text: 'Codex 模型' }),
         modelSel,
-        el('label', { for: 'settingsReasoningEffort', text: '推理深度' }),
+        el('label', { for: 'settingsReasoningEffort', text: '全局推理深度' }),
         effortSel,
-        el('p', { className: 'hint', text: '讨论、分镜、绘图与视觉复核使用所选深度；轻量盲读核文字固定保持均衡档兼顾速度。' }),
+        el('label', { for: 'settingsDrawReasoningEffort', text: '绘图推理深度' }),
+        drawEffortSel,
+        el('p', { className: 'hint', text: '生图默认 low 可显著提速；讨论、分镜与视觉复核仍使用全局推理深度；轻量盲读固定保持 medium。' }),
       ),
 
       el('fieldset', null,
